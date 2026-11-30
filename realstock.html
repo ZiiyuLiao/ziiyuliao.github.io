@@ -337,6 +337,28 @@
     .rk-chips .rk-chip { margin-left: 0; }
     .rk-sub { font-size: 10px; color: #8e94a5; font-weight: 500; }
     .rk-item { border-left: 3px solid #475569; padding: 5px 8px; margin-top: 6px; background: #141721; border-radius: 6px; }
+    .rk-min { font-size: 11px; color: #fbbf24; margin-top: 4px; font-weight: 600; }
+    .rk-bar { display: flex; align-items: center; gap: 6px; margin-top: 3px; font-size: 10px; color: #94a3b8; }
+    .rk-bl { width: 86px; flex: none; }
+    .rk-bt { flex: 1; height: 6px; border-radius: 3px; background: #232a3a; overflow: hidden; }
+    .rk-bf { display: block; height: 100%; background: #64748b; }
+    .rk-bf.hot { background: #d97706; }
+    .rk-bf.full { background: #ef4444; }
+    .rk-bn { width: 30px; text-align: right; font-variant-numeric: tabular-nums; }
+    .rk-strip { display: flex; gap: 2px; margin-top: 8px; }
+    .rk-cell { flex: 1; min-width: 0; height: 16px; border-radius: 3px; background: #232a3a; cursor: pointer; display: inline-block; box-sizing: border-box; }
+    .rk-legend .rk-cell { flex: none; width: 10px; height: 10px; cursor: default; vertical-align: middle; margin: 0 2px 0 6px; }
+    .rk-cell.s1 { background: #ef4444; }
+    .rk-cell.s2 { background: #d97706; }
+    .rk-cell.sx { background: transparent; border: 1px dashed #d97706; }
+    .rk-cell.su { background: #64748b; }
+    .rk-cell.inx { box-shadow: inset 0 -3px 0 #fb923c; }
+    .rk-cell.sel { outline: 2px solid #e2e8f0; }
+    .rk-axis { display: flex; justify-content: space-between; font-size: 9px; color: #8e94a5; margin-top: 2px; }
+    .rk-legend { font-size: 9px; color: #8e94a5; margin-top: 4px; }
+    .rk-detail { margin-top: 6px; padding: 5px 7px; border-radius: 6px; background: #1a1f2e; font-size: 11px; color: #cbd5e1; }
+    .rk-raw { margin-top: 4px; font-size: 10px; color: #94a3b8; word-break: break-all; }
+    .rk-detail summary { cursor: pointer; font-size: 10px; color: #93c5fd; margin-top: 3px; }
     .rk-i-disposed { border-left-color: #fb923c; }
     .rk-i-high { border-left-color: #d97706; }
     .rk-reasons { font-size: 11px; color: #a0aec0; margin-top: 3px; line-height: 1.5; }
@@ -497,6 +519,16 @@
     body.theme-paper .rk-reasons { color: #5a4a2c; }
     body.theme-paper .rk-c-high { background: rgba(217,119,6,0.12); border-color: #d97706; color: #8a4b00; }
     body.theme-paper .rk-c-watch { border-color: #a89a78; color: #5a4a2c; }
+    body.theme-paper .rk-bt, body.theme-paper .rk-cell { background: #e8dec4; }
+    body.theme-paper .rk-cell.s1 { background: #dc2626; }
+    body.theme-paper .rk-cell.s2 { background: #d97706; }
+    body.theme-paper .rk-cell.sx { background: transparent; }
+    body.theme-paper .rk-cell.su { background: #a89a78; }
+    body.theme-paper .rk-cell.sel { outline-color: #2b2418; }
+    body.theme-paper .rk-min { color: #8a4b00; }
+    body.theme-paper .rk-bar, body.theme-paper .rk-axis, body.theme-paper .rk-legend, body.theme-paper .rk-raw { color: #75684a; }
+    body.theme-paper .rk-detail { background: #f6efdc; color: #3b2f17; }
+    body.theme-paper .rk-detail summary { color: #2f5d8a; }
   </style>
 </head>
 <body>
@@ -1012,6 +1044,50 @@
       riskOpen_ = !riskOpen_;
       renderRisk_(typeof currentData !== "undefined" ? currentData : null);
     }
+    var riskPick_ = {};   /* code -> 目前點選的日期 (yyyy/MM/dd)，重繪時保留 */
+    function riskPickDay_(code, day) {
+      riskPick_[code] = (riskPick_[code] === day) ? "" : day;
+      renderRisk_(typeof currentData !== "undefined" ? currentData : null);
+    }
+    function riskBars_(tl) {
+      var defs = [["c1", "連續3日(第1款)"], ["c5", "連續5日"], ["w10", "10日內"], ["w30", "30日內"]];
+      var out = '', min = null;
+      defs.forEach(function(d) {
+        var v = tl.p && tl.p[d[0]]; if (!v || !v[1]) return;
+        var need = Math.max(v[1] - v[0], 0);
+        if (min === null || need < min) min = need;
+        var pct = Math.min(100, Math.round(v[0] * 100 / v[1]));
+        out += '<div class="rk-bar"><span class="rk-bl">' + d[1] + '</span>' +
+          '<span class="rk-bt"><span class="rk-bf' + (pct >= 100 ? ' full' : (pct >= 66 ? ' hot' : '')) + '" style="width:' + pct + '%"></span></span>' +
+          '<span class="rk-bn">' + esc(v[0]) + '/' + esc(v[1]) + '</span></div>';
+      });
+      if (min !== null) out = '<div class="rk-min">' + (min === 0 ? '已達處置門檻' : '距處置最少再 ' + min + ' 次') +
+        (tl.r ? '　·　' + esc(tl.r) + ' 公布處置後重新累計' : '') + '</div>' + out;
+      return out;
+    }
+    function riskStrip_(code, tl) {
+      var days = tl.d || [], ev = tl.e || {}, x = tl.x || [], sel = riskPick_[code] || "";
+      var cells = '';
+      days.forEach(function(d) {
+        var e = ev[d], cls = 'rk-cell';
+        if (e) cls += ' s' + e.s;
+        var inX = x.some(function(r) { return d >= r[0] && d <= r[1]; });
+        if (inX) cls += ' inx';
+        if (d === sel) cls += ' sel';
+        cells += '<span class="' + cls + '" title="' + esc(d.slice(5)) + '" data-c="' + esc(code) + '" data-d="' + esc(d) + '" onclick="riskPickDay_(this.dataset.c,this.dataset.d)"></span>';
+      });
+      var legend = '<div class="rk-legend"><i class="rk-cell s1"></i>第1款 <i class="rk-cell s2"></i>第2~8款 <i class="rk-cell sx"></i>第9款後 <i class="rk-cell su"></i>已處置歸零 <i class="rk-cell inx"></i>處置期間</div>';
+      var detail = '';
+      if (sel && ev[sel]) {
+        var e2 = ev[sel];
+        var st = { "1": "計入", "2": "計入", "x": "不計入(第9款以後)", "u": "不計入(處置前已歸零)" }[e2.s] || "";
+        detail = '<div class="rk-detail"><b>' + esc(sel.slice(5)) + '</b>　' + esc(e2.t) + '　<span class="rk-sub">' + st + '</span>' +
+          '<details><summary>看原文</summary><div class="rk-raw">' + esc(e2.n || "") + '</div></details></div>';
+      } else if (sel) {
+        detail = '<div class="rk-detail"><b>' + esc(sel.slice(5)) + '</b>　當天未被注意</div>';
+      }
+      return '<div class="rk-strip">' + cells + '</div><div class="rk-axis"><span>' + esc((days[0] || "").slice(5)) + '</span><span>' + esc((days[days.length - 1] || "").slice(5)) + '</span></div>' + legend + detail;
+    }
     function renderRisk_(data) {
       var card = document.getElementById("risk-card");
       if (!card) return;
@@ -1042,6 +1118,7 @@
           var r = a.items[c];
           h += '<div class="rk-item rk-i-' + esc(r.level) + '">' +
             '<div><b>' + esc(r.name || c) + '</b> <span class="d-stock-code">' + esc(c) + '</span>' + riskChip_(data, c) + '</div>' +
+            (r.tl ? riskBars_(r.tl) + riskStrip_(c, r.tl) : '') +
             ((r.reasons && r.reasons.length) ? '<div class="rk-reasons">' + r.reasons.map(esc).join("<br>") + '</div>' : '') +
           '</div>';
         });
