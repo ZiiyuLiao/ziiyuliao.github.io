@@ -6723,6 +6723,22 @@ function readAlertStatus_(ss, stocks) {
   var anchor = props.getProperty("ALERT_LAST_FETCH_DATE") || "";
   var sh = ss.getSheetByName(ALERT_STATUS_SHEET);
   if (!anchor || !sh) return null;
+  // 狀態表只在每日 19:00/21:00 抓完公告後才重算；隔天開盤時，處置期間已結束的股票會還掛著「處置中」。
+  // 日期一換，第一次讀取就用既有紀錄重算一次 (不連外抓資料，只讀寫試算表)，一天一次；失敗就沿用舊狀態。
+  try {
+    var dayKey = alertTodayKey_();
+    if (props.getProperty("ALERT_STATUS_DAY") !== dayKey) {
+      var dayLock = LockService.getScriptLock();
+      if (dayLock.tryLock(5000)) {
+        try {
+          if (props.getProperty("ALERT_STATUS_DAY") !== dayKey) {
+            var dayRes = alertRecomputeStatus_(ss);
+            if (dayRes && dayRes.ok) props.setProperty("ALERT_STATUS_DAY", dayKey);
+          }
+        } finally { dayLock.releaseLock(); }
+      }
+    }
+  } catch (eDay) {}
   var held = {};
   (stocks || []).forEach(function (s) { if (s && s.code) held[normalizeCode_(s.code)] = true; });
   var out = { asOf: anchor, partial: props.getProperty("ALERT_PARTIAL") === "1", items: {}, summary: { disposed: 0, high: 0, watch: 0 } };
