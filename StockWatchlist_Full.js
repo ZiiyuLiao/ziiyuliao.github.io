@@ -4093,6 +4093,10 @@ function buildMobileAppHtml(data, standalone) {
     }
     .perf-tip .tip-date { color: #94a3b8; margin-bottom: 2px; }
     .perf-table { width: 100%; border-collapse: collapse; font-size: 11px; background: #141721; border-radius: 10px; overflow: hidden; }
+    #perf-table { max-height: 460px; overflow-y: auto; border-radius: 10px; }
+    #perf-table .perf-table { overflow: visible; }
+    #perf-table .perf-table th { position: sticky; top: 0; background: #141721; z-index: 1; }
+    body.theme-paper #perf-table .perf-table th { background: #fffdf7; }
     .perf-table th { text-align: right; color: #8e94a5; font-weight: 600; padding: 6px 8px; border-bottom: 1px solid #1e2433; }
     .perf-table td { text-align: right; padding: 5px 8px; color: #cbd5e1; border-bottom: 1px solid #161b26; font-variant-numeric: tabular-nums; }
     .perf-table th:first-child, .perf-table td:first-child { text-align: left; }
@@ -5238,6 +5242,7 @@ function buildMobileAppHtml(data, standalone) {
       for (var z2 = 0; z2 < rows.length; z2++) { if (rows[z2].ox) { ox0 = rows[z2].ox; break; } }
       for (var i = 0; i < rows.length; i++) {
         var r = rows[i];
+        var dayPct = null;   // 當日增減% (與下方累計報酬曲線使用同一個分母)
         if (i > 0 && r.today !== null && r.value !== null) {
           // 計算基準 (分母)：前一日市值，加上當日「淨買進」投入的資金
           //   淨資金流 = (今日市值 − 今日損益) − 前一日市值；正值=買進，負值=賣出
@@ -5249,14 +5254,14 @@ function buildMobileAppHtml(data, standalone) {
             var flow = base - prevV;
             base = prevV + Math.max(0, flow);
           }
-          if (base > 0) growth *= (1 + r.today / base);
+          if (base > 0) { dayPct = r.today / base * 100; growth *= (1 + r.today / base); }
         }
         out.push({
           d: r.d,
           mine: (growth - 1) * 100,
           ix: (ix0 && r.ix) ? (r.ix / ix0 - 1) * 100 : null,
           ox: (ox0 && r.ox) ? (r.ox / ox0 - 1) * 100 : null,
-          value: r.value, today: r.today, cum: r.cum, vix: (r.vix !== undefined ? r.vix : null)
+          value: r.value, today: r.today, dayPct: dayPct, cum: r.cum, vix: (r.vix !== undefined ? r.vix : null)
         });
       }
       return out;
@@ -5332,12 +5337,13 @@ function buildMobileAppHtml(data, standalone) {
       var staticLegendS = document.querySelector(".perf-legend"); if (staticLegendS) staticLegendS.style.display = "";
       drawPerfChart(chartEl, perfPoints);
 
-      // 表格檢視 (最近 10 個交易日)
-      var recent = perfPoints.slice(-10).reverse();
-      var tHtml = '<table class="perf-table"><thead><tr><th>日期</th><th>總市值</th><th>當日損益</th><th>累計損益</th></tr></thead><tbody>';
+      // 表格檢視 (期間內全部交易日)
+      var recent = perfPoints.slice(1).reverse();   // 與上方「共 N 個交易日」一致 (略過基準日)
+      var tHtml = '<table class="perf-table"><thead><tr><th>日期</th><th>總市值</th><th>當日損益</th><th>當日%</th><th>累計損益</th></tr></thead><tbody>';
       recent.forEach(function(p) {
         tHtml += '<tr><td>' + esc(String(p.d).slice(5)) + '</td><td>' + (p.value !== null ? Math.round(p.value).toLocaleString() : "-") + '</td>' +
           '<td class="' + colorClass(p.today > 0, p.today < 0) + '">' + fmtMoney(p.today) + '</td>' +
+          '<td class="' + colorClass(p.dayPct > 0, p.dayPct < 0) + '">' + fmtPct(p.dayPct) + '</td>' +
           '<td class="' + colorClass(p.cum > 0, p.cum < 0) + '">' + fmtMoney(p.cum) + '</td></tr>';
       });
       tableEl.innerHTML = tHtml + '</tbody></table>';
@@ -5585,11 +5591,12 @@ function buildMobileAppHtml(data, standalone) {
 
       drawPerfChart(chartEl, perfPoints);
 
-      var recent = perfPoints.slice(-10).reverse();
-      var tHtml = '<table class="perf-table"><thead><tr><th>日期</th><th>總市值</th><th>當日損益</th><th>累計損益</th></tr></thead><tbody>';
+      var recent = perfPoints.slice(1).reverse();   // 與上方「共 N 個交易日」一致 (略過基準日)
+      var tHtml = '<table class="perf-table"><thead><tr><th>日期</th><th>總市值</th><th>當日損益</th><th>當日%</th><th>累計損益</th></tr></thead><tbody>';
       recent.forEach(function(p) {
         tHtml += '<tr><td>' + esc(String(p.d).slice(5)) + '</td><td>' + (p.value !== null ? Math.round(p.value).toLocaleString() : "-") + '</td>' +
           '<td class="' + colorClass(p.today > 0, p.today < 0) + '">' + fmtMoney(p.today) + '</td>' +
+          '<td class="' + colorClass(p.dayPct > 0, p.dayPct < 0) + '">' + fmtPct(p.dayPct) + '</td>' +
           '<td class="' + colorClass(p.cum > 0, p.cum < 0) + '">' + fmtMoney(p.cum) + '</td></tr>';
       });
       tableEl.innerHTML = tHtml + '</tbody></table>';
