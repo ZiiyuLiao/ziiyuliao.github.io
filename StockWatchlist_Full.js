@@ -114,7 +114,7 @@ function isMarketOpenToday_() {
   var dataDate = "";
   try {
     var res = UrlFetchApp.fetch("https://wantrich.chinatimes.com/api/stock_rt/IX0001", {
-      muteHttpExceptions: true, headers: { "User-Agent": "Mozilla/5.0 (Google-Apps-Script)" }
+      muteHttpExceptions: true
     });
     if (res.getResponseCode() === 200) dataDate = getQuoteDataDate_(JSON.parse(res.getContentText()));
   } catch (e) {
@@ -381,8 +381,7 @@ function updateStockWatchlist_(isManual) {
     return {
       url: "https://wantrich.chinatimes.com/api/stock_rt/" + encodeURIComponent(c),
       method: "get",
-      muteHttpExceptions: true,
-      headers: { "User-Agent": "Mozilla/5.0 (Google-Apps-Script)" }
+      muteHttpExceptions: true
     };
   });
 
@@ -1131,22 +1130,19 @@ function updateMarketIndexSheet() {
     {
       url: "https://wantrich.chinatimes.com/api/stock_rt/IX0001",
       method: "get",
-      muteHttpExceptions: true,
-      headers: { "User-Agent": "Mozilla/5.0 (Google-Apps-Script)" }
+      muteHttpExceptions: true
     },
     {
       url: "https://wantrich.chinatimes.com/api/stock_rt/IX0043",
       method: "get",
-      muteHttpExceptions: true,
-      headers: { "User-Agent": "Mozilla/5.0 (Google-Apps-Script)" }
+      muteHttpExceptions: true
     },
     {
       url: "https://mis.taifex.com.tw/futures/api/getQuoteListVIX",
       method: "post",
       contentType: "application/json",
       payload: "{}",
-      muteHttpExceptions: true,
-      headers: { "User-Agent": "Mozilla/5.0 (Google-Apps-Script)" }
+      muteHttpExceptions: true
     }
   ];
 
@@ -1371,7 +1367,11 @@ function onOpen() {
   var intelMenu = ui.createMenu("📰 情報與籌碼")
     .addItem("檢查每日情報權杖設定", "checkIntelSetup")
     .addItem("更新籌碼財報 (FinMind 三大法人+月營收)", "collectFinMindIntel")
-    .addItem("檢查 FinMind Token 設定", "checkFinMindSetup");
+    .addItem("檢查 FinMind Token 設定", "checkFinMindSetup")
+    .addSeparator()
+    .addItem("初始化「題材對照」工作表並同步官方產業別", "syncOfficialIndustryToThemeSheet")
+    .addItem("立即擷取重大訊息與新聞至「消息原始」", "collectRawNewsManual")
+    .addItem("建立每日 07:00 / 20:00 消息擷取觸發器", "setupRawNewsTriggers");
 
   var alertMenu = ui.createMenu("🚨 注意/處置提示")
     .addItem("立即更新注意處置資料", "collectAttentionDisposition")
@@ -1428,17 +1428,27 @@ function setupAllSheets() {
  * 網頁應用程式入口 (支援極速快取)
  */
 function doGet(e) {
-  // 存取權杖：若在「專案設定 > 指令碼屬性」設定 WEBAPP_TOKEN，網址需帶 ?token=xxx 才能開啟
-  // 前後空白一律忽略，避免複製貼上時多帶空白造成比對失敗
-  // 每日情報流程專用：只回傳持股代號與名稱，使用 INTEL_TOKEN
-  if (e && e.parameter && e.parameter.api === "codes") {
-    return checkIntelToken_(e.parameter.token) ? jsonOut_(getIntelCodeList_()) : jsonOut_({ ok: false, error: "unauthorized" });
-  }
-  var requiredToken = String(PropertiesService.getScriptProperties().getProperty("WEBAPP_TOKEN") || "").trim();
   var givenToken = String((e && e.parameter && e.parameter.token) || "").trim();
+  // 每日情報流程專用：只回傳持股代號與名稱，允許 INTEL_TOKEN 或 WEBAPP_TOKEN（不允許 AI_SUMMARY_TOKEN）
+  if (e && e.parameter && e.parameter.api === "codes") {
+    return (checkIntelToken_(givenToken) || checkWebappToken_(givenToken))
+      ? jsonOut_(getIntelCodeList_())
+      : jsonOut_({ ok: false, error: "unauthorized" });
+  }
+  // 階段 3 排程專用唯讀介面：只回傳消息原始、題材對照、持股/觀察代號清單與三立三破檢視，不含任何個人持股金額，允許 AI_SUMMARY_TOKEN / INTEL_TOKEN / WEBAPP_TOKEN
+  if (e && e.parameter && e.parameter.api === "stage3_context") {
+    return (checkAiSummaryToken_(givenToken) || checkIntelToken_(givenToken) || checkWebappToken_(givenToken))
+      ? jsonOut_(getStage3AiContext_(
+          parseInt(e.parameter.days, 10) || 3,
+          e.parameter.withFollowup === "1",
+          e.parameter.statusOnly === "1"
+        ))
+      : jsonOut_({ ok: false, error: "unauthorized" });
+  }
   var isMcpSheet = Boolean(e && e.parameter && (e.parameter.format === "json" || e.parameter.sheet));
   var isApi = Boolean((e && e.parameter && e.parameter.api === "json") || isMcpSheet);
-  if (requiredToken && givenToken !== requiredToken) {
+  // R1-7 Fail-closed：WEBAPP_TOKEN 未設定、長度不足 16 或不符時一律拒絕存取
+  if (!checkWebappToken_(givenToken)) {
     if (isApi) {
       return ContentService.createTextOutput(JSON.stringify({ ok: false, error: "unauthorized" }))
         .setMimeType(ContentService.MimeType.JSON);
@@ -2033,8 +2043,7 @@ function fetchClosesFor_(codeList) {
   var attempt = function(codes, etfFlags) {
     if (!codes.length) return [];
     var resps = UrlFetchApp.fetchAll(codes.map(function(c, i) {
-      return { url: klineUrl_(c, etfFlags[i]), muteHttpExceptions: true,
-               headers: { "User-Agent": "Mozilla/5.0 (Google-Apps-Script)" } };
+      return { url: klineUrl_(c, etfFlags[i]), muteHttpExceptions: true };
     }));
     var bad = [];
     resps.forEach(function(res, i) {
@@ -2513,7 +2522,7 @@ function fetchTpexIndexHistory_(dateKeys, verbose) {
   // 1. 旺得富櫃買指數日K (OTC000，一次取得約兩年)
   try {
     var r1 = UrlFetchApp.fetch("https://wantrich.chinatimes.com/api/stock/stk_tw/OTC000/k1",
-      { muteHttpExceptions: true, headers: { "User-Agent": "Mozilla/5.0 (Google-Apps-Script)" } });
+      { muteHttpExceptions: true });
     if (r1.getResponseCode() === 200) {
       var m1 = parseKline_(JSON.parse(r1.getContentText()));
       log("旺得富 OTC000：" + Object.keys(m1).length + " 天");
@@ -2530,8 +2539,7 @@ function fetchTpexIndexHistory_(dateKeys, verbose) {
     var got = {};
     try {
       var r2 = UrlFetchApp.fetch("https://www.tpex.org.tw/www/zh-tw/indexInfo/inx", {
-        method: "post", muteHttpExceptions: true, payload: { date: y + "/" + mo + "/01", response: "json" },
-        headers: { "User-Agent": "Mozilla/5.0" } });
+        method: "post", muteHttpExceptions: true, payload: { date: y + "/" + mo + "/01", response: "json" } });
       if (r2.getResponseCode() === 200) got = parseRocIndexTable_(JSON.parse(r2.getContentText()));
       log("櫃買新版 " + ym + "：" + Object.keys(got).length + " 天");
       if (Object.keys(got).length) source = "櫃買中心";
@@ -2539,7 +2547,7 @@ function fetchTpexIndexHistory_(dateKeys, verbose) {
     if (!Object.keys(got).length) {
       try {
         var r3 = UrlFetchApp.fetch("https://www.tpex.org.tw/web/stock/iNdex_info/inxh/Inx_result.php?l=zh-tw&o=json&d=" + (y - 1911) + "/" + mo,
-          { muteHttpExceptions: true, headers: { "User-Agent": "Mozilla/5.0" } });
+          { muteHttpExceptions: true });
         if (r3.getResponseCode() === 200) got = parseRocIndexTable_(JSON.parse(r3.getContentText()));
         log("櫃買舊版 " + ym + "：" + Object.keys(got).length + " 天");
         if (Object.keys(got).length) source = "櫃買中心(舊版)";
@@ -2600,7 +2608,7 @@ function fetchTwseIndexHistory_(dates) {
   // 1. 旺得富加權指數日K (TSE000)：一次取得約兩年，同時作為交易日曆
   try {
     var rk = UrlFetchApp.fetch("https://wantrich.chinatimes.com/api/stock/stk_tw/TSE000/k1",
-      { muteHttpExceptions: true, headers: { "User-Agent": "Mozilla/5.0 (Google-Apps-Script)" } });
+      { muteHttpExceptions: true });
     if (rk.getResponseCode() === 200) {
       var km = parseKline_(JSON.parse(rk.getContentText()));
       var kKeys = Object.keys(km).sort();
@@ -2633,7 +2641,7 @@ function fetchTwseIndexHistory_(dates) {
     ];
     for (var u = 0; u < urls.length; u++) {
       try {
-        var res = UrlFetchApp.fetch(urls[u], { muteHttpExceptions: true, headers: { "User-Agent": "Mozilla/5.0" } });
+        var res = UrlFetchApp.fetch(urls[u], { muteHttpExceptions: true });
         if (res.getResponseCode() !== 200) continue;
         var j = JSON.parse(res.getContentText());
         if (!j || !j.data || !j.data.length) continue;
@@ -2895,15 +2903,50 @@ function computeTradeStats_(lots, opts) {
     ? (winRateRatio * (avgWinPct || 0) - lossRateRatio * Math.abs(avgLossPct || 0))
     : null;
 
-  // 持有天數 (日曆日)：當沖 (買日 = 賣日) 獨立小計，波段持有天數排除當沖 (若全為當沖則回退 0)
-  var swingWins = winLots.filter(function(x) { return !x.isDayTrade; });
-  var swingLosses = lossLots.filter(function(x) { return !x.isDayTrade; });
-  var avgWinHoldDays = swingWins.length > 0
-    ? (swingWins.reduce(function(s, x) { return s + x.holdDays; }, 0) / swingWins.length)
-    : (winLots.length > 0 ? 0 : null);
-  var avgLossHoldDays = swingLosses.length > 0
-    ? (swingLosses.reduce(function(s, x) { return s + x.holdDays; }, 0) / swingLosses.length)
-    : (lossLots.length > 0 ? 0 : null);
+  // 持有天數 (日曆日)：當沖 (買日 = 賣日) 獨立小計，非當沖分成波段 (<= 180 日) 與長期 (> 180 日) 分別統計平均與中位數
+  var calcAvgHold = function(arr) {
+    return arr && arr.length > 0
+      ? (arr.reduce(function(s, x) { return s + x.holdDays; }, 0) / arr.length)
+      : null;
+  };
+  var calcMedianHold = function(arr) {
+    if (!arr || !arr.length) return null;
+    var sorted = arr.map(function(x) { return x.holdDays; }).sort(function(a, b) { return a - b; });
+    var mid = Math.floor(sorted.length / 2);
+    return (sorted.length % 2 === 1) ? sorted[mid] : ((sorted[mid - 1] + sorted[mid]) / 2);
+  };
+  var buildHoldBucket = function(bucketLots) {
+    var bWins = bucketLots.filter(function(x) { return x.pnl > 0; });
+    var bLosses = bucketLots.filter(function(x) { return x.pnl < 0; });
+    var bEvens = bucketLots.filter(function(x) { return x.pnl === 0; });
+    var bDecided = bWins.length + bLosses.length;
+    return {
+      count: bucketLots.length,
+      winCount: bWins.length,
+      lossCount: bLosses.length,
+      evenCount: bEvens.length,
+      winRate: bDecided > 0 ? (bWins.length / bDecided * 100) : null,
+      totalPnl: bucketLots.reduce(function(s, x) { return s + x.pnl; }, 0),
+      avgHoldDays: calcAvgHold(bucketLots),
+      medianHoldDays: calcMedianHold(bucketLots),
+      avgWinHoldDays: calcAvgHold(bWins),
+      medianWinHoldDays: calcMedianHold(bWins),
+      avgLossHoldDays: calcAvgHold(bLosses),
+      medianLossHoldDays: calcMedianHold(bLosses)
+    };
+  };
+
+  var nonDtWins = winLots.filter(function(x) { return !x.isDayTrade; });
+  var nonDtLosses = lossLots.filter(function(x) { return !x.isDayTrade; });
+  var avgWinHoldDays = nonDtWins.length > 0 ? calcAvgHold(nonDtWins) : (winLots.length > 0 ? 0 : null);
+  var avgLossHoldDays = nonDtLosses.length > 0 ? calcAvgHold(nonDtLosses) : (lossLots.length > 0 ? 0 : null);
+  var medianWinHoldDays = nonDtWins.length > 0 ? calcMedianHold(nonDtWins) : (winLots.length > 0 ? 0 : null);
+  var medianLossHoldDays = nonDtLosses.length > 0 ? calcMedianHold(nonDtLosses) : (lossLots.length > 0 ? 0 : null);
+
+  var swingLots = closed.filter(function(x) { return !x.isDayTrade && x.holdDays <= 180; });
+  var longTermLots = closed.filter(function(x) { return !x.isDayTrade && x.holdDays > 180; });
+  var swing = buildHoldBucket(swingLots);
+  var longTerm = buildHoldBucket(longTermLots);
 
   // 當沖 (買日 = 賣日) 獨立小計
   var dtLots = closed.filter(function(x) { return x.isDayTrade; });
@@ -2943,6 +2986,10 @@ function computeTradeStats_(lots, opts) {
     expectancyPct: expectancyPct,
     avgWinHoldDays: avgWinHoldDays,
     avgLossHoldDays: avgLossHoldDays,
+    medianWinHoldDays: medianWinHoldDays,
+    medianLossHoldDays: medianLossHoldDays,
+    swing: swing,
+    longTerm: longTerm,
     dayTrade: dayTrade,
     tradeCost: tradeCost,
     totalGrossProfit: totalGrossProfit,
@@ -3060,18 +3107,62 @@ var INTEL_SHEET_NAME = "每日情報";
 var INTEL_HEADERS = ["日期", "時段", "分類", "代號", "名稱", "標題", "摘要", "數值", "來源網址", "來源名稱", "來源等級", "時間碼", "需查證", "寫入時間", "部分"];
 var INTEL_KEEP_DAYS = 30;
 var INTEL_MAX_ITEMS = 300;
-var INTEL_CATS = ["摘要", "大盤", "個股", "三大法人", "月營收", "美股", "ADR", "股癌", "交叉比對", "待查證"];
-// 四個獨立更新的部分：各自只保留「最新一次」的資料，互不覆蓋 (例如只更新美股，台股/podcast/籌碼財報的舊資料會繼續保留顯示)
-// 「籌碼財報」是 FinMind 自動抓取 (三大法人買賣超 + 月營收)，與人工研究的「台股」部分各自獨立更新
-var INTEL_PARTS = ["台股", "美股", "podcast", "籌碼財報"];
+var INTEL_CATS = ["摘要", "大盤", "個股", "題材", "三大法人", "月營收", "美股", "ADR", "股癌", "交叉比對", "待查證"];
+// 七個獨立更新的部分：各自只保留「最新一次」的資料，互不覆蓋
+// 「台股」保留給外部研究流程；階段 3 AI 個股摘要寫入「消息摘要」、題材摘要寫入「題材消息」、異常與參數建議寫入「通知」
+var INTEL_PARTS = ["台股", "美股", "podcast", "籌碼財報", "題材消息", "消息摘要", "通知"];
+var AI_SUMMARY_ALLOWED_PARTS = ["消息摘要", "題材消息", "通知"];
 
 function jsonOut_(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
 }
 
+function getAllAuthTokens_() {
+  var props = PropertiesService.getScriptProperties();
+  return {
+    webapp: String((props && props.getProperty("WEBAPP_TOKEN")) || "").trim(),
+    intel: String((props && props.getProperty("INTEL_TOKEN")) || "").trim(),
+    aiSummary: String((props && props.getProperty("AI_SUMMARY_TOKEN")) || "").trim()
+  };
+}
+
+/**
+ * F1：唯讀診斷指令碼屬性中的權杖設定狀態（僅回傳布林值與長度是否達標，絕不回傳任何權杖值、片段或雜湊）
+ */
+function diagnoseTokenConfig() {
+  var t = getAllAuthTokens_();
+  return {
+    webappSet: Boolean(t.webapp.length > 0),
+    webappLen16: Boolean(t.webapp.length >= 16),
+    intelSet: Boolean(t.intel.length > 0),
+    intelLen16: Boolean(t.intel.length >= 16),
+    aiSet: Boolean(t.aiSummary.length > 0),
+    aiLen16: Boolean(t.aiSummary.length >= 16),
+    webappEqIntel: Boolean(t.webapp.length > 0 && t.webapp === t.intel),
+    aiEqWebapp: Boolean(t.aiSummary.length > 0 && t.aiSummary === t.webapp),
+    aiEqIntel: Boolean(t.aiSummary.length > 0 && t.aiSummary === t.intel)
+  };
+}
+
+function checkWebappToken_(given) {
+  var g = String(given || "").trim();
+  var t = getAllAuthTokens_();
+  return t.webapp.length >= 16 && g === t.webapp;
+}
+
 function checkIntelToken_(given) {
-  var need = String(PropertiesService.getScriptProperties().getProperty("INTEL_TOKEN") || "").trim();
-  return need.length >= 16 && String(given || "").trim() === need;   // 未設定或太短一律拒絕
+  var g = String(given || "").trim();
+  var t = getAllAuthTokens_();
+  return t.intel.length >= 16 && g === t.intel;
+}
+
+function checkAiSummaryToken_(given) {
+  var g = String(given || "").trim();
+  var t = getAllAuthTokens_();
+  if (t.aiSummary.length < 16 || g !== t.aiSummary) return false;
+  // F1：只有 AI_SUMMARY_TOKEN 與 WEBAPP_TOKEN 或 INTEL_TOKEN 同值時回傳 false（停用 AI 角色，不影響既有功能）
+  if (t.aiSummary === t.webapp || t.aiSummary === t.intel) return false;
+  return true;
 }
 
 function intelStr_(v, maxLen) {
@@ -3079,6 +3170,57 @@ function intelStr_(v, maxLen) {
   s = s.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "").trim();
   if (/^[=+\-@]/.test(s)) s = "'" + s;          // 防止被試算表當成公式
   return s.length > maxLen ? s.substring(0, maxLen) : s;
+}
+
+function sanitizeMcpSheetCell_(v) {
+  if (v === null) return "";
+  if (typeof v !== "string") return v;
+  var cleaned = v.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
+  if (/^[\s\uFEFF\u00A0]*[=+\-@]/.test(cleaned)) return "'" + cleaned;
+  return cleaned;
+}
+
+function isValidMcpCellValue_(v) {
+  return (
+    v === null ||
+    typeof v === "string" ||
+    (typeof v === "number" && isFinite(v)) ||
+    typeof v === "boolean"
+  );
+}
+
+/**
+ * C9：驗證並消毒 replace / append 的二維陣列（必須為非空矩形二維陣列、儲存格僅限字串/有限數字/布林/null、總儲存格數 <= 50,000）
+ */
+function validateAndSanitizeMcpRows_(rawRows) {
+  if (!Array.isArray(rawRows) || rawRows.length === 0) {
+    return { ok: false, error: "invalid_rows: must be a non-empty 2D array" };
+  }
+  if (!Array.isArray(rawRows[0]) || rawRows[0].length === 0) {
+    return { ok: false, error: "invalid_rows: first row must be a non-empty array" };
+  }
+  var colCount = rawRows[0].length;
+  var totalCells = rawRows.length * colCount;
+  if (totalCells > 50000) {
+    return { ok: false, error: "too_many_cells: exceeds 50000 limit" };
+  }
+  var sanitized = new Array(rawRows.length);
+  for (var i = 0; i < rawRows.length; i++) {
+    var row = rawRows[i];
+    if (!Array.isArray(row) || row.length !== colCount) {
+      return { ok: false, error: "invalid_rows: row " + i + " length mismatch" };
+    }
+    var outRow = new Array(colCount);
+    for (var j = 0; j < colCount; j++) {
+      var cell = row[j];
+      if (!isValidMcpCellValue_(cell)) {
+        return { ok: false, error: "invalid_cell_type at [" + i + "," + j + "]" };
+      }
+      outRow[j] = sanitizeMcpSheetCell_(cell);
+    }
+    sanitized[i] = outRow;
+  }
+  return { ok: true, rows: sanitized, colCount: colCount };
 }
 
 /** GET ?api=codes&token=INTEL_TOKEN → 持股代號與名稱 (不含任何金額) */
@@ -3095,11 +3237,229 @@ function getIntelCodeList_() {
 }
 
 /**
+ * R1-2 & C1：後端獨立驗證並正規化 AI 摘要與題材寫入項目（消息摘要、題材消息、通知）
+ * - 先把每筆資料正規化成不可變的「已驗證物件」：所有文字欄位必須為字串（或未提供）並 trim；
+ *   cat 與 level 必須完全符合白名單（含前後空白視為違規）；長度超過上限即違規，不截斷；
+ *   url 必須為正規化後的結果；verify 必須為布林值。
+ * - 若有任一筆違規，回傳 { ok: false, error, violations } 拒絕整批寫入，不做靜默降級或部分寫入。
+ * - C6：violations 僅回傳結構化違規類型（冒號前代碼），不夾帶外部網址或外部文字。
+ */
+function validateBackendAiIntelItems_(part, items, opts) {
+  opts = opts || {};
+  var violations = [];
+  if (!Array.isArray(items) || items.length === 0) {
+    return { ok: false, error: "no_items", violations: ["empty_items"], normalizedItems: [] };
+  }
+  if (items.length > 60) {
+    return { ok: false, error: "too_many_items", violations: ["exceeded_ai_batch_limit"], normalizedItems: [] };
+  }
+
+  var ss = opts.ss || null;
+  try { if (!ss && typeof SpreadsheetApp !== "undefined") ss = SpreadsheetApp.getActiveSpreadsheet(); } catch (eS) {}
+
+  var rawUrlMap = opts.rawUrlMap || null;
+  if (part === "消息摘要" || part === "題材消息") {
+    if (!rawUrlMap && ss) {
+      var rawRows = [];
+      try { rawRows = readRawNews_(ss, 30); } catch (eR) { rawRows = []; }
+      rawUrlMap = {};
+      rawRows.forEach(function(r) {
+        var normU = typeof validateAndNormalizeHttpsUrl_ === "function" ? validateAndNormalizeHttpsUrl_(r.url) : String(r.url || "").trim();
+        if (normU) {
+          rawUrlMap[normU] = {
+            level: r.level === "官方" ? "官方" : "第三方",
+            src: String(r.src || "").trim()
+          };
+        }
+      });
+    }
+    // F2：寫入「消息摘要」或「題材消息」時，若讀不到原始新聞或來源集合為空，一律 fail-closed 整批拒絕
+    if (!rawUrlMap || Object.keys(rawUrlMap).length === 0) {
+      return { ok: false, error: "raw_news_unavailable", violations: ["raw_news_unavailable"], normalizedItems: [] };
+    }
+  }
+
+  var confirmedSet = opts.confirmedThemesSet || null;
+  if (part === "題材消息") {
+    if (!confirmedSet && ss) {
+      confirmedSet = {};
+      try {
+        var thParsed = readThemeMapping_(ss);
+        ((thParsed && thParsed.confirmedThemes) || []).forEach(function(th) {
+          confirmedSet[th] = true;
+        });
+      } catch (eT) {}
+    }
+    // F2：寫入「題材消息」時，若沒有任何已確認題材，一律 fail-closed 整批拒絕
+    if (!confirmedSet || Object.keys(confirmedSet).length === 0) {
+      return { ok: false, error: "no_confirmed_themes", violations: ["no_confirmed_themes"], normalizedItems: [] };
+    }
+  }
+
+  var allowedItemKeys = {
+    cat: 1, code: 1, name: 1, theme: 1, title: 1, summary: 1, value: 1,
+    url: 1, src: 1, level: 1, tc: 1, verify: 1
+  };
+  var stringFields = ["cat", "code", "name", "theme", "title", "summary", "value", "url", "src", "level", "tc"];
+  var ctrlRe = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
+  var inferenceRe = /傳聞|市場傳|外傳|據傳|據悉|預估|推論|可能|疑似|恐將|傳將/;
+  var escFormulaStrict = function(s) {
+    return /^[=+\-@]/.test(s) ? "'" + s : s;
+  };
+
+  var normalizedItems = [];
+
+  for (var i = 0; i < items.length; i++) {
+    var it = items[i];
+    if (!it || typeof it !== "object" || Array.isArray(it)) {
+      violations.push("item[" + i + "]: not_object");
+      continue;
+    }
+    var keys = Object.keys(it);
+    for (var k = 0; k < keys.length; k++) {
+      if (!allowedItemKeys[keys[k]]) {
+        violations.push("item[" + i + "]: unexpected_field");
+      }
+    }
+
+    // C1：嚴格檢查型別（verify 必須為 boolean；其餘欄位若提供必須為 string，不得為陣列/數字/物件）
+    if (typeof it.verify !== "boolean") {
+      violations.push("item[" + i + "]: verify_must_be_boolean");
+    }
+    for (var sf = 0; sf < stringFields.length; sf++) {
+      var fName = stringFields[sf];
+      var fVal = it[fName];
+      if (fVal !== undefined && fVal !== null && typeof fVal !== "string") {
+        violations.push("item[" + i + "]: non_string_field_" + fName);
+      } else if (typeof fVal === "string" && ctrlRe.test(fVal)) {
+        violations.push("item[" + i + "]: control_chars_in_" + fName);
+      }
+    }
+
+    // C1：cat 與 level 不得含前後空白，且必須完全符合白名單
+    var rawCat = typeof it.cat === "string" ? it.cat : "";
+    var rawLevel = typeof it.level === "string" ? it.level : "";
+    if (rawCat !== rawCat.trim()) {
+      violations.push("item[" + i + "]: cat_whitespace_not_allowed");
+    }
+    if (rawLevel !== rawLevel.trim()) {
+      violations.push("item[" + i + "]: level_whitespace_not_allowed");
+    }
+
+    var cat = rawCat.trim();
+    var levelVal = rawLevel.trim();
+    var title = (typeof it.title === "string" ? it.title : "").trim();
+    var summary = (typeof it.summary === "string" ? it.summary : "").trim();
+    var value = (typeof it.value === "string" ? it.value : "").trim();
+    var rawCode = (typeof it.code === "string" ? it.code : "").trim();
+    var rawName = (typeof it.name === "string" ? it.name : "").trim();
+    var rawTheme = (typeof it.theme === "string" ? it.theme : "").trim();
+    var itemName = rawName || rawTheme || "";
+    var rawUrl = (typeof it.url === "string" ? it.url : "").trim();
+    var src = (typeof it.src === "string" ? it.src : "").trim();
+    var tc = (typeof it.tc === "string" ? it.tc : "").trim();
+
+    if (INTEL_CATS.indexOf(cat) < 0) {
+      violations.push("item[" + i + "]: invalid_cat");
+    }
+    if (levelVal !== "官方" && levelVal !== "第三方") {
+      violations.push("item[" + i + "]: invalid_level");
+    }
+
+    // C1：嚴格檢查各欄位長度上限（超過即違規，絕不截斷）
+    var escTitle = escFormulaStrict(title);
+    var escSummary = escFormulaStrict(summary);
+    var escValue = escFormulaStrict(value);
+    var escName = escFormulaStrict(itemName);
+    var escSrc = escFormulaStrict(src);
+    var escTc = escFormulaStrict(tc);
+    var normCode = normalizeCode_(rawCode);
+
+    if (!title || title.length > 200 || escTitle.length > 200) violations.push("item[" + i + "]: bad_title_length");
+    if (!summary || summary.length > 600 || escSummary.length > 600) violations.push("item[" + i + "]: summary_too_long");
+    if (value.length > 200 || escValue.length > 200) violations.push("item[" + i + "]: value_too_long");
+    if (rawCode.length > 12 || normCode.length > 12 || (rawCode && !normCode)) violations.push("item[" + i + "]: bad_code_length");
+    if (itemName.length > 40 || escName.length > 40) violations.push("item[" + i + "]: name_too_long");
+    if (src.length > 80 || escSrc.length > 80) violations.push("item[" + i + "]: src_too_long");
+    if (tc.length > 60 || escTc.length > 60) violations.push("item[" + i + "]: tc_too_long");
+
+    var normUrl = "";
+    if (part === "通知") {
+      if (cat !== "待查證") violations.push("item[" + i + "]: notice_cat_must_be_待查證");
+      if (title.indexOf("【通知】") !== 0) violations.push("item[" + i + "]: notice_title_must_start_with_【通知】");
+      if (it.verify !== true) violations.push("item[" + i + "]: verify_must_be_true_for_non_official_or_inference");
+      if (rawUrl) {
+        normUrl = typeof validateAndNormalizeHttpsUrl_ === "function" ? validateAndNormalizeHttpsUrl_(rawUrl) : "";
+        if (!normUrl || normUrl.length > 500) violations.push("item[" + i + "]: bad_notice_url");
+      }
+    } else {
+      if (part === "題材消息") {
+        if (cat !== "題材") violations.push("item[" + i + "]: theme_part_cat_must_be_題材");
+        if (!itemName) {
+          violations.push("item[" + i + "]: missing_theme_name");
+        } else if (confirmedSet && Object.keys(confirmedSet).length > 0 && !confirmedSet[itemName]) {
+          violations.push("item[" + i + "]: unconfirmed_theme");
+        }
+      } else if (part === "消息摘要") {
+        if (cat !== "個股" && cat !== "待查證") {
+          violations.push("item[" + i + "]: stock_summary_invalid_cat");
+        }
+      }
+
+      normUrl = typeof validateAndNormalizeHttpsUrl_ === "function"
+        ? validateAndNormalizeHttpsUrl_(rawUrl)
+        : (/^https:\/\/[a-z0-9.-]+\.[a-z]{2,}(\/|$)/i.test(rawUrl) ? rawUrl : "");
+      if (!normUrl || normUrl.length > 500) {
+        violations.push("item[" + i + "]: invalid_or_missing_https_url");
+      } else if (rawUrlMap && Object.keys(rawUrlMap).length > 0) {
+        var ref = rawUrlMap[normUrl];
+        if (!ref) {
+          violations.push("item[" + i + "]: url_not_in_raw_news");
+        } else {
+          if (levelVal !== ref.level) {
+            violations.push("item[" + i + "]: level_mismatch");
+          }
+          if (ref.src && src !== ref.src) {
+            violations.push("item[" + i + "]: src_mismatch");
+          }
+        }
+      }
+
+      var needsVerify = levelVal !== "官方" || cat === "待查證" || inferenceRe.test(title) || inferenceRe.test(summary);
+      if (needsVerify && it.verify !== true) {
+        violations.push("item[" + i + "]: verify_must_be_true_for_non_official_or_inference");
+      }
+    }
+
+    var formattedCode = normCode;
+    if (/^\d+$/.test(formattedCode)) formattedCode = "'" + formattedCode;
+    normalizedItems.push(Object.freeze({
+      cat: cat,
+      code: formattedCode,
+      name: escName,
+      title: escTitle,
+      summary: escSummary,
+      value: escValue,
+      url: normUrl ? escFormulaStrict(normUrl) : "",
+      src: escSrc,
+      level: levelVal,
+      tc: escTc,
+      verify: it.verify === true ? "是" : ""
+    }));
+  }
+
+  if (violations.length > 0) {
+    return { ok: false, error: "ai_validation_failed", violations: violations, normalizedItems: [] };
+  }
+  return { ok: true, violations: [], normalizedItems: normalizedItems };
+}
+
+/**
  * 寫入某一「部分」的情報資料 (共用邏輯：HTTP doPost 與伺服器端自動抓取 [如 collectFinMindIntel] 都呼叫這個函式)。
  * part 必須是 INTEL_PARTS 之一；date 為 "yyyy/MM/dd"；items 格式同 doPost 的 items。
  * 只會取代「同一部分」的舊資料，其他部分維持原狀繼續顯示；超過 30 天的資料一律清除 (不分部分)。
  */
-function writeIntelPart_(part, date, session, items, podcastEp) {
+function writeIntelPart_(part, date, session, items, podcastEp, opts) {
   if (INTEL_PARTS.indexOf(part) < 0) return { ok: false, error: "bad_part", allowed: INTEL_PARTS };
   if (!/^\d{4}\/\d{2}\/\d{2}$/.test(String(date))) return { ok: false, error: "bad_date" };
   session = session === "早盤" ? "早盤" : "盤後";
@@ -3109,22 +3469,48 @@ function writeIntelPart_(part, date, session, items, podcastEp) {
 
   var now = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
   var rows = [], rejected = 0;
-  items.forEach(function(it) {
-    if (!it || typeof it !== "object") { rejected++; return; }
-    var cat = INTEL_CATS.indexOf(String(it.cat)) >= 0 ? String(it.cat) : "";
-    var title = intelStr_(it.title, 200);
-    if (!cat || !title) { rejected++; return; }
-    var url = intelStr_(it.url, 500);
-    if (url && !/^https:\/\//i.test(url)) url = "";       // 只接受 https 連結
-    var level = it.level === "官方" ? "官方" : (it.level === "第三方" ? "第三方" : "");
-    var tc = intelStr_(it.tc, 60) || (cat === "股癌" ? "無時間碼" : "");
-    var verify = (it.verify === true || level === "第三方") ? "是" : "";
-    var code = normalizeCode_(intelStr_(it.code, 12));
-    if (/^\d+$/.test(code)) code = "'" + code;          // 強制存成文字，保留 00881 的前導 0
-    rows.push([date, session, cat, code, intelStr_(it.name, 40), title,
-      intelStr_(it.summary, 1500), intelStr_(it.value, 200), url, intelStr_(it.src, 80), level, tc, verify, now, part]);
-  });
-  if (rows.length === 0) return { ok: false, error: "all_items_rejected", rejected: rejected };
+
+  // R1-2, C1 & C2：寫入 AI 相關 part（消息摘要、題材消息、通知）一律強制執行後端驗證（已移除 skipBackendAiValidation），
+  // 並只寫入正規化後的不可變已驗證物件；只要有任一筆違規或被拒即整批拒絕，舊資料保持不變。
+  if (AI_SUMMARY_ALLOWED_PARTS.indexOf(part) >= 0) {
+    var aiCheck = validateBackendAiIntelItems_(part, items, opts);
+    if (!aiCheck.ok) {
+      return { ok: false, error: aiCheck.error, violations: aiCheck.violations };
+    }
+    if (!Array.isArray(aiCheck.normalizedItems) || aiCheck.normalizedItems.length !== items.length) {
+      return { ok: false, error: "ai_validation_failed", violations: ["normalized_count_mismatch"] };
+    }
+    aiCheck.normalizedItems.forEach(function(nit) {
+      rows.push([
+        date, session, nit.cat, nit.code, nit.name, nit.title,
+        nit.summary, nit.value, nit.url, nit.src, nit.level, nit.tc, nit.verify, now, part
+      ]);
+    });
+  } else {
+    items.forEach(function(it) {
+      if (!it || typeof it !== "object") { rejected++; return; }
+      var cat = INTEL_CATS.indexOf(String(it.cat)) >= 0 ? String(it.cat) : "";
+      var title = intelStr_(it.title, 200);
+      if (!cat || !title) { rejected++; return; }
+      var rawUrlStr = String(it.url || "").trim();
+      var normU = "";
+      if (rawUrlStr) {
+        normU = typeof validateAndNormalizeHttpsUrl_ === "function"
+          ? validateAndNormalizeHttpsUrl_(rawUrlStr)
+          : (/^https:\/\//i.test(rawUrlStr) ? intelStr_(rawUrlStr, 500) : "");
+      }
+      var url = normU ? intelStr_(normU, 500) : "";
+      var level = it.level === "官方" ? "官方" : (it.level === "第三方" ? "第三方" : "");
+      var tc = intelStr_(it.tc, 60) || (cat === "股癌" ? "無時間碼" : "");
+      var verify = (it.verify === true || level === "第三方" || cat === "待查證") ? "是" : "";
+      var code = normalizeCode_(intelStr_(it.code, 12));
+      if (/^\d+$/.test(code)) code = "'" + code;          // 強制存成文字，保留 00881 的前導 0
+      var itemName = intelStr_(it.name || it.theme || "", 40);
+      rows.push([date, session, cat, code, itemName, title,
+        intelStr_(it.summary, 1500), intelStr_(it.value, 200), url, intelStr_(it.src, 80), level, tc, verify, now, part]);
+    });
+    if (rows.length === 0) return { ok: false, error: "all_items_rejected", rejected: rejected };
+  }
 
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(20000)) return { ok: false, error: "busy" };
@@ -3138,38 +3524,71 @@ function writeIntelPart_(part, date, session, items, podcastEp) {
     }
     sh.getRange("A:O").setNumberFormat("@");   // 全部存成文字，避免 00881 變成 881、時間被轉成日期
     var cutoff = Utilities.formatDate(new Date(Date.now() - INTEL_KEEP_DAYS * 86400000), "Asia/Taipei", "yyyy/MM/dd");
-    var kept = [], removed = 0, last = sh.getLastRow();
+    var unqCell = function(v) {
+      var s = String(v === undefined || v === null ? "" : v);
+      return s.charAt(0) === "'" ? s.substring(1) : s;
+    };
+    var kept = [], sameDayNotices = [], seenNoticeKeys = {}, removed = 0, last = sh.getLastRow();
     if (last >= 2) {
       sh.getRange(2, 1, last - 1, INTEL_HEADERS.length).getValues().forEach(function(r) {
         var d = r[0] instanceof Date ? Utilities.formatDate(r[0], "Asia/Taipei", "yyyy/MM/dd") : String(r[0]);
         var rPart = String(r[14] || "");
-        if (rPart === part || d < cutoff) { removed++; return; }   // 只刪除「同一部分」的舊資料，其他部分保留
+        if (d < cutoff) { removed++; return; }
+        if (rPart === part) {
+          // F3：「通知」part 同一天的既有列保留，新列加進來（以標題 + 摘要去重，每日最多 50 筆）；其他 part 整批取代
+          if (part === "通知" && d === date) {
+            r[0] = d;
+            var nk = unqCell(r[5]) + "|" + unqCell(r[6]);
+            if (!seenNoticeKeys[nk] && sameDayNotices.length < 50) {
+              seenNoticeKeys[nk] = true;
+              sameDayNotices.push(r);
+            }
+            return;
+          }
+          removed++;
+          return;
+        }
         r[0] = d;
         kept.push(r);
       });
       sh.getRange(2, 1, last - 1, INTEL_HEADERS.length).clearContent();
     }
-    var all = kept.concat(rows);
+    var partRowsToWrite = rows;
+    var addedCount = rows.length;
+    if (part === "通知") {
+      var newlyAdded = 0;
+      rows.forEach(function(nr) {
+        if (sameDayNotices.length >= 50) return;
+        var nk = unqCell(nr[5]) + "|" + unqCell(nr[6]);
+        if (seenNoticeKeys[nk]) return;
+        seenNoticeKeys[nk] = true;
+        sameDayNotices.push(nr);
+        newlyAdded++;
+      });
+      partRowsToWrite = sameDayNotices;
+      addedCount = newlyAdded;
+    }
+    var all = kept.concat(partRowsToWrite);
     if (all.length) sh.getRange(2, 1, all.length, INTEL_HEADERS.length).setValues(all);
     if (podcastEp) PropertiesService.getScriptProperties().setProperty("INTEL_LAST_PODCAST_EP", intelStr_(podcastEp, 20));
     clearMobileCache_();
-    return { ok: true, part: part, date: date, session: session, written: rows.length, rejected: rejected, replacedOrPurged: removed };
+    return {
+      ok: true,
+      part: part,
+      date: date,
+      session: session,
+      written: addedCount,
+      totalPartRows: partRowsToWrite.length,
+      rejected: rejected,
+      replacedOrPurged: removed
+    };
   } finally {
     lock.releaseLock();
   }
 }
 
-/**
- * POST JSON：{ token, part:"台股"|"美股"|"podcast"|"籌碼財報", date:"yyyy/MM/dd", session:"早盤"|"盤後", podcastEp?, items:[{cat,code,name,title,summary,value,url,src,level,tc,verify}] }
- * 各部分各自獨立：重送某一部分只會取代「該部分」舊資料，其他部分維持原狀繼續顯示。
- * 同一部分可重複執行 (等於整批取代該部分)；超過 30 天的資料自動清除 (不分部分)。
- */
-function checkWebappToken_(given) {
-  var need = String(PropertiesService.getScriptProperties().getProperty("WEBAPP_TOKEN") || "").trim();
-  return need.length >= 16 && String(given || "").trim() === need;
-}
-
 function handleMcpPost_(body) {
+  var debugMode = Boolean(body && body.debug === true);
   try {
     var action = String(body.action || "");
     if (action === "run") {
@@ -3181,45 +3600,74 @@ function handleMcpPost_(body) {
         return jsonOut_({ ok: false, error: "Function not found: " + fnName });
       }
       var ret = fn.apply(globalScope, fnArgs);
-      return jsonOut_({ ok: true, fn: fnName, result: ret === undefined ? null : ret, logs: Logger.getLog() });
+      var runOut = { ok: true, fn: fnName, result: ret === undefined ? null : ret };
+      if (debugMode) runOut.logs = Logger.getLog();
+      return jsonOut_(runOut);
     }
 
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var sheetName = String(body.sheet || "").trim();
     if (!sheetName) return jsonOut_({ ok: false, error: "Missing sheet name" });
-    if (action === "replace" && sheetName === "注意處置紀錄" && !body.force) {
-      return jsonOut_({ ok: false, error: "注意處置紀錄為原始紀錄，預設禁止整頁 replace（若確定需覆寫請帶 force: true）" });
+    // R1-7 (s4 #2)：注意處置紀錄禁止透過 replace / append / update_cell 直接寫入（run 依使用者決定維持可執行任意函式）
+    if (sheetName === "注意處置紀錄") {
+      return jsonOut_({ ok: false, error: "forbidden_sheet: 注意處置紀錄禁止透過外部寫入動作修改" });
+    }
+    if (action !== "replace" && action !== "append" && action !== "update_cell") {
+      return jsonOut_({ ok: false, error: "unknown_action: " + action });
     }
 
-    var sheet = ss.getSheetByName(sheetName);
-    if (!sheet) {
-      if (action === "update_cell") return jsonOut_({ ok: false, error: "Sheet not found: " + sheetName });
-      sheet = ss.insertSheet(sheetName);
-    }
-
-    var rows = Array.isArray(body.rows) ? body.rows : [];
-    if (action === "replace") {
-      sheet.clearContents();
-      if (rows.length > 0 && rows[0].length > 0) {
-        sheet.getRange(1, 1, rows.length, rows[0].length).setValues(rows);
+    // C9：寫入前先驗證資料形狀、儲存格型別與 50,000 格上限；驗證通過才取得鎖與修改工作表
+    var rawInputRows = body.rows !== undefined ? body.rows : body.values;
+    var rowCheck = null;
+    if (action === "replace" || action === "append") {
+      rowCheck = validateAndSanitizeMcpRows_(rawInputRows);
+      if (!rowCheck.ok) {
+        return jsonOut_({ ok: false, error: rowCheck.error });
       }
-      return jsonOut_({ ok: true, sheet: sheetName, updatedRows: rows.length, url: ss.getUrl() });
+    } else if (action === "update_cell") {
+      if (!isValidMcpCellValue_(body.value)) {
+        return jsonOut_({ ok: false, error: "invalid_cell_type" });
+      }
     }
-    if (action === "append") {
-      if (rows.length > 0 && rows[0].length > 0) {
+
+    var lock = LockService.getScriptLock();
+    if (!lock.tryLock(20000)) return jsonOut_({ ok: false, error: "busy" });
+    try {
+      var sheet = ss.getSheetByName(sheetName);
+      if (!sheet) {
+        if (action === "update_cell") return jsonOut_({ ok: false, error: "Sheet not found: " + sheetName });
+        sheet = ss.insertSheet(sheetName);
+      }
+
+      if (action === "replace") {
+        sheet.clearContents();
+        sheet.getRange(1, 1, rowCheck.rows.length, rowCheck.colCount).setValues(rowCheck.rows);
+        clearMobileCache_();
+        return jsonOut_({ ok: true, sheet: sheetName, updatedRows: rowCheck.rows.length, url: ss.getUrl() });
+      }
+      if (action === "append") {
         var startRow = sheet.getLastRow() + 1;
-        sheet.getRange(startRow, 1, rows.length, rows[0].length).setValues(rows);
+        sheet.getRange(startRow, 1, rowCheck.rows.length, rowCheck.colCount).setValues(rowCheck.rows);
+        clearMobileCache_();
+        return jsonOut_({ ok: true, sheet: sheetName, updatedRows: rowCheck.rows.length, url: ss.getUrl() });
       }
-      return jsonOut_({ ok: true, sheet: sheetName, updatedRows: rows.length, url: ss.getUrl() });
+      if (action === "update_cell") {
+        var target = sheet.getRange(String(body.range || "A1"));
+        target.setValue(sanitizeMcpSheetCell_(body.value));
+        clearMobileCache_();
+        return jsonOut_({ ok: true, sheet: sheetName, range: body.range, url: ss.getUrl() });
+      }
+      return jsonOut_({ ok: false, error: "unknown_action: " + action });
+    } finally {
+      lock.releaseLock();
     }
-    if (action === "update_cell") {
-      var target = sheet.getRange(String(body.range || "A1"));
-      target.setValue(body.value);
-      return jsonOut_({ ok: true, sheet: sheetName, range: body.range, url: ss.getUrl() });
-    }
-    return jsonOut_({ ok: false, error: "unknown_action: " + action });
   } catch (err) {
-    return jsonOut_({ ok: false, error: String((err && err.stack) || err), logs: Logger.getLog() });
+    var errOut = {
+      ok: false,
+      error: debugMode ? String((err && err.stack) || err) : String((err && err.message) || err)
+    };
+    if (debugMode) errOut.logs = Logger.getLog();
+    return jsonOut_(errOut);
   }
 }
 
@@ -3227,19 +3675,36 @@ function doPost(e) {
   var body;
   try { body = JSON.parse((e && e.postData && e.postData.contents) || "{}"); }
   catch (err) { return jsonOut_({ ok: false, error: "bad_json" }); }
-  var givenToken = body.token || (e && e.parameter && e.parameter.token);
+  var givenToken = String(body.token || (e && e.parameter && e.parameter.token) || "").trim();
 
-  // google-sheets MCP 讀寫與 Apps Script 函式執行 (需 WEBAPP_TOKEN)
+  // google-sheets MCP 讀寫與 Apps Script 函式執行 (僅限 WEBAPP_TOKEN)
   if (body.action === "replace" || body.action === "append" || body.action === "update_cell" || body.action === "run") {
     if (!checkWebappToken_(givenToken)) return jsonOut_({ ok: false, error: "unauthorized" });
     return handleMcpPost_(body);
   }
 
-  if (!checkIntelToken_(givenToken) && !checkWebappToken_(givenToken)) return jsonOut_({ ok: false, error: "unauthorized" });
+  var isWebapp = checkWebappToken_(givenToken);
+  var isIntel = checkIntelToken_(givenToken);
+  var isAiSummary = checkAiSummaryToken_(givenToken);
+  if (!isWebapp && !isIntel && !isAiSummary) {
+    return jsonOut_({ ok: false, error: "unauthorized" });
+  }
+
+  if (body.action === "suggest_themes") {
+    return jsonOut_(suggestConceptThemes(body.proposals || []));
+  }
   if (body.action && body.action !== "intel") return jsonOut_({ ok: false, error: "unknown_action" });
 
   var part = INTEL_PARTS.indexOf(String(body.part)) >= 0 ? String(body.part) : "";
   if (!part) return jsonOut_({ ok: false, error: "bad_part", allowed: INTEL_PARTS });
+
+  // D1：AI_SUMMARY_TOKEN 僅允許寫入 AI_SUMMARY_ALLOWED_PARTS (消息摘要、題材消息、通知)
+  if (isAiSummary && !isIntel && !isWebapp) {
+    if (AI_SUMMARY_ALLOWED_PARTS.indexOf(part) < 0) {
+      return jsonOut_({ ok: false, error: "forbidden_part_for_ai_token", allowed: AI_SUMMARY_ALLOWED_PARTS });
+    }
+  }
+
   var date = String(body.date || "").replace(/-/g, "/");
   var result = writeIntelPart_(part, date, body.session, body.items, body.podcastEp);
   return jsonOut_(result);
@@ -3342,7 +3807,7 @@ function finMindFetch_(dataset, dataId, startDate, endDate) {
     "&start_date=" + startDate + "&end_date=" + endDate +
     (token ? "&token=" + encodeURIComponent(token) : "");
   try {
-    var res = UrlFetchApp.fetch(url, { muteHttpExceptions: true, headers: { "User-Agent": "Mozilla/5.0 (Google-Apps-Script)" } });
+    var res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
     var code = res.getResponseCode();
     var j = null;
     try { j = JSON.parse(res.getContentText()); } catch (eParse) {}
@@ -4161,9 +4626,10 @@ function getMobileWatchlistData(forceRefresh, scope, pocketKey) {
   // 注意/處置風險提示 (兩種 scope 都回傳，讓頂部警告能即時更新；功能尚未啟用時為 null)
   try { result.alerts = readAlertStatus_(ss, result.stocks); } catch (eAlert) { result.alerts = null; }
 
-  // 階段 2：觀察清單與技術體檢 (持股與觀察清單分開；兩種 scope 皆回傳，讓持股卡即時顯示體檢摘要)
+  // 階段 2 & 3：觀察清單、技術體檢與題材對照 (兩種 scope 皆回傳)
   try { result.watchlist = readWatchlist_(ss, true); } catch (eWl) { result.watchlist = []; }
   try { result.diagnosis = readDiagnosisForApi_(ss, result.stocks, result.watchlist); } catch (eDg) { result.diagnosis = { updatedAt: "", holdings: {}, watchlist: {} }; }
+  try { result.themes = buildThemesForApi_(ss, result.stocks, result.watchlist); } catch (eTh) { result.themes = { items: [], confirmedThemes: [], themeStocks: {}, codeThemes: {} }; }
 
   if (holdingsOnly) {
     try { cache.put(CACHE_KEY, JSON.stringify(result), 60); } catch (eH) {}
@@ -4387,12 +4853,17 @@ function getMobileWatchlistDataCombined_(forceRefresh, scope) {
     return { t: t, pnl: pnl, rate: baseForRate > 0 ? Number((pnl / baseForRate * 100).toFixed(3)) : 0 };
   });
 
-  // 階段 2：合併觀察清單與技術體檢
+  // 階段 2 & 3：合併觀察清單、技術體檢與題材對照
   result.watchlist = base.watchlist || [];
   try {
     result.diagnosis = readDiagnosisForApi_(SpreadsheetApp.getActiveSpreadsheet(), result.stocks, result.watchlist);
   } catch (eDgC) {
     result.diagnosis = base.diagnosis || { updatedAt: "", holdings: {}, watchlist: {} };
+  }
+  try {
+    result.themes = buildThemesForApi_(SpreadsheetApp.getActiveSpreadsheet(), result.stocks, result.watchlist);
+  } catch (eThC) {
+    result.themes = base.themes || { items: [], confirmedThemes: [], themeStocks: {}, codeThemes: {} };
   }
 
   if (holdingsOnly) return result;
@@ -5236,6 +5707,7 @@ function buildMobileAppHtml(data, standalone) {
     var INTEL_SECTIONS = [
       { cat: "摘要",     title: "今日重點" },
       { cat: "大盤",     title: "大盤" },
+      { cat: "題材",     title: "題材消息", note: "依已確認題材聚合；旁列同題材持股與觀察股" },
       { cat: "個股",     title: "持股新聞" },
       { cat: "三大法人", title: "三大法人買賣超", note: "資料來源：FinMind" },
       { cat: "月營收",   title: "月營收", note: "資料來源：FinMind" },
@@ -5246,6 +5718,12 @@ function buildMobileAppHtml(data, standalone) {
       { cat: "待查證",   title: "待查證" }
     ];
     var openIntelCodes = {};
+    var selectedIntelTheme = "ALL";
+
+    function setIntelThemeFilter(th) {
+      selectedIntelTheme = th || "ALL";
+      renderIntel(currentData);
+    }
 
     function intelItems(data) { return (data && data.intel && data.intel.items) || []; }
     function intelByCode(data) {
@@ -5276,27 +5754,78 @@ function buildMobileAppHtml(data, standalone) {
       var box = document.getElementById("intel-list");
       var head = document.getElementById("intel-head");
       var badge = document.getElementById("intel-badge");
-      var items = intelItems(data);
-      badge.innerText = items.length;
-      badge.style.display = items.length ? "" : "none";
-      if (!items.length) {
+      var allItems = intelItems(data);
+      badge.innerText = allItems.length;
+      badge.style.display = allItems.length ? "" : "none";
+      if (!allItems.length) {
         head.innerHTML = "";
         box.innerHTML = '<div class="intel-empty">尚無情報資料</div>';
         return;
       }
       var parts = data.intel.parts || {};
-      var partLine = ["台股", "美股", "podcast", "籌碼財報"].filter(function(p) { return parts[p]; }).map(function(p) {
+      var partLine = ["台股", "消息摘要", "題材消息", "通知", "美股", "podcast", "籌碼財報"].filter(function(p) { return parts[p]; }).map(function(p) {
         return esc(p) + " " + esc(parts[p].date) + "（" + esc((parts[p].sessions || []).join("、")) + "）";
       }).join("　｜　");
       head.innerHTML = '<span>' + partLine + '</span><span>寫入 ' + esc(data.intel.writtenAt || "") + '</span>';
-      var html = "";
+
+      // 3-3 題材篩選器與同題材持股/觀察股對應
+      var themeObj = (data && data.themes) || {};
+      var themeStocksMap = themeObj.themeStocks || {};
+      var codeThemesMap = themeObj.codeThemes || {};
+      var themeList = (themeObj.confirmedThemes || []).slice();
+      allItems.forEach(function(it) {
+        if (it.cat === "題材") {
+          var tName = String(it.name || it.theme || "").trim();
+          if (tName && themeList.indexOf(tName) === -1) themeList.push(tName);
+        }
+      });
+      if (selectedIntelTheme !== "ALL" && themeList.indexOf(selectedIntelTheme) === -1) {
+        selectedIntelTheme = "ALL";
+      }
+
+      var filterBarHtml = "";
+      if (themeList.length > 0) {
+        filterBarHtml = '<div id="intel-theme-filter" style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 10px;">' +
+          '<div class="range-chip' + (selectedIntelTheme === "ALL" ? ' active' : '') + '" onclick="setIntelThemeFilter(&quot;ALL&quot;)">全部題材</div>' +
+          themeList.map(function(th) {
+            var active = selectedIntelTheme === th;
+            return '<div class="range-chip' + (active ? ' active' : '') + '" onclick="setIntelThemeFilter(' + esc(JSON.stringify(th)) + ')">🏷 ' + esc(th) + '</div>';
+          }).join("") +
+        '</div>';
+      }
+
+      var matchItemTheme = function(it, targetTheme) {
+        if (!targetTheme || targetTheme === "ALL") return true;
+        if (it.cat === "題材" && String(it.name || it.theme || "").trim() === targetTheme) return true;
+        if (it.code && Array.isArray(codeThemesMap[it.code]) && codeThemesMap[it.code].indexOf(targetTheme) !== -1) return true;
+        return false;
+      };
+      var items = allItems.filter(function(it) { return matchItemTheme(it, selectedIntelTheme); });
+
+      var buildSameThemePeersHtml = function(themeName) {
+        if (!themeName) return "";
+        var peers = themeStocksMap[themeName] || [];
+        if (!peers.length) return "";
+        var holdArr = [], watchArr = [];
+        peers.forEach(function(p) {
+          var lbl = p.code + (p.name ? " " + p.name : "");
+          if (p.role === "觀察") watchArr.push(lbl);
+          else holdArr.push(lbl);
+        });
+        var segs = [];
+        if (holdArr.length) segs.push("持股：" + holdArr.join("、"));
+        if (watchArr.length) segs.push("觀察：" + watchArr.join("、"));
+        return '<div class="intel-theme-peers" style="font-size:11px;color:#93c5fd;margin-top:4px;">🏷 同題材（' + esc(themeName) + '）｜' + esc(segs.join("　")) + '</div>';
+      };
+
+      var html = filterBarHtml;
       INTEL_SECTIONS.forEach(function(sec) {
         var list = [], seen = {};
         items.forEach(function(it) {          /* 同分類、同標題與摘要的多檔個股合併成一張卡 */
           if (it.cat !== sec.cat) return;
           var k = it.title + "|" + it.summary + "|" + it.url;
           if (it.code && seen[k]) { seen[k].codes.push(it.code + " " + it.name); return; }
-          var c = { it: it, codes: it.code ? [it.code + " " + it.name] : [] };
+          var c = { it: it, codes: it.code ? [it.code + (it.name && it.cat !== "題材" ? " " + it.name : "")] : [] };
           if (it.code) seen[k] = c;
           list.push(c);
         });
@@ -5305,9 +5834,16 @@ function buildMobileAppHtml(data, standalone) {
         list.forEach(function(c) {
           var it = c.it;
           var cls = it.level === "第三方" ? " third" : (it.level === "官方" ? " official" : "");
+          var themeTag = it.cat === "題材" ? String(it.name || it.theme || "").trim() : "";
+          var peersHtml = themeTag ? buildSameThemePeersHtml(themeTag) : "";
           html += '<div class="intel-card' + cls + '">' +
-            '<div class="intel-title">' + (c.codes.length === 1 ? '<span class="ic-code">' + esc(c.codes[0]) + '</span>' : '') + esc(it.title) +
-              (c.codes.length > 1 ? '<div class="ic-codes">' + esc(c.codes.join("、")) + '</div>' : '') + '</div>' +
+            '<div class="intel-title">' +
+              (themeTag ? '<span class="ic-code">🏷 ' + esc(themeTag) + '</span>' : '') +
+              (c.codes.length === 1 ? '<span class="ic-code">' + esc(c.codes[0]) + '</span>' : '') +
+              esc(it.title) +
+              (c.codes.length > 1 ? '<div class="ic-codes">' + esc(c.codes.join("、")) + '</div>' : '') +
+            '</div>' +
+            peersHtml +
             (it.value ? '<div class="intel-value">' + esc(it.value) + '</div>' : '') +
             (it.summary ? '<div class="intel-sum">' + esc(it.summary) + '</div>' : '') +
             '<div class="intel-meta">' + intelMetaHtml(it) + '</div>' +
@@ -5315,7 +5851,7 @@ function buildMobileAppHtml(data, standalone) {
         });
         html += '</div>';
       });
-      box.innerHTML = html;
+      box.innerHTML = html || (filterBarHtml + '<div class="intel-empty">此題材尚無情報資料</div>');
     }
 
     /* ★ 持股排序 (記住上次選擇) ★ */
@@ -6149,6 +6685,8 @@ function buildMobileAppHtml(data, standalone) {
       var fRatio = function(v) { return v === null || v === undefined || isNaN(v) ? "-" : v.toFixed(2); };
       var fDays = function(v) { return v === null || v === undefined || isNaN(v) ? "-" : v.toFixed(1) + " 日"; };
       var dt = st.dayTrade || { count: 0, winRate: null, totalPnl: 0 };
+      var sw = st.swing || { count: 0, avgWinHoldDays: null, medianWinHoldDays: null, avgLossHoldDays: null, medianLossHoldDays: null };
+      var lt = st.longTerm || { count: 0, avgWinHoldDays: null, medianWinHoldDays: null, avgLossHoldDays: null, medianLossHoldDays: null };
 
       var pocketCmpHtml = "";
       if (data && data.pocket === "combined" && data.tradeLotsByPocket) {
@@ -6176,8 +6714,10 @@ function buildMobileAppHtml(data, standalone) {
             '<div class="perf-tile"><div class="perf-tile-label">平均獲利 / 平均虧損</div>' +
               '<div class="perf-tile-val"><span class="text-up">' + fmtMoney(st.avgWin) + '</span> / <span class="text-down">' + fmtMoney(st.avgLoss) + '</span></div>' +
               '<div class="perf-tile-sub">報酬率 ' + fmtPct(st.avgWinPct) + ' / ' + fmtPct(st.avgLossPct) + '</div></div>' +
-            '<div class="perf-tile"><div class="perf-tile-label">平均持有天數 (日曆日)</div>' +
-              '<div class="perf-tile-val">勝 ' + fDays(st.avgWinHoldDays) + ' / 敗 ' + fDays(st.avgLossHoldDays) + '</div>' +
+            '<div class="perf-tile"><div class="perf-tile-label">持有天數（均 / 中位數）</div>' +
+              '<div class="perf-tile-val">勝 ' + fDays(st.avgWinHoldDays) + '（中位 ' + fDays(st.medianWinHoldDays) + '） / 敗 ' + fDays(st.avgLossHoldDays) + '（中位 ' + fDays(st.medianLossHoldDays) + '）</div>' +
+              '<div class="perf-tile-sub">波段(≤180日) ' + sw.count + ' 筆：勝 ' + fDays(sw.avgWinHoldDays) + '(中位 ' + fDays(sw.medianWinHoldDays) + ') / 敗 ' + fDays(sw.avgLossHoldDays) + '(中位 ' + fDays(sw.medianLossHoldDays) + ')</div>' +
+              '<div class="perf-tile-sub">長期(>180日) ' + lt.count + ' 筆：勝 ' + fDays(lt.avgWinHoldDays) + '(中位 ' + fDays(lt.medianWinHoldDays) + ') / 敗 ' + fDays(lt.avgLossHoldDays) + '(中位 ' + fDays(lt.medianLossHoldDays) + ')</div>' +
               '<div class="perf-tile-sub">當沖（買日=賣日）' + dt.count + ' 筆・損益 ' + fmtMoney(dt.totalPnl) + (dt.count ? '・勝率 ' + fRate(dt.winRate) : '') + '</div></div>' +
             '<div class="perf-tile"><div class="perf-tile-label">交易成本（估算，未計手續費折扣）</div>' +
               '<div class="perf-tile-val">' + Math.round(st.tradeCost).toLocaleString() + ' 元</div>' +
@@ -7132,7 +7672,7 @@ function alertTradingDays_(anchor, n) {
 }
 
 function alertFetch_(url, options) {
-  var opt = { muteHttpExceptions: true, headers: { "User-Agent": "Mozilla/5.0 (Google-Apps-Script)", "Accept": "application/json" } };
+  var opt = { muteHttpExceptions: true, headers: { "Accept": "application/json" } };
   if (options) Object.keys(options).forEach(function (k) { opt[k] = options[k]; });
   var res = UrlFetchApp.fetch(url, opt);
   var status = res.getResponseCode();
@@ -7409,10 +7949,10 @@ function alertComputeStatus_(rows, cfg, anchor, today, first) {
       if (counted) di.counted = true;
       if (used) di.used = true;
       if (bad) di.bad = true;
-      myDetail.push([code, e.name, r.date, "注意", ks.length ? ks.join(",") : "無款別資訊", counted ? "是" : (used ? "否(已用於 " + resetDate + " 公布的處置)" : "否(第" + (kuanMax + 1) + "款以後)"), idx10[r.date] ? "是" : "否", bad ? "⚠ 日期早於說明內的日期" : "", String(r.note || "").slice(0, 80)]);
+      myDetail.push([code, intelStr_(e.name, 40), r.date, "注意", ks.length ? ks.join(",") : "無款別資訊", counted ? "是" : (used ? "否(已用於 " + resetDate + " 公布的處置)" : "否(第" + (kuanMax + 1) + "款以後)"), idx10[r.date] ? "是" : "否", bad ? "⚠ 日期早於說明內的日期" : "", intelStr_(String(r.note || "").slice(0, 80), 80)]);
     });
     e.disposals.forEach(function (d) {
-      myDetail.push([code, e.name, d.date, "處置", (d.start || "?") + "~" + (d.end || "?"), "", "", "", String(d.note || "").slice(0, 80)]);
+      myDetail.push([code, intelStr_(e.name, 40), d.date, "處置", (d.start || "?") + "~" + (d.end || "?"), "", "", "", intelStr_(String(d.note || "").slice(0, 80), 80)]);
     });
     var detailText = Object.keys(dayInfo).sort().reverse().map(function (d) {
       var di = dayInfo[d];
@@ -7526,7 +8066,23 @@ function alertRecomputeStatus_(ss) {
   if (last >= 2) sh.getRange(2, 1, last - 1, ALERT_STATUS_HEADERS.length).clearContent();
   if (res.items.length) {
     var vals = res.items.map(function (x) {
-      return [x.code, x.name, x.market, x.level, x.label, x.reasons.join(" | "), x.consec, x.w10, x.w30, x.start, x.end, x.anchor, x.detail, x.window, JSON.stringify(x.timeline)];
+      return [
+        x.code,
+        intelStr_(x.name, 40),
+        intelStr_(x.market, 10),
+        intelStr_(x.level, 20),
+        intelStr_(x.label, 20),
+        intelStr_(x.reasons.join(" | "), 1000),
+        x.consec,
+        x.w10,
+        x.w30,
+        intelStr_(x.start, 20),
+        intelStr_(x.end, 20),
+        intelStr_(x.anchor, 20),
+        intelStr_(x.detail, 500),
+        intelStr_(x.window, 50),
+        intelStr_(JSON.stringify(x.timeline), 5000)
+      ];
     });
     sh.getRange(2, 1, vals.length, ALERT_STATUS_HEADERS.length).setValues(vals);
   }
@@ -7535,7 +8091,12 @@ function alertRecomputeStatus_(ss) {
   dsh.getRange("A:I").setNumberFormat("@");
   var dlast = dsh.getLastRow();
   if (dlast >= 2) dsh.getRange(2, 1, dlast - 1, ALERT_DETAIL_HEADERS.length).clearContent();
-  if (res.detailRows && res.detailRows.length) dsh.getRange(2, 1, res.detailRows.length, ALERT_DETAIL_HEADERS.length).setValues(res.detailRows);
+  if (res.detailRows && res.detailRows.length) {
+    var safeDetailRows = res.detailRows.map(function (dr) {
+      return dr.map(function (cell) { return typeof cell === "string" ? intelStr_(cell, 500) : cell; });
+    });
+    dsh.getRange(2, 1, safeDetailRows.length, ALERT_DETAIL_HEADERS.length).setValues(safeDetailRows);
+  }
   props.setProperty("ALERT_PARTIAL", res.partial ? "1" : "0");
   return { ok: true, count: res.items.length, partial: res.partial };
 }
@@ -7641,8 +8202,8 @@ function collectAttentionDisposition() {
       var k = [x.date, x.market, x.type, x.code, x.start].join("|");
       if (seen[k]) return;
       seen[k] = true;
-      var code = /^\d+$/.test(x.code) ? "'" + x.code : x.code;   // 強制存成文字，保留 00881 的前導 0
-      fresh.push([x.date, x.market, x.type, code, x.name, x.note, x.start, x.end, stamp]);
+      var code = /^\d+$/.test(x.code) ? "'" + x.code : intelStr_(x.code, 20);   // 強制存成文字，保留 00881 的前導 0
+      fresh.push([x.date, intelStr_(x.market, 10), intelStr_(x.type, 10), code, intelStr_(x.name, 40), intelStr_(x.note, 500), intelStr_(x.start, 20), intelStr_(x.end, 20), stamp]);
       added++;
     });
     if (pruned > 0) {
@@ -7714,7 +8275,7 @@ function testAttentionBackfill() {
   var lines = [];
   function probe(label, url) {
     try {
-      var res = UrlFetchApp.fetch(url, { muteHttpExceptions: true, headers: { "User-Agent": "Mozilla/5.0 (Google-Apps-Script)", "Accept": "application/json" } });
+      var res = UrlFetchApp.fetch(url, { muteHttpExceptions: true, headers: { "Accept": "application/json" } });
       var status = res.getResponseCode(), body = res.getContentText() || "";
       var head = "【" + label + "】HTTP " + status + "，長度 " + body.length + "\n   " + url;
       var json = null;
@@ -7867,8 +8428,8 @@ function backfillAttentionDisposition(days) {
       var k = [x.date, x.market, x.type, x.code, x.start].join("|");
       if (seen[k] || x.date < cutoff) { skipped++; return; }
       seen[k] = true;
-      var code = /^\d+$/.test(x.code) ? "'" + x.code : x.code;
-      fresh.push([x.date, x.market, x.type, code, x.name, x.note, x.start, x.end, stamp]);
+      var code = /^\d+$/.test(x.code) ? "'" + x.code : intelStr_(x.code, 20);
+      fresh.push([x.date, intelStr_(x.market, 10), intelStr_(x.type, 10), code, intelStr_(x.name, 40), intelStr_(x.note, 500), intelStr_(x.start, 20), intelStr_(x.end, 20), stamp]);
       added++;
     });
     if (fresh.length) sh.getRange(sh.getLastRow() + 1, 1, fresh.length, ALERT_LOG_HEADERS.length).setValues(fresh);
@@ -8218,8 +8779,7 @@ function fetchOhlcvFor_(codeList, opts) {
     var resps = UrlFetchApp.fetchAll(codes.map(function(c, i) {
       return {
         url: klineUrl_(c, etfFlags[i]),
-        muteHttpExceptions: true,
-        headers: { "User-Agent": "Mozilla/5.0 (Google-Apps-Script)" }
+        muteHttpExceptions: true
       };
     }));
     var bad = [];
@@ -8713,8 +9273,11 @@ function computeDivergence_(bars, pivots, kdInfo, macdInfo) {
  * 2-3 純函式：相對強弱 RS (5 日與 20 日報酬差百分點；「★ 強於大盤」= 大盤當日下跌而個股收紅，或 5 日 RS > +3)
  */
 function computeRS_(stockBars, benchBars) {
-  if (!Array.isArray(stockBars) || stockBars.length < 2 || !Array.isArray(benchBars) || benchBars.length < 2) {
+  if (!Array.isArray(stockBars) || stockBars.length < 2) {
     return { rs5d: null, rs20d: null, strongerThanMarket: false, label: "-" };
+  }
+  if (!Array.isArray(benchBars) || benchBars.length < 2) {
+    return { rs5d: null, rs20d: null, strongerThanMarket: false, label: "不可用" };
   }
   var sLen = stockBars.length;
   var bLen = benchBars.length;
@@ -9245,26 +9808,98 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride) {
   var otcBars = ohlcvRes.ohlcv["OTC000"] || [];
   var stamp = Utilities.formatDate(now, "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
 
-  var rowsOut = [];
-  targets.forEach(function(t) {
-    var bars = ohlcvRes.ohlcv[t.code] || [];
-    if (!bars.length) return;
-    var bench = t.market === "上櫃" ? (otcBars.length ? otcBars : tseBars) : (tseBars.length ? tseBars : otcBars);
-    var d = computeStockDiagnosis_(t.code, t, bars, bench, CONFIG.SIGNAL);
-    if (d) rowsOut.push(diagnosisToSheetRow_(d, stamp));
-  });
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return { ok: false, error: "busy" };
+  try {
+    var existingRowByCode = {};
+    var shExisting = ss.getSheetByName(DIAGNOSIS_SHEET_NAME);
+    if (shExisting && shExisting.getLastRow() >= 2) {
+      var oldVals = shExisting.getRange(2, 1, shExisting.getLastRow() - 1, DIAGNOSIS_HEADERS.length).getValues();
+      oldVals.forEach(function(r) {
+        var rawC = String(r[0] === undefined || r[0] === null ? "" : r[0]).replace(/^'/, "").trim();
+        var c = normalizeCode_(rawC);
+        if (c) existingRowByCode[c] = r.slice();
+      });
+    }
 
-  var sh = alertGetSheet_(ss, DIAGNOSIS_SHEET_NAME, DIAGNOSIS_HEADERS);
-  sh.getRange("A:A").setNumberFormat("@");
-  if (sh.getLastRow() >= 2) {
-    sh.getRange(2, 1, sh.getLastRow() - 1, DIAGNOSIS_HEADERS.length).clearContent();
+    var rowsOut = [];
+    var freshSuccessCount = 0;
+    var stalePreservedCodes = [];
+    var diagFailed = [];
+
+    targets.forEach(function(t) {
+      var bars = ohlcvRes.ohlcv[t.code] || [];
+      var d = null;
+      var rowForSheet = null;
+      var diagErr = "";
+      if (bars.length) {
+        // R1-7 (s4 #4)：大盤指數失敗時不得以另一市場指數替代，直接傳入空陣列使 RS 標記為「不可用」
+        var bench = t.market === "上櫃" ? otcBars : tseBars;
+        try {
+          d = computeStockDiagnosis_(t.code, t, bars, bench, CONFIG.SIGNAL);
+          if (d) {
+            rowForSheet = diagnosisToSheetRow_(d, stamp);
+          }
+        } catch (eDiag) {
+          d = null;
+          rowForSheet = null;
+          diagErr = String((eDiag && eDiag.message) || eDiag);
+        }
+      }
+      // C8：無 K 棒、或 computeStockDiagnosis_ 回傳 null / 拋出例外時，一律視為單檔失敗：保留舊列並標示「資料過期」，其他股票照常處理
+      if (!bars.length || !d || !rowForSheet) {
+        if (bars.length && (!d || !rowForSheet)) {
+          diagFailed.push(t.code + "(" + (diagErr || "計算結果為空") + ")");
+        }
+        if (existingRowByCode[t.code]) {
+          var staleRow = existingRowByCode[t.code].slice();
+          var origDate = String(staleRow[4] || "").replace(/^'/, "").trim();
+          staleRow[34] = intelStr_("資料過期（原資料日 " + (origDate || "未知") + "）", 40);
+          rowsOut.push(staleRow);
+          stalePreservedCodes.push(t.code);
+        }
+        return;
+      }
+      rowsOut.push(rowForSheet);
+      freshSuccessCount++;
+    });
+
+    var combinedFailed = (ohlcvRes.failed || []).concat(diagFailed);
+
+    if (freshSuccessCount === 0) {
+      Logger.log("⚠️ 技術體檢全部目標皆抓取或計算失敗，保留原工作表不覆寫。");
+      return {
+        ok: false,
+        error: "all_targets_failed",
+        count: 0,
+        stalePreservedCount: stalePreservedCodes.length,
+        failed: combinedFailed,
+        fetchedCount: ohlcvRes.fetchedCount
+      };
+    }
+
+    // C8：先把要寫入的全部資料 rowsOut 準備好，再一次清除並寫入（不先清再算）
+    var sh = alertGetSheet_(ss, DIAGNOSIS_SHEET_NAME, DIAGNOSIS_HEADERS);
+    sh.getRange("A:A").setNumberFormat("@");
+    if (sh.getLastRow() >= 2) {
+      sh.getRange(2, 1, sh.getLastRow() - 1, DIAGNOSIS_HEADERS.length).clearContent();
+    }
+    if (rowsOut.length) {
+      sh.getRange(2, 1, rowsOut.length, DIAGNOSIS_HEADERS.length).setValues(rowsOut);
+    }
+    clearMobileCache_();
+    Logger.log("✅ 技術體檢更新完成：成功 " + freshSuccessCount + " 檔，保留舊列 " + stalePreservedCodes.length + " 檔，失敗 " + combinedFailed.length + " 檔");
+    return {
+      ok: true,
+      count: freshSuccessCount,
+      totalRows: rowsOut.length,
+      stalePreservedCodes: stalePreservedCodes,
+      failed: combinedFailed,
+      fetchedCount: ohlcvRes.fetchedCount
+    };
+  } finally {
+    lock.releaseLock();
   }
-  if (rowsOut.length) {
-    sh.getRange(2, 1, rowsOut.length, DIAGNOSIS_HEADERS.length).setValues(rowsOut);
-  }
-  clearMobileCache_();
-  Logger.log("✅ 技術體檢更新完成：共 " + rowsOut.length + " 檔，失敗 " + ohlcvRes.failed.length + " 檔");
-  return { ok: true, count: rowsOut.length, failed: ohlcvRes.failed, fetchedCount: ohlcvRes.fetchedCount };
 }
 
 /**
@@ -9547,15 +10182,45 @@ function evaluateSignalFollowup_(ohlcvByCode, signalCfg) {
   var totalFalseAlarms = with10d.filter(function(e) { return e.after10d.recovered; }).length;
   var falseAlarmRate10d = with10d.length > 0 ? (totalFalseAlarms / with10d.length * 100) : 0;
 
-  // 檢查最近兩個滾動週期 (例如前半週與後半週 / 連續 2 週視窗) 是否破 2 後 10 日內收復比例皆 > 50%
+  // R2 (清單 15)：以實際交易日曆切分最近兩個 5 交易日視窗（第 6~10 個已到期交易日 vs 最近第 1~5 個已到期交易日）
+  var calSet = {};
+  codes.forEach(function(code) {
+    var bars = ohlcvByCode[code] || [];
+    for (var bi = 0; bi < bars.length; bi++) {
+      var dStr = String(bars[bi][0] || "");
+      if (dStr) calSet[dStr] = true;
+    }
+  });
+  var allCalDates = Object.keys(calSet).sort();
+
   var persistentBias = false;
-  if (with10d.length >= 4) {
-    var mid = Math.floor(with10d.length / 2);
-    var w1 = with10d.slice(0, mid);
-    var w2 = with10d.slice(mid);
-    var r1 = w1.filter(function(e) { return e.after10d.recovered; }).length / w1.length;
-    var r2 = w2.filter(function(e) { return e.after10d.recovered; }).length / w2.length;
-    if (r1 > 0.5 && r2 > 0.5) persistentBias = true;
+  var week1Stats = { count: 0, falseAlarmRate: null };
+  var week2Stats = { count: 0, falseAlarmRate: null };
+
+  if (with10d.length >= 2 && allCalDates.length >= 10) {
+    var latestMaturedDate = with10d[with10d.length - 1].date;
+    var anchorIdx = allCalDates.indexOf(latestMaturedDate);
+    if (anchorIdx < 0) anchorIdx = allCalDates.length - 1;
+    var w2Dates = {};
+    var w1Dates = {};
+    for (var wi = Math.max(0, anchorIdx - 4); wi <= anchorIdx; wi++) {
+      w2Dates[allCalDates[wi]] = true;
+    }
+    var w1End = Math.max(0, anchorIdx - 4) - 1;
+    for (var wj = Math.max(0, w1End - 4); wj <= w1End; wj++) {
+      w1Dates[allCalDates[wj]] = true;
+    }
+    var w1 = with10d.filter(function(e) { return Boolean(w1Dates[e.date]); });
+    var w2 = with10d.filter(function(e) { return Boolean(w2Dates[e.date]); });
+    week1Stats.count = w1.length;
+    week2Stats.count = w2.length;
+    if (w1.length >= 1 && w2.length >= 1) {
+      var r1 = w1.filter(function(e) { return e.after10d.recovered; }).length / w1.length;
+      var r2 = w2.filter(function(e) { return e.after10d.recovered; }).length / w2.length;
+      week1Stats.falseAlarmRate = r1 * 100;
+      week2Stats.falseAlarmRate = r2 * 100;
+      if (r1 > 0.5 && r2 > 0.5) persistentBias = true;
+    }
   }
 
   var notificationItem = null;
@@ -9693,3 +10358,1427 @@ function runSignalBacktestToSheet() {
   }
   return bt;
 }
+
+/* =====================================================================
+ * ★ 階段 3：消息面與題材（3-1 題材對照、3-2 消息原始擷取、3-3 題材情報、3-4 排程介面） ★
+ * ===================================================================== */
+
+var THEME_SHEET_NAME = "題材對照";
+var THEME_HEADERS = ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日"];
+
+var RAW_NEWS_SHEET_NAME = "消息原始";
+var RAW_NEWS_HEADERS = ["日期", "代號", "題材", "標題", "連結", "來源名稱", "來源等級", "擷取時間"];
+var RAW_NEWS_KEEP_DAYS = 30;
+
+var TWSE_COMPANY_BASIC_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap03_L";
+var TPEX_COMPANY_BASIC_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O";
+var TWSE_MATERIAL_INFO_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap04_L";
+var TPEX_MATERIAL_INFO_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap04_O";
+
+// 證交所 / 櫃買中心公開資訊觀測站官方產業別代號對照表
+var TW_OFFICIAL_INDUSTRY_MAP = {
+  "01": "水泥工業", "02": "食品工業", "03": "塑膠工業", "04": "紡織纖維",
+  "05": "電機機械", "06": "電器電纜", "07": "化學生技醫療", "08": "玻璃陶瓷",
+  "09": "造紙工業", "10": "鋼鐵工業", "11": "橡膠工業", "12": "汽車工業",
+  "13": "電子工業", "14": "建材營造業", "15": "航運業", "16": "觀光餐旅",
+  "17": "金融保險業", "18": "貿易百貨業", "19": "綜合", "20": "其他業",
+  "21": "化學工業", "22": "生技醫療業", "23": "油電燃氣業", "24": "半導體業",
+  "25": "電腦及週邊設備業", "26": "光電業", "27": "通信網路業", "28": "電子零組件業",
+  "29": "電子通路業", "30": "資訊服務業", "31": "其他電子業", "32": "文化創意業",
+  "33": "農業科技業", "34": "電子商務", "35": "綠能環保", "36": "數位雲端",
+  "37": "運動休閒", "38": "居家生活", "80": "管理股票", "91": "存託憑證"
+};
+
+/**
+ * 3-1 純函式：將官方產業別代號（如 "24"）轉為中文產業名稱（如 "半導體業"）
+ */
+function resolveOfficialIndustryName_(rawCodeOrName, stockCode) {
+  var s = String(rawCodeOrName === undefined || rawCodeOrName === null ? "" : rawCodeOrName).trim();
+  if (!s) {
+    return /^00/.test(String(stockCode || "").trim()) ? "ETF" : "";
+  }
+  var padded = /^\d+$/.test(s) ? ("0" + parseInt(s, 10)).slice(-2) : s;
+  if (TW_OFFICIAL_INDUSTRY_MAP[padded]) return TW_OFFICIAL_INDUSTRY_MAP[padded];
+  if (TW_OFFICIAL_INDUSTRY_MAP[s]) return TW_OFFICIAL_INDUSTRY_MAP[s];
+  return s;
+}
+
+/**
+ * 3-1 純函式：解析證交所 (t187ap03_L) 與櫃買 (mopsfin_t187ap03_O) 全市場公司基本資料 OpenAPI
+ * @return {Object} { [code]: { code, name, fullName, market, officialIndustryCode, officialIndustry } }
+ */
+function parseOfficialCompanyBasic_(twseJson, tpexJson) {
+  var map = {};
+  (Array.isArray(twseJson) ? twseJson : []).forEach(function(r) {
+    if (!r || typeof r !== "object") return;
+    var code = normalizeCode_(r["公司代號"] || r.CompanyCode || "");
+    if (!code) return;
+    var indCode = String(r["產業別"] || "").trim();
+    map[code] = {
+      code: code,
+      name: String(r["公司簡稱"] || r["公司名稱"] || "").trim(),
+      fullName: String(r["公司名稱"] || "").trim(),
+      market: "上市",
+      officialIndustryCode: indCode,
+      officialIndustry: resolveOfficialIndustryName_(indCode, code)
+    };
+  });
+  (Array.isArray(tpexJson) ? tpexJson : []).forEach(function(r) {
+    if (!r || typeof r !== "object") return;
+    var code = normalizeCode_(r["SecuritiesCompanyCode"] || r["公司代號"] || "");
+    if (!code) return;
+    var indCode = String(r["SecuritiesIndustryCode"] || r["產業別"] || "").trim();
+    map[code] = {
+      code: code,
+      name: String(r["CompanyAbbreviation"] || r["CompanyName"] || r["公司簡稱"] || "").trim(),
+      fullName: String(r["CompanyName"] || r["公司名稱"] || "").trim(),
+      market: "上櫃",
+      officialIndustryCode: indCode,
+      officialIndustry: resolveOfficialIndustryName_(indCode, code)
+    };
+  });
+  return map;
+}
+
+/**
+ * 3-1 純函式：切分概念題材字串（支援「、」「，」「,」「/」「;」）
+ */
+function splitConceptThemes_(str) {
+  var s = String(str || "").trim();
+  if (!s) return [];
+  var out = [], seen = {};
+  s.split(/[、,，/;；]+/).forEach(function(part) {
+    var t = part.trim();
+    if (t && !seen[t]) {
+      seen[t] = true;
+      out.push(t);
+    }
+  });
+  return out;
+}
+
+/**
+ * 3-1 純函式：解析「題材對照」工作表列
+ * 欄位：代號、名稱、市場、官方產業別、概念題材、題材來源、確認狀態、更新日
+ * 規則：只有確認狀態 === "已確認" 的概念題材，才納入 confirmedThemes 與題材聚合！
+ */
+function parseThemeMappingRows_(rows) {
+  var arr = Array.isArray(rows) ? rows : [];
+  if (!arr.length) {
+    return { items: [], confirmedThemes: [], codeToConfirmedThemes: {}, themeToCodes: {} };
+  }
+  var startIdx = 0;
+  var firstCell = String((arr[0] && arr[0][0]) || "").trim();
+  if (firstCell === "代號" || firstCell === "股號" || firstCell.toLowerCase() === "code") {
+    startIdx = 1;
+  }
+  var unq = function(v) {
+    var s = String(v === undefined || v === null ? "" : v).trim();
+    return s.charAt(0) === "'" ? s.substring(1) : s;
+  };
+  var fmtDate = function(v) {
+    if (!v) return "";
+    if (v instanceof Date) return Utilities.formatDate(v, "Asia/Taipei", "yyyy/MM/dd");
+    return unq(v);
+  };
+
+  var items = [];
+  var confirmedSet = {};
+  var confirmedThemes = [];
+  var codeToConfirmedThemes = {};
+  var themeToCodes = {};
+
+  for (var i = startIdx; i < arr.length; i++) {
+    var r = arr[i];
+    if (!Array.isArray(r)) continue;
+    var code = normalizeCode_(unq(r[0]));
+    if (!code) continue;
+    var name = unq(r[1]);
+    var market = unq(r[2]);
+    var officialIndustry = unq(r[3]);
+    var conceptRaw = unq(r[4]);
+    var themes = splitConceptThemes_(conceptRaw);
+    var source = unq(r[5]) || (themes.length ? "AI 建議" : "官方");
+    var status = unq(r[6]) === "已確認" ? "已確認" : "待確認";
+    var updatedAt = fmtDate(r[7]);
+    var isConfirmed = (status === "已確認");
+
+    var item = {
+      code: code,
+      name: name,
+      market: market,
+      officialIndustry: officialIndustry,
+      conceptThemesText: themes.join("、"),
+      themes: themes,
+      source: source,
+      status: status,
+      isConfirmed: isConfirmed,
+      updatedAt: updatedAt
+    };
+    items.push(item);
+
+    if (isConfirmed && themes.length) {
+      codeToConfirmedThemes[code] = themes.slice();
+      themes.forEach(function(th) {
+        if (!confirmedSet[th]) {
+          confirmedSet[th] = true;
+          confirmedThemes.push(th);
+        }
+        if (!themeToCodes[th]) themeToCodes[th] = [];
+        if (themeToCodes[th].indexOf(code) === -1) themeToCodes[th].push(code);
+      });
+    }
+  }
+
+  return {
+    items: items,
+    confirmedThemes: confirmedThemes,
+    codeToConfirmedThemes: codeToConfirmedThemes,
+    themeToCodes: themeToCodes
+  };
+}
+
+/**
+ * 3-1 純函式：合併既有「題材對照」列、目標個股、官方產業別與 AI 概念題材建議
+ * 硬性規則：
+ * - AI 建議寫入時一律標記為「題材來源 = AI 建議」、「確認狀態 = 待確認」，絕不標成「已確認」！
+ * - 若使用者已將該列設為「已確認」或來源為「使用者」，保留使用者的題材與確認狀態，不被 AI 覆蓋。
+ */
+function mergeThemeMappingRows_(existingRows, targetStocks, officialMap, aiProposals, todayKey) {
+  var parsed = parseThemeMappingRows_(existingRows);
+  var byCode = {};
+  var order = [];
+
+  parsed.items.forEach(function(it) {
+    if (!byCode[it.code]) {
+      byCode[it.code] = Object.assign({}, it);
+      order.push(it.code);
+    }
+  });
+
+  var allowedTargetCodes = {};
+  (Array.isArray(targetStocks) ? targetStocks : []).forEach(function(t) {
+    var code = normalizeCode_(t && t.code);
+    if (!code) return;
+    allowedTargetCodes[code] = true;
+    if (!byCode[code]) {
+      byCode[code] = {
+        code: code,
+        name: String((t && t.name) || "").trim(),
+        market: String((t && t.market) || "上市").trim(),
+        officialIndustry: "",
+        conceptThemesText: "",
+        themes: [],
+        source: "官方",
+        status: "待確認",
+        isConfirmed: false,
+        updatedAt: todayKey || ""
+      };
+      order.push(code);
+    } else {
+      if (!byCode[code].name && t.name) byCode[code].name = String(t.name).trim();
+      if (!byCode[code].market && t.market) byCode[code].market = String(t.market).trim();
+    }
+  });
+
+  // 轉換 AI 建議為 map：{ [code]: ["題材1", "題材2"] }
+  // R2 (清單 9)：AI 建議僅限目標股票（持股 + 啟用觀察清單）或已存在於表內之股票，拒絕任意未知代號寫入
+  var hasTargetFilter = Object.keys(allowedTargetCodes).length > 0;
+  var canAcceptAiCode = function(c) {
+    if (!c) return false;
+    if (byCode[c]) return true;
+    if (hasTargetFilter) return Boolean(allowedTargetCodes[c]);
+    return true;
+  };
+  var aiMap = {};
+  if (Array.isArray(aiProposals)) {
+    aiProposals.forEach(function(p) {
+      if (!p || typeof p !== "object") return;
+      var c = normalizeCode_(p.code);
+      if (!canAcceptAiCode(c)) return;
+      var thArr = Array.isArray(p.themes) ? p.themes.map(function(x) { return String(x || "").trim(); }).filter(Boolean) : splitConceptThemes_(p.themes || p.conceptThemes);
+      if (thArr.length) aiMap[c] = thArr;
+    });
+  } else if (aiProposals && typeof aiProposals === "object") {
+    Object.keys(aiProposals).forEach(function(k) {
+      var c = normalizeCode_(k);
+      if (!canAcceptAiCode(c)) return;
+      var raw = aiProposals[k];
+      var thArr = Array.isArray(raw) ? raw.map(function(x) { return String(x || "").trim(); }).filter(Boolean) : splitConceptThemes_(raw);
+      if (thArr.length) aiMap[c] = thArr;
+    });
+  }
+
+  Object.keys(aiMap).forEach(function(c) {
+    if (!byCode[c]) {
+      byCode[c] = {
+        code: c,
+        name: "",
+        market: "",
+        officialIndustry: "",
+        conceptThemesText: "",
+        themes: [],
+        source: "AI 建議",
+        status: "待確認",
+        isConfirmed: false,
+        updatedAt: todayKey || ""
+      };
+      order.push(c);
+    }
+  });
+
+  var offMap = officialMap || {};
+  var outRows = [];
+
+  order.forEach(function(code) {
+    var rec = byCode[code];
+    var off = offMap[code];
+    var changed = false;
+
+    if (off) {
+      if (off.name && !rec.name) { rec.name = off.name; changed = true; }
+      if (off.market && (!rec.market || rec.market === "上市")) { rec.market = off.market; }
+      if (off.officialIndustry && rec.officialIndustry !== off.officialIndustry) {
+        rec.officialIndustry = off.officialIndustry;
+        changed = true;
+      }
+    } else if (!rec.officialIndustry && /^00/.test(code)) {
+      rec.officialIndustry = "ETF";
+      changed = true;
+    }
+
+    // 套用 AI 建議：僅在尚未確認 (status !== "已確認") 且來源非「使用者」時寫入，且強制設為「AI 建議 / 待確認」
+    if (aiMap[code] && rec.status !== "已確認" && rec.source !== "使用者") {
+      var mergedThemes = splitConceptThemes_(rec.themes.concat(aiMap[code]).join("、"));
+      var newText = mergedThemes.join("、");
+      if (newText !== rec.conceptThemesText || rec.source !== "AI 建議" || rec.status !== "待確認") {
+        rec.themes = mergedThemes;
+        rec.conceptThemesText = newText;
+        rec.source = "AI 建議";
+        rec.status = "待確認";
+        rec.isConfirmed = false;
+        changed = true;
+      }
+    }
+
+    if (changed || !rec.updatedAt) {
+      rec.updatedAt = todayKey || rec.updatedAt || "";
+    }
+
+    var safeCode = /^\d+$/.test(code) ? ("'" + code) : intelStr_(code, 16);
+    outRows.push([
+      safeCode,
+      intelStr_(rec.name, 40),
+      intelStr_(rec.market || "上市", 10),
+      intelStr_(rec.officialIndustry, 40),
+      intelStr_(rec.conceptThemesText, 200),
+      intelStr_(rec.source || "官方", 20),
+      rec.status === "已確認" ? "已確認" : "待確認",
+      intelStr_(rec.updatedAt, 20)
+    ]);
+  });
+
+  return outRows;
+}
+
+/**
+ * 3-1 建立「題材對照」空白工作表（手動或初始化時呼叫）
+ */
+function setupThemeMappingSheet() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sh = alertGetSheet_(ss, THEME_SHEET_NAME, THEME_HEADERS);
+  sh.getRange("A:A").setNumberFormat("@");
+  return sh;
+}
+
+/**
+ * 3-1 讀取「題材對照」工作表並解析
+ */
+function readThemeMapping_(ss) {
+  ss = ss || SpreadsheetApp.getActiveSpreadsheet();
+  var sh = ss.getSheetByName(THEME_SHEET_NAME);
+  if (!sh || sh.getLastRow() < 2) {
+    return parseThemeMappingRows_([]);
+  }
+  var vals = sh.getRange(1, 1, sh.getLastRow(), THEME_HEADERS.length).getValues();
+  return parseThemeMappingRows_(vals);
+}
+
+/**
+ * 3-1 組合供前端 API 使用的 themes 結構（含同題材持股與觀察股對應）
+ */
+function buildThemesForApi_(ss, holdingsStocks, watchlistItems) {
+  var parsed = readThemeMapping_(ss);
+  var holdingsByCode = {};
+  (Array.isArray(holdingsStocks) ? holdingsStocks : []).forEach(function(s) {
+    var c = normalizeCode_(s && s.code);
+    if (c && !holdingsByCode[c]) holdingsByCode[c] = { code: c, name: String(s.name || "").trim(), role: "持股" };
+  });
+  var watchByCode = {};
+  (Array.isArray(watchlistItems) ? watchlistItems : []).forEach(function(w) {
+    var c = normalizeCode_(w && w.code);
+    if (c && !holdingsByCode[c] && !watchByCode[c]) {
+      watchByCode[c] = { code: c, name: String(w.name || "").trim(), role: "觀察" };
+    }
+  });
+
+  var themeStocks = {};
+  parsed.confirmedThemes.forEach(function(th) {
+    var codes = parsed.themeToCodes[th] || [];
+    var peers = [];
+    codes.forEach(function(c) {
+      if (holdingsByCode[c]) peers.push(holdingsByCode[c]);
+      else if (watchByCode[c]) peers.push(watchByCode[c]);
+      else {
+        var found = parsed.items.filter(function(x) { return x.code === c; })[0];
+        peers.push({ code: c, name: (found && found.name) || "", role: "觀察" });
+      }
+    });
+    themeStocks[th] = peers;
+  });
+
+  return {
+    items: parsed.items,
+    confirmedThemes: parsed.confirmedThemes,
+    themeStocks: themeStocks,
+    codeThemes: parsed.codeToConfirmedThemes
+  };
+}
+
+var MAX_EXTERNAL_BODY_BYTES = 2 * 1024 * 1024; // R2 (清單 1)：單一外部回應上限 2MB
+var RAW_NEWS_INGEST_STATUS_PROP = "RAW_NEWS_INGEST_STATUS";
+
+/**
+ * R1-5 & R2 (清單 1)：檢查外部回應大小與 HTTP 200 HTML 擋頁 / 驗證頁
+ */
+function isHtmlBlockPage_(bodyText, expectFormat) {
+  var s = String(bodyText || "").trim();
+  if (!s) return false;
+  var head = s.slice(0, 600).toLowerCase();
+  if (expectFormat === "json") {
+    if (head.indexOf("<!doctype html") === 0 || head.indexOf("<html") === 0 || head.indexOf("<head") === 0) return true;
+  }
+  if (expectFormat === "xml") {
+    if (head.indexOf("<!doctype html") === 0 || head.indexOf("<html") === 0) return true;
+  }
+  if (/cloudflare|just a moment|attention required|security check|captcha|請稍候|驗證碼|異常流量|access denied/i.test(head) &&
+      (head.indexOf("<html") !== -1 || head.indexOf("<!doctype") !== -1)) {
+    return true;
+  }
+  return false;
+}
+
+function readBoundedResponseText_(res, expectFormat, maxBytes) {
+  maxBytes = maxBytes || MAX_EXTERNAL_BODY_BYTES;
+  if (!res) return { ok: false, blocked: false, reason: "no_response", text: "" };
+  var status = res.getResponseCode();
+  if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308 || status === 403 || status === 429) {
+    return { ok: false, blocked: true, status: status, reason: "HTTP_" + status, text: "" };
+  }
+  if (status !== 200) {
+    return { ok: false, blocked: false, status: status, reason: "HTTP_" + status, text: "" };
+  }
+  var text = String(res.getContentText() || "");
+  if (text.length > maxBytes) {
+    return { ok: false, blocked: false, status: status, reason: "response_too_large", text: "" };
+  }
+  if (isHtmlBlockPage_(text, expectFormat)) {
+    return { ok: false, blocked: true, status: status, reason: "html_block_page", text: "" };
+  }
+  return { ok: true, blocked: false, status: status, reason: "", text: text };
+}
+
+/**
+ * R2 (清單 3)：嚴格驗證與正規化 https URL（只接受 https:、有效網域 hostname、無帳密 userinfo、無控制字元與空白、去除 fragment 與常見追蹤參數）
+ * 若不合規一律回傳空字串 ""
+ */
+function validateAndNormalizeHttpsUrl_(rawUrl) {
+  var s = String(rawUrl === undefined || rawUrl === null ? "" : rawUrl).trim();
+  if (!s || s.length > 500) return "";
+  if (/[\u0000-\u0020\u007F]/.test(s)) return "";
+  var m = s.match(/^https:\/\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?(#.*)?$/i);
+  if (!m) return "";
+  var authority = m[1];
+  if (authority.indexOf("@") !== -1) return ""; // 禁止 userinfo (user:pass@host)
+  var hostPort = authority.split(":");
+  if (hostPort.length > 2) return "";
+  var host = hostPort[0].toLowerCase();
+  var port = hostPort[1] || "";
+  if (port && (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535)) return "";
+  if (port === "443") port = "";
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(host)) {
+    return "";
+  }
+  var labels = host.split(".");
+  var tld = labels[labels.length - 1];
+  if (!/^[a-z]{2,24}$/.test(tld)) return "";
+
+  var pathname = m[2] || "/";
+  var rawQuery = m[3] ? m[3].slice(1) : "";
+  var dropParams = {
+    utm_source: 1, utm_medium: 1, utm_campaign: 1, utm_term: 1, utm_content: 1,
+    fbclid: 1, gclid: 1
+  };
+  var keptQuery = [];
+  if (rawQuery) {
+    rawQuery.split("&").forEach(function(pair) {
+      if (!pair) return;
+      var eqIdx = pair.indexOf("=");
+      var k = (eqIdx >= 0 ? pair.slice(0, eqIdx) : pair).toLowerCase();
+      if (dropParams[k]) return;
+      keptQuery.push(pair);
+    });
+  }
+  var queryPart = keptQuery.length ? ("?" + keptQuery.join("&")) : "";
+  return "https://" + host + (port ? (":" + port) : "") + pathname + queryPart;
+}
+
+/**
+ * R2 (清單 2)：單次掃描 (single-pass) 解碼 XML/HTML 實體與 CDATA，不二次展開 &amp;，並支援數字實體 &#...; / &#x...;
+ */
+function decodeXmlEntitiesSinglePass_(rawStr) {
+  var str = String(rawStr === undefined || rawStr === null ? "" : rawStr).trim();
+  if (!str) return "";
+  str = str.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1");
+  var namedMap = {
+    amp: "&",
+    lt: "<",
+    gt: ">",
+    quot: '"',
+    apos: "'",
+    nbsp: " "
+  };
+  return str.replace(/&(?:#(\d{1,7})|#x([0-9a-fA-F]{1,6})|(amp|lt|gt|quot|apos|nbsp));/g, function(full, dec, hex, named) {
+    if (named) return namedMap[named] !== undefined ? namedMap[named] : full;
+    var codePoint = dec ? parseInt(dec, 10) : parseInt(hex, 16);
+    if (!isFinite(codePoint) || codePoint <= 0 || codePoint > 0x10FFFF) return "";
+    if (codePoint < 32 && codePoint !== 9 && codePoint !== 10 && codePoint !== 13) return "";
+    try {
+      return String.fromCodePoint ? String.fromCodePoint(codePoint) : String.fromCharCode(codePoint);
+    } catch (e) {
+      return "";
+    }
+  }).trim();
+}
+
+/**
+ * 3-1 抓取證交所 / 櫃買中心公司基本資料 OpenAPI（全市場各 1 次請求），同步官方產業別至「題材對照」工作表
+ * - R1-5：移除自訂 User-Agent、外層加 LockService
+ * - R2 (清單 1)：TWSE 與 TPEx 拆開獨立 try/catch + 2MB 大小上限與 HTML 擋頁檢查
+ */
+function syncOfficialIndustryToThemeSheet(aiProposals) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return { ok: false, error: "busy" };
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var targets = collectStage2TargetCodes_(ss);
+
+    var twseJson = [], tpexJson = [];
+    var fetchStatus = { twse: 0, tpex: 0, fetchedCount: 2, twseStatus: "failed", tpexStatus: "failed" };
+    var resps = [];
+    try {
+      resps = UrlFetchApp.fetchAll([
+        { url: TWSE_COMPANY_BASIC_URL, muteHttpExceptions: true, followRedirects: false, headers: { "Accept": "application/json" } },
+        { url: TPEX_COMPANY_BASIC_URL, muteHttpExceptions: true, followRedirects: false, headers: { "Accept": "application/json" } }
+      ]);
+    } catch (eFetch) {
+      Logger.log("⚠️ 抓取官方公司基本資料網路請求失敗：" + eFetch.message);
+    }
+
+    if (resps[0]) {
+      try {
+        var rTwse = readBoundedResponseText_(resps[0], "json");
+        fetchStatus.twse = rTwse.status || 0;
+        if (rTwse.ok) {
+          var parsedTwse = JSON.parse(rTwse.text || "[]");
+          if (Array.isArray(parsedTwse)) {
+            twseJson = parsedTwse;
+            fetchStatus.twseStatus = "ok";
+          }
+        } else {
+          fetchStatus.twseStatus = rTwse.blocked ? "blocked" : "failed";
+          Logger.log("⚠️ 證交所公司基本資料 OpenAPI 略過 (" + rTwse.reason + ")");
+        }
+      } catch (eTwse) {
+        fetchStatus.twseStatus = "failed";
+        Logger.log("⚠️ 證交所公司基本資料解析失敗：" + eTwse.message);
+      }
+    }
+
+    if (resps[1]) {
+      try {
+        var rTpex = readBoundedResponseText_(resps[1], "json");
+        fetchStatus.tpex = rTpex.status || 0;
+        if (rTpex.ok) {
+          var parsedTpex = JSON.parse(rTpex.text || "[]");
+          if (Array.isArray(parsedTpex)) {
+            tpexJson = parsedTpex;
+            fetchStatus.tpexStatus = "ok";
+          }
+        } else {
+          fetchStatus.tpexStatus = rTpex.blocked ? "blocked" : "failed";
+          Logger.log("⚠️ 櫃買公司基本資料 OpenAPI 略過 (" + rTpex.reason + ")");
+        }
+      } catch (eTpex) {
+        fetchStatus.tpexStatus = "failed";
+        Logger.log("⚠️ 櫃買公司基本資料解析失敗：" + eTpex.message);
+      }
+    }
+
+    var existingRows = [];
+    var sh = ss.getSheetByName(THEME_SHEET_NAME);
+    if (sh && sh.getLastRow() >= 1) {
+      existingRows = sh.getRange(1, 1, sh.getLastRow(), THEME_HEADERS.length).getValues();
+    }
+
+    var officialMap = parseOfficialCompanyBasic_(twseJson, tpexJson);
+    var todayKey = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd");
+    var mergedRows = mergeThemeMappingRows_(existingRows, targets, officialMap, aiProposals || null, todayKey);
+
+    sh = alertGetSheet_(ss, THEME_SHEET_NAME, THEME_HEADERS);
+    sh.getRange("A:H").setNumberFormat("@");
+    if (sh.getLastRow() >= 2) {
+      sh.getRange(2, 1, sh.getLastRow() - 1, THEME_HEADERS.length).clearContent();
+    }
+    if (mergedRows.length) {
+      sh.getRange(2, 1, mergedRows.length, THEME_HEADERS.length).setValues(mergedRows);
+    }
+    clearMobileCache_();
+    Logger.log("✅ 題材對照同步完成：共 " + mergedRows.length + " 檔");
+    return { ok: true, count: mergedRows.length, fetchStatus: fetchStatus };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * 3-1 寫入 AI 建議的概念題材（一律強制標記為「AI 建議 / 待確認」，絕不改動「已確認」列，且以 LockService 保護讀改寫）
+ */
+function suggestConceptThemes(proposals) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return { ok: false, error: "busy" };
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var targets = collectStage2TargetCodes_(ss);
+    var existingRows = [];
+    var sh = ss.getSheetByName(THEME_SHEET_NAME);
+    if (sh && sh.getLastRow() >= 1) {
+      existingRows = sh.getRange(1, 1, sh.getLastRow(), THEME_HEADERS.length).getValues();
+    }
+    var todayKey = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd");
+    var mergedRows = mergeThemeMappingRows_(existingRows, targets, {}, proposals || [], todayKey);
+
+    sh = alertGetSheet_(ss, THEME_SHEET_NAME, THEME_HEADERS);
+    sh.getRange("A:H").setNumberFormat("@");
+    if (sh.getLastRow() >= 2) {
+      sh.getRange(2, 1, sh.getLastRow() - 1, THEME_HEADERS.length).clearContent();
+    }
+    if (mergedRows.length) {
+      sh.getRange(2, 1, mergedRows.length, THEME_HEADERS.length).setValues(mergedRows);
+    }
+    clearMobileCache_();
+    return { ok: true, count: mergedRows.length };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * 3-2 純函式：將民國日期字串（如 "1151201" 或 "115/12/01"）轉為西元 "yyyy/MM/dd"
+ */
+function rocToGregorianDateKey_(rocStr, fallbackDateKey) {
+  var s = String(rocStr === undefined || rocStr === null ? "" : rocStr).trim();
+  if (!s) return fallbackDateKey || "";
+  var m7 = s.match(/^(\d{2,3})(\d{2})(\d{2})$/);
+  if (m7) {
+    return (+m7[1] + 1911) + "/" + m7[2] + "/" + m7[3];
+  }
+  var mSlash = s.match(/^(\d{2,3})[./-](\d{1,2})[./-](\d{1,2})$/);
+  if (mSlash) {
+    return (+mSlash[1] + 1911) + "/" + ("0" + mSlash[2]).slice(-2) + "/" + ("0" + mSlash[3]).slice(-2);
+  }
+  var mWest = s.match(/^(\d{4})[./-]?(\d{2})[./-]?(\d{2})/);
+  if (mWest) {
+    return mWest[1] + "/" + mWest[2] + "/" + mWest[3];
+  }
+  return fallbackDateKey || "";
+}
+
+/**
+ * 3-2 純函式：解析上市 (t187ap04_L) 與上櫃 (mopsfin_t187ap04_O) 每日重大訊息 OpenAPI
+ * - 只保留目標個股 (持股 + 觀察清單)
+ * - 注意 TWSE JSON 欄位名稱「主旨 」帶有尾端空白，此處同時相容 "主旨" 與 "主旨 "
+ */
+function parseMaterialInfoOpenApi_(twseJson, tpexJson, targetCodesMap, fallbackDateKey) {
+  var items = [];
+  var pickField = function(obj, prefixes) {
+    if (!obj || typeof obj !== "object") return "";
+    for (var k in obj) {
+      if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+      var tk = String(k).trim();
+      if (prefixes.indexOf(tk) !== -1) return String(obj[k] || "").trim();
+    }
+    return "";
+  };
+
+  var processRow = function(r, marketLabel) {
+    if (!r || typeof r !== "object") return;
+    var code = normalizeCode_(pickField(r, ["公司代號", "SecuritiesCompanyCode"]));
+    if (!code || (targetCodesMap && !targetCodesMap[code])) return;
+    var compName = pickField(r, ["公司名稱", "CompanyName", "公司簡稱"]) || (targetCodesMap && targetCodesMap[code] && targetCodesMap[code].name) || "";
+    var rocDate = pickField(r, ["發言日期", "出表日期", "Date"]);
+    var timeStr = pickField(r, ["發言時間"]) || "000000";
+    var dateKey = rocToGregorianDateKey_(rocDate, fallbackDateKey);
+    var subject = pickField(r, ["主旨", "標題"]).replace(/\s+/g, " ").trim();
+    if (!subject) return;
+    var clause = pickField(r, ["符合條款"]);
+    var title = (compName ? ("【" + compName + "(" + code + ") 重訊】") : ("【" + code + " 重訊】")) + subject + (clause ? ("（" + clause + "）") : "");
+    var rawUrl = "https://mops.twse.com.tw/mops/web/t05st01?code=" + encodeURIComponent(code) +
+      "&date=" + encodeURIComponent(rocDate || dateKey.replace(/\//g, "")) +
+      "&time=" + encodeURIComponent(timeStr);
+    var normUrl = validateAndNormalizeHttpsUrl_(rawUrl);
+    if (!normUrl) return;
+    items.push({
+      date: dateKey,
+      code: code,
+      theme: "",
+      title: title,
+      url: normUrl,
+      src: "公開資訊觀測站(" + marketLabel + "重訊)",
+      level: "官方"
+    });
+  };
+
+  (Array.isArray(twseJson) ? twseJson : []).forEach(function(r) { processRow(r, "上市"); });
+  (Array.isArray(tpexJson) ? tpexJson : []).forEach(function(r) { processRow(r, "上櫃"); });
+  return items;
+}
+
+/**
+ * 3-2 純函式：解析 Google News RSS XML（第三方新聞來源）
+ * - 只擷取標題、連結、日期、來源名稱、來源等級（第三方），不轉載全文
+ * - R2 (清單 2 & 3)：拒絕 <!DOCTYPE / <!ENTITY，單次實體解碼（不二次展開 &amp;），URL 經 validateAndNormalizeHttpsUrl_ 嚴格驗證
+ */
+function parseGoogleNewsRss_(xmlText, meta, maxItems, fallbackDateKey) {
+  meta = meta || {};
+  maxItems = maxItems || 5;
+  var xml = String(xmlText || "");
+  if (!xml || xml.length > MAX_EXTERNAL_BODY_BYTES) return [];
+  if (/<!DOCTYPE|<!ENTITY/i.test(xml)) return []; // 拒絕 DTD / 外部實體定義
+
+  var toDateKey = function(pubDateStr) {
+    if (!pubDateStr) return fallbackDateKey || "";
+    var dt = new Date(pubDateStr);
+    if (isNaN(dt.getTime())) return fallbackDateKey || "";
+    try {
+      return Utilities.formatDate(dt, "Asia/Taipei", "yyyy/MM/dd");
+    } catch (e) {
+      var y = dt.getUTCFullYear();
+      var m = ("0" + (dt.getUTCMonth() + 1)).slice(-2);
+      var d = ("0" + dt.getUTCDate()).slice(-2);
+      return y + "/" + m + "/" + d;
+    }
+  };
+
+  var blocks = xml.match(/<item>[\s\S]*?<\/item>/gi) || [];
+  var out = [];
+  for (var i = 0; i < blocks.length && out.length < maxItems; i++) {
+    var blk = blocks[i];
+    var rawTitle = decodeXmlEntitiesSinglePass_((blk.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || "");
+    var rawLink = decodeXmlEntitiesSinglePass_((blk.match(/<link>([\s\S]*?)<\/link>/i) || [])[1] || "");
+    var pubDate = decodeXmlEntitiesSinglePass_((blk.match(/<pubDate>([\s\S]*?)<\/pubDate>/i) || [])[1] || "");
+    var source = decodeXmlEntitiesSinglePass_((blk.match(/<source[^>]*>([\s\S]*?)<\/source>/i) || [])[1] || "");
+
+    var link = validateAndNormalizeHttpsUrl_(rawLink);
+    if (!rawTitle || !link) continue;
+    // 移除 Google News 標題尾端重複的「 - 來源名稱」
+    if (source && rawTitle.length > source.length + 3 && rawTitle.slice(-(source.length + 3)) === (" - " + source)) {
+      rawTitle = rawTitle.slice(0, -(source.length + 3)).trim();
+    }
+    if (!source) {
+      var dashIdx = rawTitle.lastIndexOf(" - ");
+      if (dashIdx > 0 && dashIdx > rawTitle.length - 25) {
+        source = rawTitle.slice(dashIdx + 3).trim();
+        rawTitle = rawTitle.slice(0, dashIdx).trim();
+      }
+    }
+
+    out.push({
+      date: toDateKey(pubDate),
+      code: meta.code ? normalizeCode_(meta.code) : "",
+      theme: meta.theme ? String(meta.theme).trim() : "",
+      title: rawTitle,
+      url: link,
+      src: source || "Google新聞",
+      level: "第三方"
+    });
+  }
+  return out;
+}
+
+/**
+ * 3-2 純函式：合併既有「消息原始」資料列與新擷取項目
+ * - R2 (清單 3)：既有列與新擷取項目之 URL 一律經 validateAndNormalizeHttpsUrl_ 重新驗證與正規化去重
+ * - 只保留最近 30 天 (date >= cutoffDateKey)
+ * - 全面經 intelStr_ 防範公式注入
+ */
+function mergeAndDedupeRawNews_(existingRows, newItems, nowStamp, cutoffDateKey) {
+  var unq = function(v) {
+    var s = String(v === undefined || v === null ? "" : v).trim();
+    return s.charAt(0) === "'" ? s.substring(1) : s;
+  };
+  var fmtDate = function(v) {
+    if (!v) return "";
+    if (v instanceof Date) return Utilities.formatDate(v, "Asia/Taipei", "yyyy/MM/dd");
+    return unq(v).replace(/-/g, "/");
+  };
+
+  var byUrl = {};
+  var order = [];
+
+  var arr = Array.isArray(existingRows) ? existingRows : [];
+  var startIdx = 0;
+  if (arr.length && (String(arr[0][0] || "").trim() === "日期" || String(arr[0][4] || "").trim() === "連結")) {
+    startIdx = 1;
+  }
+
+  for (var i = startIdx; i < arr.length; i++) {
+    var r = arr[i];
+    if (!Array.isArray(r)) continue;
+    var dKey = fmtDate(r[0]);
+    var url = validateAndNormalizeHttpsUrl_(unq(r[4]));
+    var existTitle = unq(r[3]);
+    if (!url || !existTitle || (cutoffDateKey && dKey && dKey < cutoffDateKey)) continue;
+    if (!byUrl[url]) {
+      byUrl[url] = {
+        date: dKey,
+        code: normalizeCode_(unq(r[1])),
+        theme: unq(r[2]),
+        title: existTitle,
+        url: url,
+        src: unq(r[5]),
+        level: unq(r[6]) === "官方" ? "官方" : "第三方",
+        fetchedAt: unq(r[7])
+      };
+      order.push(url);
+    } else {
+      var existCode = normalizeCode_(unq(r[1]));
+      var existTheme = unq(r[2]);
+      if (!byUrl[url].code && existCode) byUrl[url].code = existCode;
+      if (!byUrl[url].theme && existTheme) byUrl[url].theme = existTheme;
+    }
+  }
+
+  var addedCount = 0;
+  (Array.isArray(newItems) ? newItems : []).forEach(function(it) {
+    if (!it || typeof it !== "object") return;
+    var url = validateAndNormalizeHttpsUrl_(it.url);
+    var title = String(it.title || "").trim();
+    var dKey = fmtDate(it.date);
+    if (!url || !title) return;
+    if (cutoffDateKey && dKey && dKey < cutoffDateKey) return;
+
+    var code = normalizeCode_(it.code || "");
+    var theme = String(it.theme || "").trim();
+    if (byUrl[url]) {
+      // 同一則新聞連結若同時命中個股與題材，補齊空白的代號或題材欄位
+      if (!byUrl[url].code && code) byUrl[url].code = code;
+      if (!byUrl[url].theme && theme) byUrl[url].theme = theme;
+      return;
+    }
+    byUrl[url] = {
+      date: dKey || (nowStamp ? nowStamp.slice(0, 10) : ""),
+      code: code,
+      theme: theme,
+      title: title,
+      url: url,
+      src: String(it.src || "").trim(),
+      level: it.level === "官方" ? "官方" : "第三方",
+      fetchedAt: nowStamp || ""
+    };
+    order.push(url);
+    addedCount++;
+  });
+
+  var rowsOut = order.map(function(url) {
+    var rec = byUrl[url];
+    var safeCode = rec.code ? (/^\d+$/.test(rec.code) ? ("'" + rec.code) : intelStr_(rec.code, 16)) : "";
+    return [
+      intelStr_(rec.date, 16),
+      safeCode,
+      intelStr_(rec.theme, 60),
+      intelStr_(rec.title, 300),
+      intelStr_(rec.url, 500),
+      intelStr_(rec.src, 80),
+      rec.level === "官方" ? "官方" : "第三方",
+      intelStr_(rec.fetchedAt, 24)
+    ];
+  });
+
+  return {
+    rows: rowsOut,
+    addedCount: addedCount,
+    totalCount: rowsOut.length
+  };
+}
+
+/**
+ * 3-2 建立「消息原始」空白工作表
+ */
+function setupRawNewsSheet() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sh = alertGetSheet_(ss, RAW_NEWS_SHEET_NAME, RAW_NEWS_HEADERS);
+  sh.getRange("A:H").setNumberFormat("@");
+  return sh;
+}
+
+/**
+ * 3-2 讀取「消息原始」最近 recentDays 天的資料列（URL 重新驗證並正規化）
+ */
+function readRawNews_(ss, recentDays) {
+  ss = ss || SpreadsheetApp.getActiveSpreadsheet();
+  var sh = ss.getSheetByName(RAW_NEWS_SHEET_NAME);
+  if (!sh || sh.getLastRow() < 2) return [];
+  var vals = sh.getRange(2, 1, sh.getLastRow() - 1, RAW_NEWS_HEADERS.length).getValues();
+  var unq = function(v) {
+    var s = String(v === undefined || v === null ? "" : v).trim();
+    return s.charAt(0) === "'" ? s.substring(1) : s;
+  };
+  var cutoff = "";
+  if (recentDays && recentDays > 0) {
+    cutoff = Utilities.formatDate(new Date(Date.now() - recentDays * 86400000), "Asia/Taipei", "yyyy/MM/dd");
+  }
+  var out = [];
+  vals.forEach(function(r) {
+    var d = r[0] instanceof Date ? Utilities.formatDate(r[0], "Asia/Taipei", "yyyy/MM/dd") : unq(r[0]);
+    if (cutoff && d && d < cutoff) return;
+    var normUrl = validateAndNormalizeHttpsUrl_(unq(r[4]));
+    if (!normUrl) return;
+    out.push({
+      date: d,
+      code: normalizeCode_(unq(r[1])),
+      theme: unq(r[2]),
+      title: unq(r[3]),
+      url: normUrl,
+      src: unq(r[5]),
+      level: unq(r[6]) === "官方" ? "官方" : "第三方",
+      fetchedAt: unq(r[7])
+    });
+  });
+  return out;
+}
+
+function readRawNewsIngestStatus_() {
+  try {
+    var raw = PropertiesService.getScriptProperties().getProperty(RAW_NEWS_INGEST_STATUS_PROP);
+    if (!raw) return { latest: null, bySession: {} };
+    var parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return { latest: null, bySession: {} };
+    return {
+      latest: parsed.latest || null,
+      bySession: parsed.bySession || {}
+    };
+  } catch (e) {
+    return { latest: null, bySession: {} };
+  }
+}
+
+/**
+ * G3 (C7)：純函式計算字串之 UTF-8 位元組長度（依字元編碼值計算，支援中文字 3 bytes 與 surrogate pair 4 bytes）
+ */
+function utf8ByteLength_(str) {
+  var s = String(str === undefined || str === null ? "" : str);
+  var bytes = 0;
+  for (var i = 0; i < s.length; i++) {
+    var code = s.charCodeAt(i);
+    if (code <= 0x7F) {
+      bytes += 1;
+    } else if (code <= 0x7FF) {
+      bytes += 2;
+    } else if (code >= 0xD800 && code <= 0xDBFF) {
+      if (i + 1 < s.length) {
+        var next = s.charCodeAt(i + 1);
+        if (next >= 0xDC00 && next <= 0xDFFF) {
+          bytes += 4;
+          i++;
+          continue;
+        }
+      }
+      bytes += 3;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function getIngestPayloadByteLength_(payload) {
+  var calcBytes = utf8ByteLength_(payload);
+  if (typeof Utilities !== "undefined" && Utilities && typeof Utilities.newBlob === "function") {
+    try {
+      var blobBytes = Utilities.newBlob(String(payload || "")).getBytes();
+      if (blobBytes && typeof blobBytes.length === "number") {
+        return Math.max(calcBytes, blobBytes.length);
+      }
+    } catch (eB) {}
+  }
+  return calcBytes;
+}
+
+function truncateIngestErrors_(arr, maxItems, maxItemLen) {
+  var list = Array.isArray(arr) ? arr : [];
+  var limit = maxItems || 12;
+  var itemLen = maxItemLen || 100;
+  var out = list.slice(0, limit).map(function(x) {
+    var s = String(x === undefined || x === null ? "" : x).trim();
+    return s.length > itemLen ? (s.slice(0, itemLen) + "...") : s;
+  });
+  if (list.length > limit) {
+    out.push("...(共 " + list.length + " 項錯誤)");
+  }
+  return out;
+}
+
+/**
+ * C7 & G3：寫入消息擷取狀態前先以 UTF-8 位元組數控制大小（上限 8000 bytes），超過即截短錯誤清單直到 <= 8000 bytes；
+ * 若寫入指令碼屬性失敗，記錄日誌並刪除舊狀態，避免把舊狀態誤認為今天的。
+ */
+function writeRawNewsIngestStatus_(record) {
+  if (!record || !record.date || !record.session) return { ok: false, error: "invalid_record" };
+  var props = null;
+  try {
+    props = PropertiesService.getScriptProperties();
+  } catch (eP) {
+    Logger.log("⚠️ writeRawNewsIngestStatus_ 無法取得 ScriptProperties: " + eP.message);
+    return { ok: false, error: String(eP.message || eP) };
+  }
+  try {
+    var cur = readRawNewsIngestStatus_();
+    var bySession = {};
+    var oldBySession = (cur && cur.bySession) || {};
+    Object.keys(oldBySession).forEach(function(k) {
+      var v = oldBySession[k];
+      if (v && typeof v === "object") {
+        bySession[k] = Object.assign({}, v, {
+          blockedOrFailed: truncateIngestErrors_(v.blockedOrFailed, 8, 80)
+        });
+      }
+    });
+
+    var curMaxItems = 12;
+    var curMaxLen = 100;
+    var safeRecord = Object.assign({}, record, {
+      blockedOrFailed: truncateIngestErrors_(record.blockedOrFailed, curMaxItems, curMaxLen)
+    });
+    var key = safeRecord.date + "_" + safeRecord.session;
+    bySession[key] = safeRecord;
+
+    var keys = Object.keys(bySession).sort();
+    if (keys.length > 6) {
+      keys.slice(0, keys.length - 6).forEach(function(k) {
+        if (k !== key) delete bySession[k];
+      });
+    }
+
+    var payload = JSON.stringify({ latest: safeRecord, bySession: bySession });
+    var byteLen = getIngestPayloadByteLength_(payload);
+
+    // G3：若 UTF-8 位元組數超過 8000 bytes，先逐步縮減舊時段錯誤清單或移除舊時段，再持續截短當次錯誤清單直到 <= 8000 bytes
+    var trimKeys = Object.keys(bySession).sort();
+    for (var ti = 0; ti < trimKeys.length && byteLen > 8000; ti++) {
+      if (trimKeys[ti] !== key) {
+        delete bySession[trimKeys[ti]];
+        payload = JSON.stringify({ latest: safeRecord, bySession: bySession });
+        byteLen = getIngestPayloadByteLength_(payload);
+      }
+    }
+    while (byteLen > 8000 && (curMaxItems > 1 || curMaxLen > 15)) {
+      curMaxItems = Math.max(1, Math.floor(curMaxItems / 2));
+      curMaxLen = Math.max(15, Math.floor(curMaxLen / 2));
+      safeRecord.blockedOrFailed = truncateIngestErrors_(record.blockedOrFailed, curMaxItems, curMaxLen);
+      bySession[key] = safeRecord;
+      payload = JSON.stringify({ latest: safeRecord, bySession: bySession });
+      byteLen = getIngestPayloadByteLength_(payload);
+    }
+    if (byteLen > 8000) {
+      safeRecord.blockedOrFailed = ["...(錯誤過長已截斷)"];
+      bySession = {};
+      bySession[key] = safeRecord;
+      payload = JSON.stringify({ latest: safeRecord, bySession: bySession });
+      byteLen = getIngestPayloadByteLength_(payload);
+    }
+
+    props.setProperty(RAW_NEWS_INGEST_STATUS_PROP, payload);
+    return { ok: true, byteLength: byteLen, length: payload.length, record: safeRecord };
+  } catch (e) {
+    Logger.log("⚠️ writeRawNewsIngestStatus_ 寫入失敗，刪除舊狀態避免誤判: " + (e && e.message ? e.message : e));
+    try { props.deleteProperty(RAW_NEWS_INGEST_STATUS_PROP); } catch (eDel) {}
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}
+
+/**
+ * 3-2 擷取重大訊息與新聞寫入「消息原始」（07:00 與 20:00 排程執行；休市日跳過）
+ * - R1-3 & C7：在 PropertiesService 記錄各來源狀態（嚴格區分 ok / failed / blocked / skipped 四種）與實際完成時間戳
+ * - R1-5：移除自訂瀏覽器 User-Agent、RSS followRedirects: false、偵測 HTTP 200 HTML 擋頁、外層加 LockService、全失敗時保留舊資料
+ * - R2 (清單 1)：TWSE 與 TPEx 獨立 try/catch、單一回應 <= 2MB
+ */
+function collectRawNewsManual() {
+  return collectRawNews(true);
+}
+
+function collectRawNewsMorningTrigger() {
+  return collectRawNews(false, null, "早盤");
+}
+
+function collectRawNewsEveningTrigger() {
+  return collectRawNews(false, null, "盤後");
+}
+
+function collectRawNews(isManual, nowOverride, scheduledSessionOverride) {
+  var startedWallMs = Date.now();
+  var now = (nowOverride instanceof Date) ? nowOverride : new Date();
+  if (isManual !== true && !isTradingDay_(now)) {
+    Logger.log("今日為休市日，跳過消息原始擷取。");
+    return { ok: true, skipped: true };
+  }
+
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) {
+    Logger.log("collectRawNews：系統忙碌，稍後再試");
+    return { ok: false, error: "busy" };
+  }
+
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var targets = collectStage2TargetCodes_(ss);
+    var targetMap = {};
+    targets.forEach(function(t) { targetMap[t.code] = t; });
+
+    var themeParsed = readThemeMapping_(ss);
+    var confirmedThemes = themeParsed.confirmedThemes || [];
+
+    // C7：狀態所屬的日期與時段依觸發器排程時段（或啟動當下時段）決定；completedAt 則取實際完成時間
+    var todayKey = Utilities.formatDate(now, "Asia/Taipei", "yyyy/MM/dd");
+    var hhmm = parseInt(Utilities.formatDate(now, "Asia/Taipei", "HHmm"), 10) || 0;
+    var sessionLabel = (scheduledSessionOverride === "早盤" || scheduledSessionOverride === "盤後")
+      ? scheduledSessionOverride
+      : (hhmm < 1400 ? "早盤" : "盤後");
+    var cutoffKey = Utilities.formatDate(new Date(now.getTime() - RAW_NEWS_KEEP_DAYS * 86400000), "Asia/Taipei", "yyyy/MM/dd");
+
+    var getActualCompletedStamp = function() {
+      var elapsedMs = Math.max(0, Date.now() - startedWallMs);
+      var finishDt = (nowOverride instanceof Date) ? new Date(now.getTime() + elapsedMs) : new Date();
+      return Utilities.formatDate(finishDt, "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
+    };
+
+    var collected = [];
+    var fetchedCount = 0;
+    var blockedOrFailed = [];
+    // C7：每個來源的狀態嚴格分成 ok、failed、blocked、skipped 四種
+    var sourceStatus = {
+      twseMops: "failed",
+      tpexMops: "failed",
+      rss: "skipped"
+    };
+
+    // 1. 官方每日重大訊息 OpenAPI (上市 + 上櫃全市場各 1 次請求，分別獨立解析容錯)
+    var mResps = [];
+    try {
+      fetchedCount += 2;
+      mResps = UrlFetchApp.fetchAll([
+        { url: TWSE_MATERIAL_INFO_URL, muteHttpExceptions: true, followRedirects: false, headers: { "Accept": "application/json" } },
+        { url: TPEX_MATERIAL_INFO_URL, muteHttpExceptions: true, followRedirects: false, headers: { "Accept": "application/json" } }
+      ]);
+    } catch (eM) {
+      blockedOrFailed.push("官方重訊網路失敗(" + eM.message + ")");
+    }
+
+    var twseM = [], tpexM = [];
+    if (mResps[0]) {
+      try {
+        var rTwseM = readBoundedResponseText_(mResps[0], "json");
+        if (rTwseM.ok) {
+          var pTwse = JSON.parse(rTwseM.text || "[]");
+          if (Array.isArray(pTwse)) {
+            twseM = pTwse;
+            sourceStatus.twseMops = "ok";
+          } else {
+            sourceStatus.twseMops = "failed";
+            blockedOrFailed.push("TWSE重訊(非陣列)");
+          }
+        } else {
+          sourceStatus.twseMops = rTwseM.blocked ? "blocked" : "failed";
+          blockedOrFailed.push("TWSE重訊(" + rTwseM.reason + ")");
+        }
+      } catch (eTwseM) {
+        sourceStatus.twseMops = "failed";
+        blockedOrFailed.push("TWSE重訊解析失敗(" + eTwseM.message + ")");
+      }
+    }
+
+    if (mResps[1]) {
+      try {
+        var rTpexM = readBoundedResponseText_(mResps[1], "json");
+        if (rTpexM.ok) {
+          var pTpex = JSON.parse(rTpexM.text || "[]");
+          if (Array.isArray(pTpex)) {
+            tpexM = pTpex;
+            sourceStatus.tpexMops = "ok";
+          } else {
+            sourceStatus.tpexMops = "failed";
+            blockedOrFailed.push("TPEx重訊(非陣列)");
+          }
+        } else {
+          sourceStatus.tpexMops = rTpexM.blocked ? "blocked" : "failed";
+          blockedOrFailed.push("TPEx重訊(" + rTpexM.reason + ")");
+        }
+      } catch (eTpexM) {
+        sourceStatus.tpexMops = "failed";
+        blockedOrFailed.push("TPEx重訊解析失敗(" + eTpexM.message + ")");
+      }
+    }
+
+    var officialItems = parseMaterialInfoOpenApi_(twseM, tpexM, targetMap, todayKey);
+    collected = collected.concat(officialItems);
+
+    // 2. 新聞 RSS 佇列：個股 (股名 + 代號) + 已確認題材關鍵字
+    var rssTasks = [];
+    targets.forEach(function(t) {
+      var q = (t.name ? (t.name + " " + t.code) : t.code) + " when:2d";
+      rssTasks.push({
+        code: t.code,
+        theme: "",
+        label: t.code,
+        url: "https://news.google.com/rss/search?q=" + encodeURIComponent(q) + "&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
+      });
+    });
+    confirmedThemes.forEach(function(th) {
+      var q = th + " 台股 when:2d";
+      rssTasks.push({
+        code: "",
+        theme: th,
+        label: "題材:" + th,
+        url: "https://news.google.com/rss/search?q=" + encodeURIComponent(q) + "&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
+      });
+    });
+
+    if (rssTasks.length === 0) {
+      sourceStatus.rss = "skipped";
+    } else {
+      var BATCH_SIZE = 15;
+      var rssBlocked = false;
+      var rssOkCount = 0;
+      var rssFailCount = 0;
+      for (var b = 0; b < rssTasks.length && !rssBlocked; b += BATCH_SIZE) {
+        if (b > 0) Utilities.sleep(800);
+        var batch = rssTasks.slice(b, b + BATCH_SIZE);
+        fetchedCount += batch.length;
+        try {
+          var rResps = UrlFetchApp.fetchAll(batch.map(function(tk) {
+            return {
+              url: tk.url,
+              muteHttpExceptions: true,
+              followRedirects: false,
+              headers: { "Accept": "application/rss+xml, text/xml, */*" }
+            };
+          }));
+          for (var ri = 0; ri < rResps.length; ri++) {
+            var tk = batch[ri];
+            var rCheck = readBoundedResponseText_(rResps[ri], "xml");
+            if (rCheck.blocked) {
+              blockedOrFailed.push("RSS擋頁/轉址/限流(" + tk.label + ":" + rCheck.reason + ")");
+              sourceStatus.rss = "blocked";
+              rssBlocked = true; // 依規遇 307 / 擋頁立即停止後續請求，不偽裝標頭
+              break;
+            }
+            if (!rCheck.ok) {
+              rssFailCount++;
+              blockedOrFailed.push("RSS(" + tk.label + ":" + rCheck.reason + ")");
+              continue;
+            }
+            rssOkCount++;
+            var parsedRss = parseGoogleNewsRss_(rCheck.text, { code: tk.code, theme: tk.theme }, 4, todayKey);
+            collected = collected.concat(parsedRss);
+          }
+        } catch (eR) {
+          rssFailCount += batch.length;
+          sourceStatus.rss = "failed";
+          blockedOrFailed.push("RSS批次失敗(" + eR.message + ")");
+          break;
+        }
+      }
+      if (!rssBlocked) {
+        // C7：來源狀態僅限 ok / failed / blocked / skipped 四種
+        if (rssFailCount > 0 || rssOkCount === 0) sourceStatus.rss = "failed";
+        else sourceStatus.rss = "ok";
+      }
+    }
+
+    // C7：兩個官方來源都失敗，或所有實際執行的來源都失敗時，整體狀態為 failed
+    var bothOfficialFailed = (sourceStatus.twseMops !== "ok" && sourceStatus.tpexMops !== "ok");
+    var executedSources = [sourceStatus.twseMops, sourceStatus.tpexMops];
+    if (sourceStatus.rss !== "skipped") executedSources.push(sourceStatus.rss);
+    var allExecutedFailed = executedSources.every(function(st) { return st !== "ok"; });
+    var allSourcesFailed = bothOfficialFailed || allExecutedFailed;
+
+    var overallStatus = "ok";
+    if (allSourcesFailed) overallStatus = "failed";
+    else if (blockedOrFailed.length > 0) overallStatus = "partial";
+
+    var existingRows = [];
+    var sh = ss.getSheetByName(RAW_NEWS_SHEET_NAME);
+    if (sh && sh.getLastRow() >= 1) {
+      existingRows = sh.getRange(1, 1, sh.getLastRow(), RAW_NEWS_HEADERS.length).getValues();
+    }
+
+    var completedStamp = getActualCompletedStamp();
+
+    // R1-5 & C7：若全部來源失敗（或兩官方來源皆失敗）且無新資料，保留舊表不清空
+    if (allSourcesFailed && collected.length === 0) {
+      var failRecord = {
+        date: todayKey,
+        session: sessionLabel,
+        completedAt: completedStamp,
+        status: "failed",
+        sources: sourceStatus,
+        addedCount: 0,
+        totalCount: Math.max(0, existingRows.length - 1),
+        blockedOrFailed: truncateIngestErrors_(blockedOrFailed, 12, 100)
+      };
+      var writeFailRes = writeRawNewsIngestStatus_(failRecord);
+      Logger.log("⚠️ 消息原始擷取全部來源失敗，保留舊資料不覆寫：" + blockedOrFailed.join("、"));
+      return {
+        ok: false,
+        error: "all_sources_failed",
+        addedCount: 0,
+        totalCount: Math.max(0, existingRows.length - 1),
+        fetchedCount: fetchedCount,
+        blockedOrFailed: failRecord.blockedOrFailed,
+        ingestStatus: writeFailRes.record || failRecord,
+        statusSaved: writeFailRes.ok
+      };
+    }
+
+    var merged = mergeAndDedupeRawNews_(existingRows, collected, completedStamp, cutoffKey);
+
+    sh = alertGetSheet_(ss, RAW_NEWS_SHEET_NAME, RAW_NEWS_HEADERS);
+    sh.getRange("A:H").setNumberFormat("@");
+    if (sh.getLastRow() >= 2) {
+      sh.getRange(2, 1, sh.getLastRow() - 1, RAW_NEWS_HEADERS.length).clearContent();
+    }
+    if (merged.rows.length) {
+      sh.getRange(2, 1, merged.rows.length, RAW_NEWS_HEADERS.length).setValues(merged.rows);
+    }
+
+    var statusRecord = {
+      date: todayKey,
+      session: sessionLabel,
+      completedAt: getActualCompletedStamp(),
+      status: overallStatus,
+      sources: sourceStatus,
+      addedCount: merged.addedCount,
+      totalCount: merged.totalCount,
+      blockedOrFailed: truncateIngestErrors_(blockedOrFailed, 12, 100)
+    };
+    var writeRes = writeRawNewsIngestStatus_(statusRecord);
+
+    Logger.log("✅ 消息原始擷取完成：新增 " + merged.addedCount + " 筆，目前保留 " + merged.totalCount + " 筆，請求 " + fetchedCount + " 次");
+    return {
+      ok: overallStatus !== "failed",
+      addedCount: merged.addedCount,
+      totalCount: merged.totalCount,
+      fetchedCount: fetchedCount,
+      blockedOrFailed: statusRecord.blockedOrFailed,
+      ingestStatus: writeRes.record || statusRecord,
+      statusSaved: writeRes.ok
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * 3-4 建立每交易日 07:00 與 20:00 消息原始擷取觸發器（屬上線閘門動作，未獲同意前不執行）
+ */
+function setupRawNewsTriggers() {
+  ScriptApp.getProjectTriggers().forEach(function(t) {
+    var hFn = t.getHandlerFunction();
+    if (hFn === "collectRawNews" || hFn === "collectRawNewsMorningTrigger" || hFn === "collectRawNewsEveningTrigger") {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+  ScriptApp.newTrigger("collectRawNewsMorningTrigger")
+    .timeBased()
+    .atHour(7)
+    .everyDays(1)
+    .inTimezone("Asia/Taipei")
+    .create();
+  ScriptApp.newTrigger("collectRawNewsEveningTrigger")
+    .timeBased()
+    .atHour(20)
+    .everyDays(1)
+    .inTimezone("Asia/Taipei")
+    .create();
+  Logger.log("✅ 已設定每日 07:00 (早盤)、20:00 (盤後) 自動執行消息原始擷取");
+}
+
+/**
+ * 3-3 & 3-4 提供給 Antigravity 固定排程 (agy -p) 的最小權限唯讀資料介面
+ * - 透過 AI_SUMMARY_TOKEN (或 INTEL_TOKEN / WEBAPP_TOKEN) 授權
+ * - R1-4 資料最小化：watchlist 只輸出 { code, name, theme }，移除 entryPrice / reason / note / addedDate / enabled
+ * - R1-3 & C5：支援 statusOnly=1 輕量輪詢（只回傳擷取狀態與今日是否為交易日，不計算 followup 與工作表讀取）
+ */
+function getStage3AiContext_(recentDays, withFollowup, statusOnly) {
+  var now = new Date();
+  var today = Utilities.formatDate(now, "Asia/Taipei", "yyyy/MM/dd");
+  var trading = isTradingDay_(now);
+  var ingestStatus = readRawNewsIngestStatus_();
+  if (statusOnly) {
+    return {
+      ok: true,
+      statusOnly: true,
+      today: today,
+      isTradingDay: trading,
+      ingestStatus: ingestStatus
+    };
+  }
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var targets = collectStage2TargetCodes_(ss);
+  var holdingsCodes = targets.filter(function(t) { return Boolean(t.isHolding); }).map(function(t) {
+    return { code: t.code, name: t.name, market: t.market };
+  });
+  var rawWatchlist = readWatchlist_(ss, true);
+  var watchlist = rawWatchlist.map(function(w) {
+    return { code: w.code, name: w.name, theme: w.theme };
+  });
+  var themeData = readThemeMapping_(ss);
+  var rawNews = readRawNews_(ss, recentDays || 3);
+
+  var followup = null;
+  if (withFollowup) {
+    try {
+      var codes = targets.map(function(t) { return t.code; });
+      var ohlcvRes = fetchOhlcvFor_(codes, { maxBars: 180 });
+      followup = evaluateSignalFollowup_(ohlcvRes.ohlcv, CONFIG.SIGNAL);
+    } catch (eF) {
+      followup = { error: eF.message };
+    }
+  }
+
+  return {
+    ok: true,
+    today: today,
+    isTradingDay: trading,
+    holdingsCodes: holdingsCodes,
+    watchlist: watchlist,
+    themeMapping: themeData.items,
+    confirmedThemes: themeData.confirmedThemes,
+    rawNews: rawNews,
+    ingestStatus: ingestStatus,
+    signalFollowup: followup
+  };
+}
+
+

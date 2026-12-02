@@ -27,11 +27,18 @@ function createMockSheet(name, rows = [], formulas = null) {
     },
     getRange(row, col, numRows = 1, numCols = 1) {
       if (typeof row === "string") {
-        // 簡易支援 A1 表示法 (例如 "記錄!I1" 或 "A1")
+        const a1Match = row.trim().match(/^([A-Z])(\d+)$/i);
+        if (a1Match) {
+          const parsedCol = a1Match[1].toUpperCase().charCodeAt(0) - 64;
+          const parsedRow = parseInt(a1Match[2], 10);
+          return this.getRange(parsedRow, parsedCol, 1, 1);
+        }
+        // 簡易支援其他範圍字串 (例如 "記錄!I1" 或 "A:A")
         return {
           getValue: () => "",
           setValue: () => this,
           setNumberFormat: () => this,
+          clearContent: () => this,
           getSheet: () => this,
         };
       }
@@ -158,6 +165,9 @@ function loadBackend(overrides = {}) {
         return `${y}/${pad(m)}/${pad(day)}`;
       },
       sleep: () => {},
+      newBlob: (str) => ({
+        getBytes: () => Array.from(Buffer.from(String(str === undefined || str === null ? "" : str), "utf8")),
+      }),
     },
     PropertiesService: {
       getScriptProperties: () => ({
@@ -178,6 +188,11 @@ function loadBackend(overrides = {}) {
         },
         remove: (k) => {
           delete cacheStore[k];
+        },
+        removeAll: (keys) => {
+          (Array.isArray(keys) ? keys : []).forEach((k) => {
+            delete cacheStore[k];
+          });
         },
       }),
     },

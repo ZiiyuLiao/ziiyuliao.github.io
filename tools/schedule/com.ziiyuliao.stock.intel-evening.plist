@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.ziiyuliao.stock.intel-evening</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/liaoziyu/Documents/git/ziiyuliao.github.io/tools/schedule/run_intel_schedule.sh</string>
+    <string>evening</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/tmp</string>
+  <!-- 週一至週五 20:30 執行（盤後摘要 + 2-6 三立三破每日檢視）；睡眠喚醒自動補跑一次，同日同時段不重複寫入 -->
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict><key>Weekday</key><integer>1</integer><key>Hour</key><integer>20</integer><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>2</integer><key>Hour</key><integer>20</integer><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>3</integer><key>Hour</key><integer>20</integer><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>4</integer><key>Hour</key><integer>20</integer><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>5</integer><key>Hour</key><integer>20</integer><key>Minute</key><integer>30</integer></dict>
+  </array>
+  <key>StandardOutPath</key>
+  <string>/Users/liaoziyu/Library/Logs/stock-intel/com.ziiyuliao.stock.intel-evening.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/liaoziyu/Library/Logs/stock-intel/com.ziiyuliao.stock.intel-evening.err.log</string>
+</dict>
+</plist>

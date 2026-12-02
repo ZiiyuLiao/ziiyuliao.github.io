@@ -811,15 +811,50 @@
     ? (winRateRatio * (avgWinPct || 0) - lossRateRatio * Math.abs(avgLossPct || 0))
     : null;
 
-  // 持有天數 (日曆日)：當沖 (買日 = 賣日) 獨立小計，波段持有天數排除當沖 (若全為當沖則回退 0)
-  var swingWins = winLots.filter(function(x) { return !x.isDayTrade; });
-  var swingLosses = lossLots.filter(function(x) { return !x.isDayTrade; });
-  var avgWinHoldDays = swingWins.length > 0
-    ? (swingWins.reduce(function(s, x) { return s + x.holdDays; }, 0) / swingWins.length)
-    : (winLots.length > 0 ? 0 : null);
-  var avgLossHoldDays = swingLosses.length > 0
-    ? (swingLosses.reduce(function(s, x) { return s + x.holdDays; }, 0) / swingLosses.length)
-    : (lossLots.length > 0 ? 0 : null);
+  // 持有天數 (日曆日)：當沖 (買日 = 賣日) 獨立小計，非當沖分成波段 (<= 180 日) 與長期 (> 180 日) 分別統計平均與中位數
+  var calcAvgHold = function(arr) {
+    return arr && arr.length > 0
+      ? (arr.reduce(function(s, x) { return s + x.holdDays; }, 0) / arr.length)
+      : null;
+  };
+  var calcMedianHold = function(arr) {
+    if (!arr || !arr.length) return null;
+    var sorted = arr.map(function(x) { return x.holdDays; }).sort(function(a, b) { return a - b; });
+    var mid = Math.floor(sorted.length / 2);
+    return (sorted.length % 2 === 1) ? sorted[mid] : ((sorted[mid - 1] + sorted[mid]) / 2);
+  };
+  var buildHoldBucket = function(bucketLots) {
+    var bWins = bucketLots.filter(function(x) { return x.pnl > 0; });
+    var bLosses = bucketLots.filter(function(x) { return x.pnl < 0; });
+    var bEvens = bucketLots.filter(function(x) { return x.pnl === 0; });
+    var bDecided = bWins.length + bLosses.length;
+    return {
+      count: bucketLots.length,
+      winCount: bWins.length,
+      lossCount: bLosses.length,
+      evenCount: bEvens.length,
+      winRate: bDecided > 0 ? (bWins.length / bDecided * 100) : null,
+      totalPnl: bucketLots.reduce(function(s, x) { return s + x.pnl; }, 0),
+      avgHoldDays: calcAvgHold(bucketLots),
+      medianHoldDays: calcMedianHold(bucketLots),
+      avgWinHoldDays: calcAvgHold(bWins),
+      medianWinHoldDays: calcMedianHold(bWins),
+      avgLossHoldDays: calcAvgHold(bLosses),
+      medianLossHoldDays: calcMedianHold(bLosses)
+    };
+  };
+
+  var nonDtWins = winLots.filter(function(x) { return !x.isDayTrade; });
+  var nonDtLosses = lossLots.filter(function(x) { return !x.isDayTrade; });
+  var avgWinHoldDays = nonDtWins.length > 0 ? calcAvgHold(nonDtWins) : (winLots.length > 0 ? 0 : null);
+  var avgLossHoldDays = nonDtLosses.length > 0 ? calcAvgHold(nonDtLosses) : (lossLots.length > 0 ? 0 : null);
+  var medianWinHoldDays = nonDtWins.length > 0 ? calcMedianHold(nonDtWins) : (winLots.length > 0 ? 0 : null);
+  var medianLossHoldDays = nonDtLosses.length > 0 ? calcMedianHold(nonDtLosses) : (lossLots.length > 0 ? 0 : null);
+
+  var swingLots = closed.filter(function(x) { return !x.isDayTrade && x.holdDays <= 180; });
+  var longTermLots = closed.filter(function(x) { return !x.isDayTrade && x.holdDays > 180; });
+  var swing = buildHoldBucket(swingLots);
+  var longTerm = buildHoldBucket(longTermLots);
 
   // 當沖 (買日 = 賣日) 獨立小計
   var dtLots = closed.filter(function(x) { return x.isDayTrade; });
@@ -859,6 +894,10 @@
     expectancyPct: expectancyPct,
     avgWinHoldDays: avgWinHoldDays,
     avgLossHoldDays: avgLossHoldDays,
+    medianWinHoldDays: medianWinHoldDays,
+    medianLossHoldDays: medianLossHoldDays,
+    swing: swing,
+    longTerm: longTerm,
     dayTrade: dayTrade,
     tradeCost: tradeCost,
     totalGrossProfit: totalGrossProfit,
@@ -1050,6 +1089,7 @@
     var INTEL_SECTIONS = [
       { cat: "摘要",     title: "今日重點" },
       { cat: "大盤",     title: "大盤" },
+      { cat: "題材",     title: "題材消息", note: "依已確認題材聚合；旁列同題材持股與觀察股" },
       { cat: "個股",     title: "持股新聞" },
       { cat: "三大法人", title: "三大法人買賣超", note: "資料來源：FinMind" },
       { cat: "月營收",   title: "月營收", note: "資料來源：FinMind" },
@@ -1060,6 +1100,12 @@
       { cat: "待查證",   title: "待查證" }
     ];
     var openIntelCodes = {};
+    var selectedIntelTheme = "ALL";
+
+    function setIntelThemeFilter(th) {
+      selectedIntelTheme = th || "ALL";
+      renderIntel(currentData);
+    }
 
     function intelItems(data) { return (data && data.intel && data.intel.items) || []; }
     function intelByCode(data) {
@@ -1090,27 +1136,78 @@
       var box = document.getElementById("intel-list");
       var head = document.getElementById("intel-head");
       var badge = document.getElementById("intel-badge");
-      var items = intelItems(data);
-      badge.innerText = items.length;
-      badge.style.display = items.length ? "" : "none";
-      if (!items.length) {
+      var allItems = intelItems(data);
+      badge.innerText = allItems.length;
+      badge.style.display = allItems.length ? "" : "none";
+      if (!allItems.length) {
         head.innerHTML = "";
         box.innerHTML = '<div class="intel-empty">尚無情報資料</div>';
         return;
       }
       var parts = data.intel.parts || {};
-      var partLine = ["台股", "美股", "podcast", "籌碼財報"].filter(function(p) { return parts[p]; }).map(function(p) {
+      var partLine = ["台股", "消息摘要", "題材消息", "通知", "美股", "podcast", "籌碼財報"].filter(function(p) { return parts[p]; }).map(function(p) {
         return esc(p) + " " + esc(parts[p].date) + "（" + esc((parts[p].sessions || []).join("、")) + "）";
       }).join("　｜　");
       head.innerHTML = '<span>' + partLine + '</span><span>寫入 ' + esc(data.intel.writtenAt || "") + '</span>';
-      var html = "";
+
+      // 3-3 題材篩選器與同題材持股/觀察股對應
+      var themeObj = (data && data.themes) || {};
+      var themeStocksMap = themeObj.themeStocks || {};
+      var codeThemesMap = themeObj.codeThemes || {};
+      var themeList = (themeObj.confirmedThemes || []).slice();
+      allItems.forEach(function(it) {
+        if (it.cat === "題材") {
+          var tName = String(it.name || it.theme || "").trim();
+          if (tName && themeList.indexOf(tName) === -1) themeList.push(tName);
+        }
+      });
+      if (selectedIntelTheme !== "ALL" && themeList.indexOf(selectedIntelTheme) === -1) {
+        selectedIntelTheme = "ALL";
+      }
+
+      var filterBarHtml = "";
+      if (themeList.length > 0) {
+        filterBarHtml = '<div id="intel-theme-filter" style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 10px;">' +
+          '<div class="range-chip' + (selectedIntelTheme === "ALL" ? ' active' : '') + '" onclick="setIntelThemeFilter(&quot;ALL&quot;)">全部題材</div>' +
+          themeList.map(function(th) {
+            var active = selectedIntelTheme === th;
+            return '<div class="range-chip' + (active ? ' active' : '') + '" onclick="setIntelThemeFilter(' + esc(JSON.stringify(th)) + ')">🏷 ' + esc(th) + '</div>';
+          }).join("") +
+        '</div>';
+      }
+
+      var matchItemTheme = function(it, targetTheme) {
+        if (!targetTheme || targetTheme === "ALL") return true;
+        if (it.cat === "題材" && String(it.name || it.theme || "").trim() === targetTheme) return true;
+        if (it.code && Array.isArray(codeThemesMap[it.code]) && codeThemesMap[it.code].indexOf(targetTheme) !== -1) return true;
+        return false;
+      };
+      var items = allItems.filter(function(it) { return matchItemTheme(it, selectedIntelTheme); });
+
+      var buildSameThemePeersHtml = function(themeName) {
+        if (!themeName) return "";
+        var peers = themeStocksMap[themeName] || [];
+        if (!peers.length) return "";
+        var holdArr = [], watchArr = [];
+        peers.forEach(function(p) {
+          var lbl = p.code + (p.name ? " " + p.name : "");
+          if (p.role === "觀察") watchArr.push(lbl);
+          else holdArr.push(lbl);
+        });
+        var segs = [];
+        if (holdArr.length) segs.push("持股：" + holdArr.join("、"));
+        if (watchArr.length) segs.push("觀察：" + watchArr.join("、"));
+        return '<div class="intel-theme-peers" style="font-size:11px;color:#93c5fd;margin-top:4px;">🏷 同題材（' + esc(themeName) + '）｜' + esc(segs.join("　")) + '</div>';
+      };
+
+      var html = filterBarHtml;
       INTEL_SECTIONS.forEach(function(sec) {
         var list = [], seen = {};
         items.forEach(function(it) {          /* 同分類、同標題與摘要的多檔個股合併成一張卡 */
           if (it.cat !== sec.cat) return;
           var k = it.title + "|" + it.summary + "|" + it.url;
           if (it.code && seen[k]) { seen[k].codes.push(it.code + " " + it.name); return; }
-          var c = { it: it, codes: it.code ? [it.code + " " + it.name] : [] };
+          var c = { it: it, codes: it.code ? [it.code + (it.name && it.cat !== "題材" ? " " + it.name : "")] : [] };
           if (it.code) seen[k] = c;
           list.push(c);
         });
@@ -1119,9 +1216,16 @@
         list.forEach(function(c) {
           var it = c.it;
           var cls = it.level === "第三方" ? " third" : (it.level === "官方" ? " official" : "");
+          var themeTag = it.cat === "題材" ? String(it.name || it.theme || "").trim() : "";
+          var peersHtml = themeTag ? buildSameThemePeersHtml(themeTag) : "";
           html += '<div class="intel-card' + cls + '">' +
-            '<div class="intel-title">' + (c.codes.length === 1 ? '<span class="ic-code">' + esc(c.codes[0]) + '</span>' : '') + esc(it.title) +
-              (c.codes.length > 1 ? '<div class="ic-codes">' + esc(c.codes.join("、")) + '</div>' : '') + '</div>' +
+            '<div class="intel-title">' +
+              (themeTag ? '<span class="ic-code">🏷 ' + esc(themeTag) + '</span>' : '') +
+              (c.codes.length === 1 ? '<span class="ic-code">' + esc(c.codes[0]) + '</span>' : '') +
+              esc(it.title) +
+              (c.codes.length > 1 ? '<div class="ic-codes">' + esc(c.codes.join("、")) + '</div>' : '') +
+            '</div>' +
+            peersHtml +
             (it.value ? '<div class="intel-value">' + esc(it.value) + '</div>' : '') +
             (it.summary ? '<div class="intel-sum">' + esc(it.summary) + '</div>' : '') +
             '<div class="intel-meta">' + intelMetaHtml(it) + '</div>' +
@@ -1129,7 +1233,7 @@
         });
         html += '</div>';
       });
-      box.innerHTML = html;
+      box.innerHTML = html || (filterBarHtml + '<div class="intel-empty">此題材尚無情報資料</div>');
     }
 
     /* ★ 持股排序 (記住上次選擇) ★ */
@@ -1963,6 +2067,8 @@
       var fRatio = function(v) { return v === null || v === undefined || isNaN(v) ? "-" : v.toFixed(2); };
       var fDays = function(v) { return v === null || v === undefined || isNaN(v) ? "-" : v.toFixed(1) + " 日"; };
       var dt = st.dayTrade || { count: 0, winRate: null, totalPnl: 0 };
+      var sw = st.swing || { count: 0, avgWinHoldDays: null, medianWinHoldDays: null, avgLossHoldDays: null, medianLossHoldDays: null };
+      var lt = st.longTerm || { count: 0, avgWinHoldDays: null, medianWinHoldDays: null, avgLossHoldDays: null, medianLossHoldDays: null };
 
       var pocketCmpHtml = "";
       if (data && data.pocket === "combined" && data.tradeLotsByPocket) {
@@ -1990,8 +2096,10 @@
             '<div class="perf-tile"><div class="perf-tile-label">平均獲利 / 平均虧損</div>' +
               '<div class="perf-tile-val"><span class="text-up">' + fmtMoney(st.avgWin) + '</span> / <span class="text-down">' + fmtMoney(st.avgLoss) + '</span></div>' +
               '<div class="perf-tile-sub">報酬率 ' + fmtPct(st.avgWinPct) + ' / ' + fmtPct(st.avgLossPct) + '</div></div>' +
-            '<div class="perf-tile"><div class="perf-tile-label">平均持有天數 (日曆日)</div>' +
-              '<div class="perf-tile-val">勝 ' + fDays(st.avgWinHoldDays) + ' / 敗 ' + fDays(st.avgLossHoldDays) + '</div>' +
+            '<div class="perf-tile"><div class="perf-tile-label">持有天數（均 / 中位數）</div>' +
+              '<div class="perf-tile-val">勝 ' + fDays(st.avgWinHoldDays) + '（中位 ' + fDays(st.medianWinHoldDays) + '） / 敗 ' + fDays(st.avgLossHoldDays) + '（中位 ' + fDays(st.medianLossHoldDays) + '）</div>' +
+              '<div class="perf-tile-sub">波段(≤180日) ' + sw.count + ' 筆：勝 ' + fDays(sw.avgWinHoldDays) + '(中位 ' + fDays(sw.medianWinHoldDays) + ') / 敗 ' + fDays(sw.avgLossHoldDays) + '(中位 ' + fDays(sw.medianLossHoldDays) + ')</div>' +
+              '<div class="perf-tile-sub">長期(>180日) ' + lt.count + ' 筆：勝 ' + fDays(lt.avgWinHoldDays) + '(中位 ' + fDays(lt.medianWinHoldDays) + ') / 敗 ' + fDays(lt.avgLossHoldDays) + '(中位 ' + fDays(lt.medianLossHoldDays) + ')</div>' +
               '<div class="perf-tile-sub">當沖（買日=賣日）' + dt.count + ' 筆・損益 ' + fmtMoney(dt.totalPnl) + (dt.count ? '・勝率 ' + fRate(dt.winRate) : '') + '</div></div>' +
             '<div class="perf-tile"><div class="perf-tile-label">交易成本（估算，未計手續費折扣）</div>' +
               '<div class="perf-tile-val">' + Math.round(st.tradeCost).toLocaleString() + ' 元</div>' +

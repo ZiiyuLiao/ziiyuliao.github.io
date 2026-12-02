@@ -434,10 +434,29 @@ test("2-5 & 2-6 技術體檢表寫入讀取、回測 (MA10 vs MA20、定義 A vs
   assert.equal(bt.dataDateRange.start, bars[0][0]);
   assert.equal(bt.dataDateRange.end, bars[99][0]);
 
-  // 測試每日檢視 evaluateSignalFollowup_：當多檔破 2 後 10 日內皆收復 (>50%)，應產出【通知】建議且不改動 CONFIG.SIGNAL
-  const follow = ctx.evaluateSignalFollowup_({
+  // R2 (清單 15)：若所有訊號都集中在同一天（僅單一 5 交易日視窗有訊號），不得誤判為連續兩週偏離
+  const followSingleDay = ctx.evaluateSignalFollowup_({
     "2330": bars,
     "2317": bars,
+    "2454": bars,
+    "3037": bars,
+  });
+  assert.ok(followSingleDay.totalSignals >= 4);
+  assert.equal(followSingleDay.persistentBias, false, "集中在同一天的訊號不得誤判為連續兩週偏離");
+
+  // 構造前一週（第 6~10 個已到期交易日視窗，i=66..69 急跌後收復）的 K 棒，使連續兩個 5 交易日視窗皆有 >50% 破 2 後 10 日內收復
+  const barsPrevWeek = genBars(100, 100, 1.0, 1000);
+  barsPrevWeek[60][5] = 5000;
+  for (let i = 66; i <= 69; i++) {
+    barsPrevWeek[i] = [barsPrevWeek[i][0], 148, 149, 136, 138, 1500];
+  }
+  for (let i = 70; i < 100; i++) {
+    barsPrevWeek[i] = [barsPrevWeek[i][0], 172, 180, 170, 178, 1800];
+  }
+
+  const follow = ctx.evaluateSignalFollowup_({
+    "2330": barsPrevWeek,
+    "2317": barsPrevWeek,
     "2454": bars,
     "3037": bars,
   });
@@ -520,4 +539,116 @@ test("2-5 & 2-6 技術體檢表寫入讀取、回測 (MA10 vs MA20、定義 A vs
   assert.ok(flatText.includes("無資料:1"));
   assert.ok(flatText.includes("破2出場日"));
   assert.ok(flatText.includes(bars[65][0]));
+
+  // R1-7 (s4 #4)：驗證大盤指數缺失時 RS 標記為「不可用」（不以另一市場指數替代）、部分個股失敗保留舊列並標「資料過期」、全失敗回傳 ok:false
+  let fail2382 = true;
+  let failOtc = true;
+  let failAll = false;
+  const { ctx: ctxPart, sheetMap: smPart } = loadBackend({
+    sheets: {
+      list: [
+        ["更新時間", "股號", "", "", "", "", "", "", "", "", "股號", "股號", "", "", "", "", "", "市場"],
+        ["", "", "", "", "", "", "", "", "", "", "2330", "2330", "", "", "", "", "", "上市"],
+        ["", "", "", "", "", "", "", "", "", "", "3167", "3167", "", "", "", "", "", "上櫃"],
+      ],
+      持股: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+        ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+        ["3167", "大量", 200000, 1000, 200, 210, 10000, 0.05],
+      ],
+      觀察清單: [
+        ["代號", "名稱", "加入日", "加入理由", "所屬題材", "預計進場價", "備註", "啟用"],
+        ["2382", "廣達", "2026/11/10", "GB200出貨", "AI伺服器", 300, "守月線", "Y"],
+      ],
+      技術體檢: [
+        ctxDiag.DIAGNOSIS_HEADERS,
+        ["'2382", "廣達", "觀察", "上市", "2026/12/01", 310, "+1.00%", 5000, 305, 300, 295, 280, "多頭排列", "-", "-", "1.20%", "+5.08%", 4500, 4000, "1.1x / 1.2x", "-", "-", "K70 / D65", "-", 5.2, "-", "-", "-", "5日 +1.2 / 20日 +3.4", "立2(試單)", "無", "立線", "295.00 (MA20)", "4.8%", "2026/12/01 14:45:00"],
+      ],
+    },
+    fetch: (url) => {
+      if (failAll) return { getResponseCode: () => 500, getContentText: () => "" };
+      if (url.includes("OTC000") && failOtc) return { getResponseCode: () => 500, getContentText: () => "" };
+      if (url.includes("2382") && fail2382) return { getResponseCode: () => 500, getContentText: () => "" };
+      return {
+        getResponseCode: () => 200,
+        getContentText: () =>
+          JSON.stringify({
+            chart: {
+              data: [{ _ItemName: ["日期", "開", "高", "低", "收", "量"], DataPrice: klineBars }],
+            },
+          }),
+      };
+    },
+  });
+
+  const partRun = ctxPart.runDailyTechnicalDiagnosis(true);
+  assert.equal(partRun.ok, true);
+  assert.equal(partRun.count, 2); // 2330, 3167 成功
+  assert.deepEqual(Array.from(partRun.stalePreservedCodes), ["2382"]);
+  const partApi = ctxPart.getMobileWatchlistData(true, "", "1");
+  assert.equal(partApi.diagnosis.holdings["3167"].rsText, "不可用", "OTC000 缺失時上櫃股票 RS 必須標記為不可用，不得拿 TSE000 頂替");
+  assert.ok(partApi.diagnosis.watchlist["2382"], "抓取失敗之 2382 必須保留舊列");
+  assert.ok(partApi.diagnosis.watchlist["2382"].updatedAt.includes("資料過期（原資料日 2026/12/01）"));
+
+  // 全目標失敗時回傳 ok: false 且保留既有工作表資料不清空
+  failAll = true;
+  ctxPart.CacheService.getScriptCache().removeAll(["OHLCV_2330_" + ctxPart.Utilities.formatDate(new Date(), "Asia/Taipei", "yyyyMMdd") + "_pre", "OHLCV_2330_" + ctxPart.Utilities.formatDate(new Date(), "Asia/Taipei", "yyyyMMdd") + "_post"]);
+  const allFailRes = ctxPart.fetchOhlcvFor_(["2330", "3167", "2382"], { forceRefresh: true });
+  assert.equal(allFailRes.failed.length, 3);
+  const { ctx: ctxAllFail, sheetMap: smAllFail } = loadBackend({
+    sheets: {
+      持股: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+        ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+      ],
+      技術體檢: smPart["技術體檢"]._data,
+    },
+    fetch: () => ({ getResponseCode: () => 500, getContentText: () => "" }),
+  });
+  const totalFailRun = ctxAllFail.runDailyTechnicalDiagnosis(true);
+  assert.equal(totalFailRun.ok, false);
+  assert.equal(totalFailRun.error, "all_targets_failed");
+  assert.ok(smAllFail["技術體檢"]._data.length >= 2, "全失敗時不得清空原技術體檢工作表");
+
+  // C8：computeStockDiagnosis_ 回傳 null 或拋出例外時，視為該檔失敗：保留舊列並標示「資料過期」，其他股票照常處理，且先準備好全部資料才清除並寫入
+  const origCompute = ctxPart.computeStockDiagnosis_;
+  let diagFinishedCount = 0;
+  let countAtClearTime = -1;
+  const origClear = smPart["技術體檢"].clearContent;
+  const origGetRange = smPart["技術體檢"].getRange.bind(smPart["技術體檢"]);
+  smPart["技術體檢"].getRange = function (...args) {
+    const rg = origGetRange(...args);
+    if (typeof args[0] === "number" && typeof rg.clearContent === "function") {
+      const origRgClear = rg.clearContent.bind(rg);
+      rg.clearContent = function () {
+        countAtClearTime = diagFinishedCount;
+        return origRgClear();
+      };
+    }
+    return rg;
+  };
+  ctxPart.computeStockDiagnosis_ = function (code, meta, bars, bench, cfg) {
+    diagFinishedCount++;
+    if (code === "3167") return null; // 模擬回傳 null
+    if (code === "2382") throw new Error("模擬單檔指標計算例外"); // 模擬拋出例外
+    return origCompute(code, meta, bars, bench, cfg);
+  };
+  // 讓 2330, 3167, 2382 都能抓到 bars，以測試 computeStockDiagnosis_ 回傳 null 或拋出例外時的保留邏輯
+  failAll = false;
+  fail2382 = false;
+  ctxPart.CacheService.getScriptCache().removeAll([
+    "OHLCV_2330_" + ctxPart.Utilities.formatDate(new Date(), "Asia/Taipei", "yyyyMMdd") + "_pre",
+    "OHLCV_3167_" + ctxPart.Utilities.formatDate(new Date(), "Asia/Taipei", "yyyyMMdd") + "_pre",
+    "OHLCV_2382_" + ctxPart.Utilities.formatDate(new Date(), "Asia/Taipei", "yyyyMMdd") + "_pre",
+  ]);
+  const c8Run = ctxPart.runDailyTechnicalDiagnosis(true);
+  assert.equal(c8Run.ok, true, "C8：單檔 null 或例外時，其他正常股票應照常完成");
+  assert.equal(c8Run.count, 1, "C8：僅 2330 計算成功");
+  assert.deepEqual(Array.from(c8Run.stalePreservedCodes).sort(), ["2382", "3167"], "C8：回傳 null 與拋出例外的標的皆應保留舊列");
+  assert.equal(countAtClearTime, 3, "C8：必須先把全部 3 檔資料計算準備完成後，才執行 clearContent");
+  const c8Api = ctxPart.getMobileWatchlistData(true, "", "1");
+  assert.ok(c8Api.diagnosis.holdings["3167"].updatedAt.includes("資料過期"), "C8：回傳 null 的 3167 舊列應標示資料過期");
+  assert.ok(c8Api.diagnosis.watchlist["2382"].updatedAt.includes("資料過期"), "C8：拋出例外的 2382 舊列應標示資料過期");
 });

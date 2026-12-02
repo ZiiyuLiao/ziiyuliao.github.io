@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.ziiyuliao.stock.intel-morning</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/liaoziyu/Documents/git/ziiyuliao.github.io/tools/schedule/run_intel_schedule.sh</string>
+    <string>morning</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/tmp</string>
+  <!-- 週一至週五 07:30 執行；Mac 睡眠喚醒後由 launchd 自動補跑一次，並由腳本內獨占鎖與冪等狀態確保同時段不重複寫入 -->
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict><key>Weekday</key><integer>1</integer><key>Hour</key><integer>7</integer><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>2</integer><key>Hour</key><integer>7</integer><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>3</integer><key>Hour</key><integer>7</integer><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>4</integer><key>Hour</key><integer>7</integer><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>5</integer><key>Hour</key><integer>7</integer><key>Minute</key><integer>30</integer></dict>
+  </array>
+  <key>StandardOutPath</key>
+  <string>/Users/liaoziyu/Library/Logs/stock-intel/com.ziiyuliao.stock.intel-morning.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/liaoziyu/Library/Logs/stock-intel/com.ziiyuliao.stock.intel-morning.err.log</string>
+</dict>
+</plist>
