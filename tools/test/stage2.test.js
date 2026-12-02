@@ -2893,3 +2893,330 @@ test("s13e 重跑狀態合併修正：每次重新安排遞增 generation、通�
     `呼叫端必須記錄 DIAG_LAST_RUN_STATUS 寫入失敗日誌：${logs.join("\n")}`
   );
 });
+
+test("階段 2 s16 B6 & B7：技術體檢『資料日』Date 物件格式化與純文字寫入、體檢各階段耗時統計與批次快取優化", () => {
+  // 1. B6：測試讀取『技術體檢』工作表時，若『資料日』(E欄) 與『更新時間』(AC欄) 被試算表轉成 Date 物件（或 Date.toString() 字串），
+  //    readDiagnosisForApi_ 必須一律以 Asia/Taipei 轉成 yyyy/MM/dd，且 diagnosis.dataDate 正常取各列中最新的 yyyy/MM/dd
+  const dateObjDec01 = new Date("2026-12-01T00:00:00+08:00");
+  const dateObjDec02 = new Date("2026-12-02T00:00:00+08:00");
+  const stampObjDec02 = new Date("2026-12-02T14:46:30+08:00");
+
+  const row2330 = new Array(45).fill("");
+  row2330[0] = "2330";
+  row2330[1] = "台積電";
+  row2330[2] = "持股";
+  row2330[3] = "上市";
+  row2330[4] = dateObjDec02; // Google Sheets 自動轉成的 Date 物件
+  row2330[5] = 1050;
+  row2330[10] = 1020;
+  row2330[12] = "多頭排列";
+  row2330[29] = "立 2（試單）";
+  row2330[30] = "無";
+  row2330[31] = "立底；立線";
+  row2330[32] = "1020.00 (MA20)";
+  row2330[33] = "2.9% (1.5x ATR)";
+  row2330[34] = stampObjDec02; // Date 物件型態的更新時間
+  row2330[35] = "旺得富日K";
+  row2330[43] = "明日 出場 ≤ 1015／入場 ≥ 1065";
+
+  const row2382 = new Array(45).fill("");
+  row2382[0] = "2382";
+  row2382[1] = "廣達";
+  row2382[2] = "觀察";
+  row2382[3] = "上市";
+  row2382[4] = String(dateObjDec01); // 模擬已轉成 "Tue Dec 01 2026 ..." 字串的情況
+  row2382[5] = 290;
+  row2382[10] = 288;
+  row2382[12] = "糾結";
+  row2382[29] = "立 1（觀察）";
+  row2382[30] = "無";
+  row2382[34] = "2026/12/01 14:45:00";
+  row2382[35] = "資料未更新";
+
+  const { ctx } = loadBackend({
+    sheets: {
+      技術體檢: [new Array(45).fill("表頭"), row2330, row2382],
+    },
+  });
+
+  const diagApi = ctx.readDiagnosisForApi_(
+    ctx.SpreadsheetApp.getActiveSpreadsheet(),
+    [{ code: "2330", name: "台積電" }],
+    [{ code: "2382", name: "廣達" }]
+  );
+  assert.equal(diagApi.holdings["2330"].date, "2026/12/02", "Date 物件必須格式化為 yyyy/MM/dd，不得回傳 Wed Dec 02 2026...");
+  assert.equal(diagApi.holdings["2330"].updatedAt, "2026/12/02 14:46:30", "更新時間 Date 物件必須格式化為 yyyy/MM/dd HH:mm:ss");
+  assert.equal(diagApi.watchlist["2382"].date, "2026/12/01", "Date 字串亦必須正規化為 yyyy/MM/dd");
+  assert.equal(diagApi.dataDate, "2026/12/02", "diagnosis.dataDate 必須取各列最新的 yyyy/MM/dd，不得為空字串");
+  assert.equal(diagApi.updatedAt, "2026/12/02 14:46:30");
+
+  // filterTodayDiagnosisItems_ 對 Date 物件也能正常比對
+  const filteredToday = ctx.filterTodayDiagnosisItems_(
+    [{ code: "2330", date: dateObjDec02, barSource: "旺得富日K" }, { code: "2382", date: dateObjDec01, barSource: "旺得富日K" }],
+    "2026/12/02"
+  );
+  assert.equal(filteredToday.length, 1);
+  assert.equal(filteredToday[0].code, "2330");
+
+  // 2. B6 寫入端與 B7 效能優化：
+  // - diagnosisToSheetRow_ 寫入『資料日』時前綴單引號 'yyyy/MM/dd
+  // - runDailyTechnicalDiagnosis 將 E:E 設為純文字格式 "@"、回傳 timings 各階段耗時、且當舊列『資料日』為 Date 物件時保留既有列也能正確正規化
+  // - parseKlineOhlcv_ 支援毫秒時間戳（> 1e11）純 JS 快速轉換為台北日期 yyyy/MM/dd
+  const rowOut = ctx.diagnosisToSheetRow_({
+    code: "2330",
+    name: "台積電",
+    market: "上市",
+    scopeType: "持股",
+    date: dateObjDec02,
+    close: 1050,
+    barSource: "旺得富日K",
+  });
+  assert.equal(rowOut[4], "'2026/12/02", "寫入試算表時『資料日』必須前綴單引號以維持純文字");
+
+  // 測試 parseKlineOhlcv_ 處理毫秒時間戳 (Wantrich DataPrice 格式)
+  const epochBarsObj = {
+    chart: {
+      data: [
+        {
+          _ItemName: ["日期", "開", "高", "低", "收", "量"],
+          DataPrice: [
+            [new Date("2026-12-01T00:00:00+08:00").getTime(), 1020, 1035, 1015, 1030, 25000],
+            [new Date("2026-12-02T00:00:00+08:00").getTime(), 1040, 1055, 1035, 1050, 32000],
+          ],
+        },
+      ],
+    },
+  };
+  const parsedEpochBars = ctx.parseKlineOhlcv_(epochBarsObj, { maxBars: 10 });
+  assert.equal(parsedEpochBars.length, 2);
+  assert.equal(parsedEpochBars[0][0], "2026/12/01");
+  assert.equal(parsedEpochBars[1][0], "2026/12/02");
+
+  // 測試 runDailyTechnicalDiagnosis 寫入格式與 timings 欄位
+  const tdays = ctx.alertTradingDays_("2026/12/02", 130).slice().reverse();
+  const sampleBars = tdays.map((d, idx) => {
+    const epochMs = new Date(d.replace(/\//g, "-") + "T00:00:00+08:00").getTime();
+    return [epochMs, 500 + idx, 505 + idx, 498 + idx, 502 + idx, 2000];
+  });
+  const { ctx: ctxRun, sheetMap: smRun } = loadBackend({
+    sheets: {
+      list: [new Array(30).fill("表頭")],
+      持股: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+        ["2330", "台積電", 500000, 1000, 500, 630, 130000, 0.26],
+      ],
+    },
+    fetch: () => ({
+      getResponseCode: () => 200,
+      getContentText: () =>
+        JSON.stringify({
+          chart: {
+            data: [{ _ItemName: ["日期", "開", "高", "低", "收", "量"], DataPrice: sampleBars }],
+          },
+        }),
+    }),
+  });
+
+  const diagRes = ctxRun.runDailyTechnicalDiagnosis(true, new Date("2026-12-02T15:00:00+08:00"));
+  assert.equal(diagRes.ok, true);
+  assert.ok(diagRes.timings && typeof diagRes.timings.totalMs === "number", "應記錄各階段 timings");
+  assert.ok(typeof diagRes.timings.fetchOhlcvMs === "number");
+  assert.ok(typeof diagRes.timings.computeIndicatorsMs === "number");
+  assert.ok(typeof diagRes.timings.writeSheetMs === "number");
+
+  const diagSheetVals = smRun["技術體檢"].getDataRange().getValues();
+  assert.equal(diagSheetVals[1][4], "'2026/12/02");
+  const apiAfterWrite = ctxRun.getMobileWatchlistData(true, "", "1");
+  assert.equal(apiAfterWrite.diagnosis.dataDate, "2026/12/02");
+  assert.equal(apiAfterWrite.diagnosis.holdings["2330"].date, "2026/12/02");
+
+  // 3. s16b B7 #1：stk／etf 互換恢復原本語意
+  //    任何非大盤代號只要第一次抓取失敗（HTTP 5xx、403、404、空資料、解析失敗、fetchAll 拋出例外），都改用另一個端點再試一次；
+  //    大盤代號（TSE000、OTC000）不互換；保留 00 開頭先試 etf_tw 的優先順序
+  {
+    const requestedUrlsByCode = {};
+    let throwOnFirstFetchAll = false;
+    let fetchAllCallCount = 0;
+
+    const { ctx: ctxSwap } = loadBackend({
+      fetch: (url) => {
+        const m = url.match(/\/(stk_tw|etf_tw)\/([^/]+)\/(?:k1|ek1)/);
+        const endpoint = m ? m[1] : "unknown";
+        const code = m ? decodeURIComponent(m[2]) : "unknown";
+        if (!requestedUrlsByCode[code]) requestedUrlsByCode[code] = [];
+        requestedUrlsByCode[code].push(endpoint);
+
+        // 第 1 次嘗試時模擬各種失敗狀態（非 00 開頭 ETF 01001T、HTTP 502、HTTP 403、HTTP 404、00 開頭 00679B）
+        if (!throwOnFirstFetchAll && requestedUrlsByCode[code].length === 1) {
+          if (code === "01001T") return { getResponseCode: () => 502, getContentText: () => "Bad Gateway" };
+          if (code === "2330") return { getResponseCode: () => 403, getContentText: () => "Forbidden" };
+          if (code === "2317") return { getResponseCode: () => 404, getContentText: () => "Not Found" };
+          if (code === "00679B") return { getResponseCode: () => 500, getContentText: () => "Internal Error" };
+          if (code === "TSE000" || code === "OTC000") return { getResponseCode: () => 503, getContentText: () => "Service Unavailable" };
+        }
+        return {
+          getResponseCode: () => 200,
+          getContentText: () =>
+            JSON.stringify({
+              chart: {
+                data: [{ _ItemName: ["日期", "開", "高", "低", "收", "量"], DataPrice: sampleBars }],
+              },
+            }),
+        };
+      },
+    });
+
+    // (a) 測試非 00 開頭 ETF (01001T) 回 502、一般股回 403 / 404、00679B 先試 etf_tw 回 500、大盤 TSE000/OTC000 回 503
+    const swapRes1 = ctxSwap.fetchOhlcvFor_(["01001T", "2330", "2317", "00679B", "TSE000", "OTC000"], {
+      forceRefresh: true,
+      now: new Date("2026-12-02T15:00:00+08:00"),
+    });
+    assert.deepEqual(requestedUrlsByCode["01001T"], ["stk_tw", "etf_tw"], "非 00 開頭代號首次 5xx 失敗後必須互換至 etf_tw 重試");
+    assert.deepEqual(requestedUrlsByCode["2330"], ["stk_tw", "etf_tw"], "首次 HTTP 403 失敗後必須互換重試");
+    assert.deepEqual(requestedUrlsByCode["2317"], ["stk_tw", "etf_tw"], "首次 HTTP 404 失敗後必須互換重試");
+    assert.deepEqual(requestedUrlsByCode["00679B"], ["etf_tw", "stk_tw"], "00 開頭代號必須先試 etf_tw，失敗後互換至 stk_tw 重試");
+    assert.deepEqual(requestedUrlsByCode["TSE000"], ["stk_tw"], "大盤代號 TSE000 不互換");
+    assert.deepEqual(requestedUrlsByCode["OTC000"], ["stk_tw"], "大盤代號 OTC000 不互換");
+    assert.equal(swapRes1.ohlcv["01001T"].length, 130);
+    assert.equal(swapRes1.ohlcv["2330"].length, 130);
+    assert.equal(swapRes1.ohlcv["2317"].length, 130);
+    assert.equal(swapRes1.ohlcv["00679B"].length, 130);
+
+    // (b) 測試第 1 次 fetchAll 拋出整批例外時，所有非大盤代號仍會進行第 2 次互換重試並成功
+    for (const k of Object.keys(requestedUrlsByCode)) delete requestedUrlsByCode[k];
+    const origFetchAll = ctxSwap.UrlFetchApp.fetchAll;
+    throwOnFirstFetchAll = true;
+    fetchAllCallCount = 0;
+    ctxSwap.UrlFetchApp.fetchAll = (reqs) => {
+      fetchAllCallCount++;
+      if (throwOnFirstFetchAll && fetchAllCallCount === 1) {
+        throw new Error("Simulated batch fetchAll timeout");
+      }
+      return origFetchAll(reqs);
+    };
+    const swapResBatchErr = ctxSwap.fetchOhlcvFor_(["01001T", "0050", "TSE000"], {
+      forceRefresh: true,
+      now: new Date("2026-12-02T15:00:00+08:00"),
+    });
+    assert.equal(fetchAllCallCount, 2, "第一次 fetchAll 拋出例外時應對非大盤代號進行第二次互換重試");
+    assert.deepEqual(requestedUrlsByCode["01001T"], ["etf_tw"], "第二輪應以互換後的 etf_tw 抓取 01001T");
+    assert.deepEqual(requestedUrlsByCode["0050"], ["stk_tw"], "第二輪應以互換後的 stk_tw 抓取 0050");
+    assert.equal(requestedUrlsByCode["TSE000"], undefined, "大盤 TSE000 在第二輪不重試互換");
+    assert.equal(swapResBatchErr.ohlcv["01001T"].length, 130);
+    assert.equal(swapResBatchErr.ohlcv["0050"].length, 130);
+    ctxSwap.UrlFetchApp.fetchAll = origFetchAll;
+  }
+
+  // 4. s16b B7 #2 & s16c #1：
+  //    - CACHE_GETALL_MAX_KEYS = 5（getAll 每批最多 5 個 key，5 × 單值上限 100KB = 500KB）
+  //    - putAll 每批最多 20 個 key 且 UTF-8 總量 <= 500KB；遇到單一 item 超過批次上限（或單值上限）時改走分片寫入，不放進批次
+  //    - 分片不切在 surrogate pair 中間
+  {
+    assert.equal(ctxRun.CACHE_GETALL_MAX_KEYS, 5, "CACHE_GETALL_MAX_KEYS 必須為 5");
+    const putAllBatches = [];
+    const getAllBatches = [];
+    const getAllReturnedBytesPerBatch = [];
+    const mockCache = ctxRun.CacheService.getScriptCache();
+    const origPutAll = mockCache.putAll.bind(mockCache);
+    const origGetAll = mockCache.getAll.bind(mockCache);
+    mockCache.putAll = (kv, ttl) => {
+      putAllBatches.push(kv);
+      return origPutAll(kv, ttl);
+    };
+    mockCache.getAll = (keys) => {
+      getAllBatches.push(keys.slice());
+      const res = origGetAll(keys);
+      const retBytes = Object.keys(res).reduce(
+        (sum, k) => sum + Buffer.byteLength(k, "utf8") + Buffer.byteLength(String(res[k] || ""), "utf8"),
+        0
+      );
+      getAllReturnedBytesPerBatch.push(retBytes);
+      return res;
+    };
+
+    // (a) putAll 大批次項數上限測試：45 個 key -> putAll 分為 20、20、5 共 3 批；getAll 則依 CACHE_GETALL_MAX_KEYS=5 分為 9 批（每批 5 個 key）
+    const manyKv = {};
+    for (let i = 1; i <= 45; i++) {
+      manyKv[`KEY_COUNT_${i}`] = `val_${i}`;
+    }
+    const putCountRes = ctxRun.cachePutAllBatched_(mockCache, manyKv, 3600);
+    assert.equal(putCountRes.batches, 3);
+    assert.deepEqual(putAllBatches.map((b) => Object.keys(b).length), [20, 20, 5], "putAll 每批最多 20 個 key");
+
+    const gotMany = ctxRun.cacheGetAllBatched_(mockCache, Object.keys(manyKv));
+    assert.deepEqual(getAllBatches.map((b) => b.length), [5, 5, 5, 5, 5, 5, 5, 5, 5], "getAll 每批最多 5 個 key (CACHE_GETALL_MAX_KEYS = 5)");
+    assert.equal(Object.keys(gotMany).length, 45);
+    assert.equal(gotMany["KEY_COUNT_45"], "val_45");
+
+    // (b) 超過 500KB UTF-8 總量時 putAll 自動分批 + getAll 大值回傳測試（12 個約 79KB 的大值：getAll 分為 5、5、2 三批，每批回傳總量皆 <= 500KB）
+    putAllBatches.length = 0;
+    getAllBatches.length = 0;
+    getAllReturnedBytesPerBatch.length = 0;
+    const largeVal = "台股日K線資料測試".repeat(3000); // 27,000 字元 = 81,000 UTF-8 bytes (~79.1 KB)
+    const byteCapKv = {};
+    for (let i = 1; i <= 12; i++) {
+      byteCapKv[`KEY_BYTES_${i}`] = largeVal;
+    }
+    const putByteRes = ctxRun.cachePutAllBatched_(mockCache, byteCapKv, 3600);
+    assert.equal(putByteRes.batches, 2, "12 個 ~79KB 的項目 putAll 應自動分為 2 批（6 + 6）");
+    for (const batchObj of putAllBatches) {
+      const keys = Object.keys(batchObj);
+      assert.ok(keys.length <= 20);
+      const totalUtf8 = keys.reduce(
+        (sum, k) => sum + Buffer.byteLength(k, "utf8") + Buffer.byteLength(batchObj[k], "utf8"),
+        0
+      );
+      assert.ok(totalUtf8 <= 500 * 1024, `putAll 每批 UTF-8 總量 (${totalUtf8}) 必須 <= 500KB (${500 * 1024})`);
+    }
+
+    const gotLarge = ctxRun.cacheGetAllBatched_(mockCache, Object.keys(byteCapKv));
+    assert.deepEqual(getAllBatches.map((b) => b.length), [5, 5, 2], "12 個大值 key 的 getAll 應分為 [5, 5, 2] 三批");
+    assert.equal(Object.keys(gotLarge).length, 12);
+    for (const retBytes of getAllReturnedBytesPerBatch) {
+      assert.ok(retBytes <= 500 * 1024, `getAll 每批回傳值 UTF-8 總量 (${retBytes}) 必須 <= 500KB (${500 * 1024})`);
+    }
+
+    // (c) s16c #1：cachePutAllBatched_ 遇到單一超大 item（超過批次上限或單值上限）時，改走分片寫入，絕不放進 putAll 批次
+    putAllBatches.length = 0;
+    const singleHugeItem = "超大單一快取項目測試🚀".repeat(25000); // > 600KB（超過 500KB 批次上限與 80KB 單值上限）
+    const mixedKv = {
+      NORMAL_1: "small_value_1",
+      OVERSIZED_SINGLE: singleHugeItem,
+      NORMAL_2: "small_value_2",
+    };
+    const putMixedRes = ctxRun.cachePutAllBatched_(mockCache, mixedKv, 3600);
+    assert.equal(putMixedRes.batches, 1, "2 個一般項目合為 1 個 putAll 批次");
+    assert.equal(putMixedRes.chunkedCount, 1, "1 個單一超大項目應改走分片寫入");
+    assert.deepEqual(Object.keys(putAllBatches[0]).sort(), ["NORMAL_1", "NORMAL_2"], "單一超大項目不得出現在 putAll 批次中");
+    assert.equal(ctxRun.cacheGetChunked_(mockCache, "OVERSIZED_SINGLE"), singleHugeItem, "改走分片寫入的單一超大項目應可透過 cacheGetChunked_ 完整讀回");
+
+    // (d) Emoji (surrogate pair) 剛好在分片切點邊界時的往返驗證：
+    //     設定 maxChunkBytes = 30，approxStep = Math.floor(30 / 3) = 10 UTF-16 code units。
+    //     構造字串使索引 9 為 high surrogate (0xD83D)、索引 10 為 low surrogate (0xDE80)（即 "123456789🚀abcdef🚀..."）：
+    //     若不退格會切在索引 10 拆開 🚀；修正後必須退到索引 9，確保每個分片無孤立 surrogate 且完整還原！
+    const boundaryEmojiStr = "123456789🚀abcdefgh🚀1234567🚀尾端測試";
+    assert.equal(boundaryEmojiStr.charCodeAt(9), 0xd83d, "確認測試字串在切點前一個字元 (index 9) 為 high surrogate");
+    assert.equal(boundaryEmojiStr.charCodeAt(10), 0xde80, "確認測試字串在切點字元 (index 10) 為 low surrogate");
+
+    const chunks = ctxRun.splitStringForCacheChunks_(boundaryEmojiStr, 30);
+    assert.ok(chunks.length >= 3);
+    assert.equal(chunks[0], "123456789", "切點前一個字元是 high surrogate 時應往前退一格，不拆開 🚀");
+    assert.ok(chunks[1].startsWith("🚀"), "完整 🚀 應落入下一個分片開頭");
+    for (const ch of chunks) {
+      assert.ok(Buffer.byteLength(ch, "utf8") <= 30, `每個分片 UTF-8 長度必須 <= 30，實際=${Buffer.byteLength(ch, "utf8")}`);
+      for (let i = 0; i < ch.length; i++) {
+        const code = ch.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = ch.charCodeAt(i + 1);
+          assert.ok(next >= 0xdc00 && next <= 0xdfff, `分片不得含有孤立 high surrogate: ${ch}`);
+          i++;
+        } else {
+          assert.ok(!(code >= 0xdc00 && code <= 0xdfff), `分片不得含有孤立 low surrogate: ${ch}`);
+        }
+      }
+    }
+    assert.equal(ctxRun.cachePutChunked_(mockCache, "EMOJI_BOUNDARY_KEY", boundaryEmojiStr, 3600, 30), true);
+    assert.equal(ctxRun.cacheGetChunked_(mockCache, "EMOJI_BOUNDARY_KEY"), boundaryEmojiStr, "Emoji 邊界分片讀回後必須 100% 還原");
+  }
+});

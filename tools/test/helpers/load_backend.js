@@ -113,6 +113,14 @@ function createMockSheet(name, rows = [], formulas = null) {
     isSheetHidden() {
       return !!this._hidden;
     },
+    appendRow(rowArr) {
+      data.push(Array.isArray(rowArr) ? rowArr.slice() : []);
+      return this;
+    },
+    deleteRows(rowPosition, howMany) {
+      data.splice(rowPosition - 1, howMany || 1);
+      return this;
+    },
     clearContents() {
       data.length = 0;
     },
@@ -211,8 +219,22 @@ function loadBackend(overrides = {}) {
     CacheService: {
       getScriptCache: () => ({
         get: (k) => (cacheStore[k] !== undefined ? cacheStore[k] : null),
+        getAll: (keys) => {
+          const out = {};
+          (Array.isArray(keys) ? keys : []).forEach((k) => {
+            if (cacheStore[k] !== undefined) out[k] = cacheStore[k];
+          });
+          return out;
+        },
         put: (k, v) => {
           cacheStore[k] = String(v);
+        },
+        putAll: (valuesObj) => {
+          if (valuesObj && typeof valuesObj === "object") {
+            for (const [k, v] of Object.entries(valuesObj)) {
+              cacheStore[k] = String(v);
+            }
+          }
         },
         remove: (k) => {
           delete cacheStore[k];
