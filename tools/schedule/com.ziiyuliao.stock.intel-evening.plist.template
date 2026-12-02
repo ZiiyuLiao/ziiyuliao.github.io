@@ -7,7 +7,7 @@
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
-    <string>/Users/liaoziyu/Documents/git/ziiyuliao.github.io/tools/schedule/run_intel_schedule.sh</string>
+    <string>__HOME__/Library/Application Support/stock-intel/run_intel_schedule.sh</string>
     <string>evening</string>
   </array>
   <key>WorkingDirectory</key>
@@ -22,8 +22,8 @@
     <dict><key>Weekday</key><integer>5</integer><key>Hour</key><integer>20</integer><key>Minute</key><integer>30</integer></dict>
   </array>
   <key>StandardOutPath</key>
-  <string>/Users/liaoziyu/Library/Logs/stock-intel/com.ziiyuliao.stock.intel-evening.out.log</string>
+  <string>__HOME__/Library/Logs/stock-intel/com.ziiyuliao.stock.intel-evening.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/liaoziyu/Library/Logs/stock-intel/com.ziiyuliao.stock.intel-evening.err.log</string>
+  <string>__HOME__/Library/Logs/stock-intel/com.ziiyuliao.stock.intel-evening.err.log</string>
 </dict>
 </plist>

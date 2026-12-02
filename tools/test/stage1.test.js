@@ -537,8 +537,9 @@ test("前端整合測試：realstock.html 內嵌 buildPerfOverlay_、renderTrade
   );
   const reviewHtml = getEl("perf-trade-review").innerHTML;
   assert.ok(reviewHtml.includes("交易績效檢討"));
-  assert.ok(reviewHtml.includes("5 筆 · 75.0%"));
-  assert.ok(reviewHtml.includes("當沖（買日=賣日）1 筆"));
+  assert.ok(reviewHtml.includes("不含當沖"), "U4：標題應註明不含當沖");
+  assert.ok(reviewHtml.includes("4 筆 · 66.7%"), "U4：排除 1 筆當沖後應為 4 筆非當沖（2勝1敗1平，勝率 66.7%）");
+  assert.ok(!reviewHtml.includes("當沖（買日=賣日）"), "U4：前端不再顯示當沖小計");
   assert.ok(reviewHtml.includes("交易成本（估算，未計手續費折扣）"));
   assert.ok(reviewHtml.includes("錢袋1"));
   assert.ok(reviewHtml.includes("錢袋2"));

@@ -11,7 +11,8 @@
    - `stockItems`：`cat` 必須為 `"個股"`（或 `"待查證"`），`code` 必須屬於 `holdingsCodes` 或 `watchlist`（寫入 `part: "消息摘要"`）。
    - `themeItems`：**只能針對 `confirmedThemes` 中的已確認題材**產出摘要，`cat` 固定為 `"題材"`。
 4. **概念題材建議（選填）**：
-   - 若從盤後法說、重訊或新聞發現某檔持股/觀察股具備新的概念題材，可放入 `themeProposals`（後端強制標為 `AI 建議 / 待確認`）。
+   - 若從盤後法說、重訊或新聞發現某檔持股/觀察股具備新的概念題材，可放入 `themeProposals: [{ "code": "代號", "themes": ["題材A"] }]`（後端強制標為 `AI 建議 / 待確認`）。
+   - 每筆題材建議只能有 `code` 與 `themes` 兩個欄位，其他欄位會導致整批被拒。
 
 ## 輸出格式
 請只輸出一個 JSON code block：

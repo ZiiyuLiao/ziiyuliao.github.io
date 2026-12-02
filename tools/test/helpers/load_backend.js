@@ -10,6 +10,7 @@ const BACKEND_CODE = fs.readFileSync(BACKEND_PATH, "utf8");
 
 function createMockSheet(name, rows = [], formulas = null) {
   const data = rows.map((r) => r.slice());
+  let maxCols = data.reduce((m, r) => Math.max(m, r.length), 0) || 26;
   return {
     _name: name,
     _data: data,
@@ -21,6 +22,13 @@ function createMockSheet(name, rows = [], formulas = null) {
     },
     getLastColumn() {
       return data.reduce((m, r) => Math.max(m, r.length), 0);
+    },
+    getMaxColumns() {
+      return Math.max(maxCols, this.getLastColumn());
+    },
+    insertColumnsAfter(afterPos, howMany) {
+      maxCols = this.getMaxColumns() + (Number(howMany) || 0);
+      return this;
     },
     getDataRange() {
       return this.getRange(1, 1, Math.max(1, data.length), Math.max(1, this.getLastColumn()));
@@ -98,6 +106,13 @@ function createMockSheet(name, rows = [], formulas = null) {
       return rangeObj;
     },
     setFrozenRows() {},
+    hideSheet() {
+      this._hidden = true;
+      return this;
+    },
+    isSheetHidden() {
+      return !!this._hidden;
+    },
     clearContents() {
       data.length = 0;
     },
@@ -117,9 +132,13 @@ function loadBackend(overrides = {}) {
   }
 
   let fetchCalls = 0;
+  let spreadsheetOpenCalls = 0;
   const mockFetch = overrides.fetch || (() => {
     throw new Error("單元測試禁止實際連網 (UrlFetchApp.fetch 未提供 mock)");
   });
+  const triggers = [];
+  let triggerSeq = 1;
+  const menus = [];
 
   const sandbox = {
     console,
@@ -147,20 +166,28 @@ function loadBackend(overrides = {}) {
     },
     Utilities: {
       formatDate: (date, _tz, fmt) => {
-        const d = date instanceof Date ? date : new Date(date);
-        const y = d.getFullYear();
-        const m = d.getMonth() + 1;
-        const day = d.getDate();
+        const d0 = date instanceof Date ? date : new Date(date);
+        const isTaipei = !_tz || String(_tz).includes("Taipei");
+        const d = isTaipei ? new Date(d0.getTime() + 8 * 3600000) : d0;
+        const y = isTaipei ? d.getUTCFullYear() : d.getFullYear();
+        const m = (isTaipei ? d.getUTCMonth() : d.getMonth()) + 1;
+        const day = isTaipei ? d.getUTCDate() : d.getDate();
+        const hrs = isTaipei ? d.getUTCHours() : d.getHours();
+        const mins = isTaipei ? d.getUTCMinutes() : d.getMinutes();
+        const secs = isTaipei ? d.getUTCSeconds() : d.getSeconds();
+        const dowRaw = isTaipei ? d.getUTCDay() : d.getDay();
         const pad = (n) => String(n).padStart(2, "0");
         if (fmt === "yyyy-MM-dd") return `${y}-${pad(m)}-${pad(day)}`;
         if (fmt === "yyyy/MM/dd") return `${y}/${pad(m)}/${pad(day)}`;
         if (fmt === "yyyy/M/d") return `${y}/${m}/${day}`;
         if (fmt === "yyyyMMdd") return `${y}${pad(m)}${pad(day)}`;
-        if (fmt === "HH:mm:ss") return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-        if (fmt === "HHmm") return `${pad(d.getHours())}${pad(d.getMinutes())}`;
+        if (fmt === "MM/dd HH:mm:ss") return `${pad(m)}/${pad(day)} ${pad(hrs)}:${pad(mins)}:${pad(secs)}`;
+        if (fmt === "MM/dd HH:mm") return `${pad(m)}/${pad(day)} ${pad(hrs)}:${pad(mins)}`;
+        if (fmt === "yyyy/MM/dd HH:mm:ss") return `${y}/${pad(m)}/${pad(day)} ${pad(hrs)}:${pad(mins)}:${pad(secs)}`;
+        if (fmt === "HH:mm:ss") return `${pad(hrs)}:${pad(mins)}:${pad(secs)}`;
+        if (fmt === "HHmm") return `${pad(hrs)}${pad(mins)}`;
         if (fmt === "u") {
-          const dow = d.getDay();
-          return String(dow === 0 ? 7 : dow);
+          return String(dowRaw === 0 ? 7 : dowRaw);
         }
         return `${y}/${pad(m)}/${pad(day)}`;
       },
@@ -172,6 +199,7 @@ function loadBackend(overrides = {}) {
     PropertiesService: {
       getScriptProperties: () => ({
         getProperty: (k) => (propsStore[k] !== undefined ? propsStore[k] : null),
+        getProperties: () => Object.assign({}, propsStore),
         setProperty: (k, v) => {
           propsStore[k] = String(v);
         },
@@ -197,20 +225,89 @@ function loadBackend(overrides = {}) {
       }),
     },
     SpreadsheetApp: {
-      getActiveSpreadsheet: () => ({
-        getName: () => "MockSpreadsheet",
-        getUrl: () => "https://example.invalid/spreadsheet",
-        getSheetByName: (n) => sheetMap[n] || null,
-        getSheets: () => Object.values(sheetMap),
-        insertSheet: (n) => {
-          sheetMap[n] = createMockSheet(n, []);
-          return sheetMap[n];
-        },
-        getRange: () => ({
-          getValue: () => "",
-        }),
-        toast: () => {},
-      }),
+      getActiveSpreadsheet: () => {
+        spreadsheetOpenCalls++;
+        return {
+          getName: () => "MockSpreadsheet",
+          getUrl: () => "https://example.invalid/spreadsheet",
+          getSheetByName: (n) => sheetMap[n] || null,
+          getSheets: () => Object.values(sheetMap),
+          insertSheet: (n) => {
+            sheetMap[n] = createMockSheet(n, []);
+            return sheetMap[n];
+          },
+          getRange: () => ({
+            getValue: () => "",
+          }),
+          toast: () => {},
+        };
+      },
+      getUi: () => {
+        const createMenuObj = (title) => {
+          const menu = {
+            _title: title,
+            _items: [],
+            _subMenus: [],
+            addItem(label, fnName) {
+              this._items.push({ label, fnName });
+              return this;
+            },
+            addSeparator() {
+              return this;
+            },
+            addSubMenu(sub) {
+              this._subMenus.push(sub);
+              return this;
+            },
+            addToUi() {
+              menus.push(this);
+              return this;
+            },
+          };
+          return menu;
+        };
+        return {
+          createMenu: createMenuObj,
+          alert: () => {},
+        };
+      },
+    },
+    ScriptApp: overrides.ScriptApp || {
+      getProjectTriggers: () => triggers.slice(),
+      deleteTrigger: (t) => {
+        const idx = triggers.indexOf(t);
+        if (idx !== -1) triggers.splice(idx, 1);
+      },
+      newTrigger: (handlerName) => {
+        const spec = {
+          _id: "trig_" + (triggerSeq++),
+          _handler: String(handlerName || ""),
+          _afterMs: null,
+          _atHour: null,
+          _nearMinute: null,
+          _everyDays: null,
+          _everyMinutes: null,
+          _tz: null,
+          getHandlerFunction: () => String(handlerName || ""),
+          getUniqueId: function () { return this._id; },
+        };
+        const builder = {
+          timeBased: () => builder,
+          forSpreadsheet: () => builder,
+          onEdit: () => builder,
+          after: (ms) => { spec._afterMs = ms; return builder; },
+          atHour: (h) => { spec._atHour = h; return builder; },
+          nearMinute: (m) => { spec._nearMinute = m; return builder; },
+          everyDays: (d) => { spec._everyDays = d; return builder; },
+          everyMinutes: (m) => { spec._everyMinutes = m; return builder; },
+          inTimezone: (tz) => { spec._tz = tz; return builder; },
+          create: () => {
+            triggers.push(spec);
+            return spec;
+          },
+        };
+        return builder;
+      },
     },
     UrlFetchApp: {
       fetch: (url, opts) => {
@@ -255,7 +352,11 @@ function loadBackend(overrides = {}) {
     propsStore,
     cacheStore,
     sheetMap,
+    triggers,
+    menus,
     getFetchCalls: () => fetchCalls,
+    getSpreadsheetOpenCalls: () => spreadsheetOpenCalls,
+    resetSpreadsheetOpenCalls: () => { spreadsheetOpenCalls = 0; },
   };
 }
 

@@ -21,7 +21,7 @@
  *    - 擷取狀態只要不是 `complete`（包含 `partial`、`missing_or_failed`、未完成），摘要皆標示「（部分來源）」並寫通知；狀態檔區分 `complete` 與 `partial`，不另外補跑。
  *    - POST 順序：先寫 `消息摘要` 與 `題材消息` -> 再送 `題材建議` -> 最後寫 `通知`；中途失敗時將狀態記為 `partial` 並寫通知說明已寫與未寫項目。
  * 7. C5 整體時間上限與輕量輪詢：
- *    - 程序啟動即設定絕對 deadline（早盤/盤後 25 分鐘、週報 30 分鐘）；每次 HTTP timeout = min(60s, 剩餘時間)，每次 agy timeout = min(180s, 剩餘時間)。
+ *    - 程序啟動即設定絕對 deadline（早盤/盤後 25 分鐘、週報 30 分鐘）；每次 HTTP timeout = min(60s, 剩餘時間)，每次 agy timeout = min(480s, 剩餘時間)。
  *    - 先以 `stage3_context&statusOnly=1` 輕量檢查是否為休市日與擷取狀態，等待結束後才取一次完整 context。
  * 8. C6 錯誤訊息脫敏：
  *    - 一般日誌與【通知】一律只記錄固定錯誤代碼（`webapp_http_error`、`webapp_rejected:<error>`、`agy_timeout`、`agy_output_invalid`、`ingest_incomplete`、`config_missing`、`deadline_exceeded` 等）與違規筆數/類型（冒號前代碼）。
@@ -40,6 +40,7 @@ const STATE_PATH = path.join(STATE_DIR, "stock_schedule_state.json");
 const PROMPTS_DIR = path.join(__dirname, "prompts");
 const DEFAULT_LOG_DIR = path.join(os.homedir(), "Library", "Logs", "stock-intel");
 const LOG_KEEP_DAYS = 14;
+const AGY_TIMEOUT_MS = 480000;
 
 function ensureLogDir(logDir) {
   const dir = logDir || process.env.STOCK_INTEL_LOG_DIR || DEFAULT_LOG_DIR;
@@ -682,10 +683,10 @@ function createIsolatedAgyWorkspace(baseTmpDir = os.tmpdir()) {
 }
 
 /**
- * R1-1 & C5：組裝隔離執行的 agy 參數與最小環境變數（支援動態傳入 min(180s, 剩餘時間) timeoutMs）
+ * R1-1 & C5：組裝隔離執行的 agy 參數與最小環境變數（支援動態傳入 min(480s, 剩餘時間) timeoutMs）
  */
-function buildIsolatedAgyInvocation(isoDir, fullPrompt, timeoutMs = 180000) {
-  const effTimeoutMs = Math.max(1000, Math.min(180000, Number(timeoutMs) || 180000));
+function buildIsolatedAgyInvocation(isoDir, fullPrompt, timeoutMs = AGY_TIMEOUT_MS) {
+  const effTimeoutMs = Math.max(1000, Math.min(AGY_TIMEOUT_MS, Number(timeoutMs) || AGY_TIMEOUT_MS));
   const printTimeoutSec = Math.max(1, Math.ceil(effTimeoutMs / 1000));
   const inlineSettings = JSON.stringify({
     toolPermission: "request-review",
@@ -1641,8 +1642,8 @@ async function runScheduleWithDeps(mode = MODE, deps = {}) {
 
     const fullPrompt = `${promptTemplate}\n\n---\n以下為本次唯讀輸入資料 JSON：\n\`\`\`json\n${JSON.stringify(safeContext, null, 2)}\n\`\`\`\n`;
 
-    // C5：每次 agy 呼叫取 min(180 秒, 剩餘時間)
-    const agyTimeoutMs = ensureRemainingMs(180000);
+    // C5：每次 agy 呼叫取 min(480 秒, 剩餘時間)
+    const agyTimeoutMs = ensureRemainingMs(AGY_TIMEOUT_MS);
     const iso = createIsolatedAgyWorkspace(deps.tmpDir);
     let stdout = "";
     try {

@@ -38,17 +38,29 @@
 
 ```bash
 # 預設使用 /Users/liaoziyu/.local/bin/agy，亦可透過 AGY_BIN 指定路徑
-node tools/schedule/verify_agy_isolation.js
+node "$HOME/Library/Application Support/stock-intel/verify_agy_isolation.js"
 ```
 
 確認輸出 `PASSED: Physical isolation and tool denial verified.` 且結束碼為 `0`。
 
-## 3. 上線啟用步驟（需經使用者明確同意後才執行）
+## 3. 安裝與更新
 
 ```bash
-mkdir -p -m 700 ~/Library/Logs/stock-intel
-cp tools/schedule/com.ziiyuliao.stock.intel-*.plist ~/Library/LaunchAgents/
-launchctl load ~/Library/LaunchAgents/com.ziiyuliao.stock.intel-morning.plist
-launchctl load ~/Library/LaunchAgents/com.ziiyuliao.stock.intel-evening.plist
-launchctl load ~/Library/LaunchAgents/com.ziiyuliao.stock.intel-weekly.plist
+# 只顯示預計動作，不寫入檔案
+bash tools/schedule/install_schedule.sh --dry-run
+
+# 複製至 ~/Library/Application Support/stock-intel 並產生 LaunchAgents plist；不啟用或變更既有排程
+bash tools/schedule/install_schedule.sh
 ```
+
+每次修改排程程式或 prompts 後，都要重新執行安裝腳本，才會更新安裝目錄內的副本；目前執行中的排程使用該副本。安裝腳本以範本產生 plist，日誌維持 `~/Library/Logs/stock-intel/`，工作目錄為 `/tmp`。如需在暫存目錄檢查安裝結果，可用 `--out /絕對路徑`；該目錄作為測試用家目錄，禁止與 `--load` 同時使用。
+
+每次 `agy` 更新後，重新執行上節安裝目錄的隔離回歸檢查，通過後才可使用新版本。
+
+## 4. 啟用排程（需事先取得使用者明確同意）
+
+```bash
+bash tools/schedule/install_schedule.sh --load
+```
+
+`--load` 才會透過 `launchctl` 卸載已載入的舊排程並載入新 plist；預設與 `--dry-run` 不會呼叫 `launchctl`。安裝檔案與排程啟用是兩個步驟。

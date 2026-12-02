@@ -291,6 +291,11 @@ function updateStockWatchlist(isManual) {
 }
 
 function updateStockWatchlist_(isManual) {
+  // D-T3：由每分鐘觸發器在檢查交易時段之前呼叫唯一處理者 processTelegramQueue_（佇列為空時僅讀屬性 TG_QUEUE_PENDING，不開工作表）
+  if (typeof processTelegramQueue_ === "function") {
+    try { processTelegramQueue_(); } catch (eTq) {}
+  }
+
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheet = ss.getSheetByName(CONFIG.LIST_SHEET_NAME);
   if (!sheet) return;
@@ -393,7 +398,7 @@ function updateStockWatchlist_(isManual) {
     return;
   }
 
-  var updateTime = Utilities.formatDate(now, "Asia/Taipei", "HH:mm:ss");
+  var updateTime = Utilities.formatDate(now, "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
   var parsedStockDataMap = {};
 
   for (var j = 0; j < responses.length; j++) {
@@ -442,13 +447,13 @@ function updateStockWatchlist_(isManual) {
           }).join(" | ");
         };
 
-        // 解析資料時間 (API 欄位為 NowDate，例如 "2026-10-16T09:07:11.333+08:00")
+        // 解析資料時間 (API 欄位為 NowDate，例如 "2026-10-16T09:07:11.333+08:00")，統一寫為 MM/dd HH:mm
         var dataTime = "-";
         if (d.NowDate) {
           try {
-            dataTime = Utilities.formatDate(new Date(d.NowDate), "Asia/Taipei", "MM/dd HH:mm:ss");
+            dataTime = Utilities.formatDate(new Date(d.NowDate), "Asia/Taipei", "MM/dd HH:mm");
           } catch (eTime) {
-            var mTime = String(d.NowDate).match(/\d{4}-(\d{2})-(\d{2})T(\d{2}:\d{2}:\d{2})/);
+            var mTime = String(d.NowDate).match(/\d{4}-(\d{2})-(\d{2})T(\d{2}:\d{2})/);
             dataTime = mTime ? (mTime[1] + "/" + mTime[2] + " " + mTime[3]) : String(d.NowDate);
           }
         } else if (d.Time) {
@@ -457,9 +462,9 @@ function updateStockWatchlist_(isManual) {
           var lastPtRaw = d.DataPrice[d.DataPrice.length - 1][0];
           var lastPtDt = new Date(lastPtRaw);
           if (!isNaN(lastPtDt.getTime())) {
-            dataTime = Utilities.formatDate(lastPtDt, "Asia/Taipei", "MM/dd HH:mm:ss");
+            dataTime = Utilities.formatDate(lastPtDt, "Asia/Taipei", "MM/dd HH:mm");
           } else {
-            var mPtTime = String(lastPtRaw).match(/T?(\d{2}:\d{2}(?::\d{2})?)/);
+            var mPtTime = String(lastPtRaw).match(/T?(\d{2}:\d{2})/);
             dataTime = mPtTime ? mPtTime[1] : String(lastPtRaw);
           }
         }
@@ -1121,7 +1126,7 @@ function updateMarketIndexSheet() {
   }
 
   var now = new Date();
-  var timeStr = Utilities.formatDate(now, "Asia/Taipei", "HH:mm:ss");
+  var timeStr = Utilities.formatDate(now, "Asia/Taipei", "MM/dd HH:mm:ss");
   sheet.getRange("K1").setValue("更新時間：").setFontWeight("bold");
   sheet.getRange("L1").setValue(timeStr).setFontWeight("bold");
 
@@ -1385,7 +1390,8 @@ function onOpen() {
     .addItem("立即執行每日技術體檢 (三立三破)", "runDailyTechnicalDiagnosisManual")
     .addItem("執行三立三破訊號回測 (寫入訊號回測表)", "runSignalBacktestToSheet")
     .addItem("初始化「觀察清單」空白工作表", "setupWatchlistSheet")
-    .addItem("建立每日自動更新 (14:45)", "setupDiagnosisTriggers");
+    .addItem("建立每日自動更新 (14:45)", "setupDiagnosisTriggers")
+    .addItem("建立每分鐘報價觸發器", "setupMinuteUpdateTrigger");
 
   var debugMenu = ui.createMenu("🧪 測試/除錯")
     .addItem("錢袋1：立即記錄今日損益快照", "recordIntradaySnapshotManual")
@@ -1398,6 +1404,7 @@ function onOpen() {
     .addItem("🔄 立即手動更新 list 個股", "manualUpdateStockWatchlist")
     .addItem("🔄 立即更新全部 (個股清單 + 大盤)", "updateAllManual")
     .addItem("📊 更新大盤走勢 (上市/上櫃)", "updateMarketIndexSheet")
+    .addItem("建立每分鐘報價觸發器", "setupMinuteUpdateTrigger")
     .addSeparator()
     .addSubMenu(snapshotMenu)
     .addSubMenu(maintMenu)
@@ -3512,6 +3519,8 @@ function writeIntelPart_(part, date, session, items, podcastEp, opts) {
     if (rows.length === 0) return { ok: false, error: "all_items_rejected", rejected: rejected };
   }
 
+  var writeResult = null;
+  var actualNewRowsForTelegram = [];
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(20000)) return { ok: false, error: "busy" };
   try {
@@ -3557,22 +3566,27 @@ function writeIntelPart_(part, date, session, items, podcastEp, opts) {
     var addedCount = rows.length;
     if (part === "通知") {
       var newlyAdded = 0;
+      var newlyAddedRows = [];
       rows.forEach(function(nr) {
         if (sameDayNotices.length >= 50) return;
         var nk = unqCell(nr[5]) + "|" + unqCell(nr[6]);
         if (seenNoticeKeys[nk]) return;
         seenNoticeKeys[nk] = true;
         sameDayNotices.push(nr);
+        newlyAddedRows.push(nr);
         newlyAdded++;
       });
       partRowsToWrite = sameDayNotices;
       addedCount = newlyAdded;
+      actualNewRowsForTelegram = newlyAddedRows;
+    } else {
+      actualNewRowsForTelegram = rows.slice();
     }
     var all = kept.concat(partRowsToWrite);
     if (all.length) sh.getRange(2, 1, all.length, INTEL_HEADERS.length).setValues(all);
     if (podcastEp) PropertiesService.getScriptProperties().setProperty("INTEL_LAST_PODCAST_EP", intelStr_(podcastEp, 20));
     clearMobileCache_();
-    return {
+    writeResult = {
       ok: true,
       part: part,
       date: date,
@@ -3585,6 +3599,20 @@ function writeIntelPart_(part, date, session, items, podcastEp, opts) {
   } finally {
     lock.releaseLock();
   }
+
+  // 階段 T 共用掛鉤 (D-T1)：在釋放 script lock 之後將訊息放進 TG佇列，不直接同步呼叫 Telegram（除非 opts.skipTelegramEnqueue === true）
+  var skipTgEnqueue = Boolean(opts && opts.skipTelegramEnqueue === true);
+  if (!skipTgEnqueue && writeResult && writeResult.ok && actualNewRowsForTelegram.length > 0 && typeof dispatchTelegramIntelHook_ === "function") {
+    try {
+      dispatchTelegramIntelHook_(part, date, session, actualNewRowsForTelegram);
+    } catch (eTgHook) {
+      var safeHookErr = typeof redactTelegramSecrets_ === "function"
+        ? redactTelegramSecrets_(String((eTgHook && eTgHook.message) || eTgHook))
+        : "telegram_hook_failed";
+      Logger.log("⚠️ Telegram 情報入列掛鉤執行失敗（不影響情報寫入）: " + safeHookErr);
+    }
+  }
+  return writeResult;
 }
 
 function handleMcpPost_(body) {
@@ -3600,8 +3628,12 @@ function handleMcpPost_(body) {
         return jsonOut_({ ok: false, error: "Function not found: " + fnName });
       }
       var ret = fn.apply(globalScope, fnArgs);
-      var runOut = { ok: true, fn: fnName, result: ret === undefined ? null : ret };
-      if (debugMode) runOut.logs = Logger.getLog();
+      var safeRet = (ret === undefined) ? null : (typeof redactSensitiveObject_ === "function" ? redactSensitiveObject_(ret) : ret);
+      var runOut = { ok: true, fn: fnName, result: safeRet };
+      if (debugMode) {
+        var rawLog = Logger.getLog();
+        runOut.logs = typeof redactTelegramSecrets_ === "function" ? redactTelegramSecrets_(rawLog) : rawLog;
+      }
       return jsonOut_(runOut);
     }
 
@@ -3662,11 +3694,15 @@ function handleMcpPost_(body) {
       lock.releaseLock();
     }
   } catch (err) {
+    var rawErrMsg = debugMode ? String((err && err.stack) || err) : String((err && err.message) || err);
     var errOut = {
       ok: false,
-      error: debugMode ? String((err && err.stack) || err) : String((err && err.message) || err)
+      error: typeof redactTelegramSecrets_ === "function" ? redactTelegramSecrets_(rawErrMsg) : rawErrMsg
     };
-    if (debugMode) errOut.logs = Logger.getLog();
+    if (debugMode) {
+      var rawErrLog = Logger.getLog();
+      errOut.logs = typeof redactTelegramSecrets_ === "function" ? redactTelegramSecrets_(rawErrLog) : rawErrLog;
+    }
     return jsonOut_(errOut);
   }
 }
@@ -5493,12 +5529,12 @@ function buildMobileAppHtml(data, standalone) {
     <div id="btn-tab-watch" class="tab-btn" onclick="switchTab('watch')">
       <span>觀察清單</span> <span id="watch-badge" class="tab-badge" style="display:none">0</span>
     </div>
-    <div id="btn-tab-news" class="tab-btn" onclick="switchTab('news')">
-      <span>財報動態</span> <span id="news-badge" class="tab-badge">0</span>
-    </div>
-    <div id="btn-tab-perf" class="tab-btn" onclick="switchTab('perf')">績效</div>
     <div id="btn-tab-intel" class="tab-btn" onclick="switchTab('intel')">
       <span>情報</span> <span id="intel-badge" class="tab-badge" style="display:none">0</span>
+    </div>
+    <div id="btn-tab-perf" class="tab-btn" onclick="switchTab('perf')">績效</div>
+    <div id="btn-tab-news" class="tab-btn" onclick="switchTab('news')">
+      <span>財報動態</span> <span id="news-badge" class="tab-badge">0</span>
     </div>
   </div>
 
@@ -5587,9 +5623,9 @@ function buildMobileAppHtml(data, standalone) {
       <div id="perf-chart"></div>
       <div id="perf-tip" class="perf-tip"></div>
     </div>
-    <div id="perf-trade-review"></div>
     <div class="perf-section-title">最近交易日</div>
     <div id="perf-table"></div>
+    <div id="perf-trade-review"></div>
   </div>
 
   <!-- 財報動態頁籤 (記住展開收合狀態) -->
@@ -5626,7 +5662,7 @@ function buildMobileAppHtml(data, standalone) {
         .replace(/'/g, "&#39;");
     }
 
-    /* ★ 狀態持久化：記住公司展開收合狀態 ★ */
+    /* ★ 狀態持久化：記住公司展開收合狀態与體檢細項展開狀態 ★ */
     var expandedCompanyKeys = {};
     try {
       var savedExp = localStorage.getItem("APP_EXPANDED_COMPANIES");
@@ -5635,6 +5671,39 @@ function buildMobileAppHtml(data, standalone) {
 
     function lsGet(k, def) { try { var v = localStorage.getItem(k); return v === null ? def : v; } catch (e) { return def; } }
     function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+
+    var expandedDiagKeys = {};
+    function loadExpandedDiagKeys_() {
+      var out = {};
+      try {
+        var raw = localStorage.getItem("APP_EXPANDED_DIAG");
+        if (raw) {
+          var parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            Object.keys(parsed).forEach(function(k) {
+              if (parsed[k] === true) out[k] = true;
+            });
+          }
+        }
+      } catch (e) {}
+      return out;
+    }
+    function saveExpandedDiagKeys_() {
+      try {
+        localStorage.setItem("APP_EXPANDED_DIAG", JSON.stringify(expandedDiagKeys));
+      } catch (e) {}
+    }
+    expandedDiagKeys = loadExpandedDiagKeys_();
+
+    function toggleDiagDetail(diagKey) {
+      if (!diagKey) return;
+      var k = String(diagKey);
+      if (expandedDiagKeys[k]) delete expandedDiagKeys[k];
+      else expandedDiagKeys[k] = true;
+      saveExpandedDiagKeys_();
+      if (currentTab === "watch") renderWatchlist(currentData);
+      else renderStocks(currentData);
+    }
 
     /* ★ 風格切換：深色 (預設) / 暖調紙感，存在這台裝置的瀏覽器裡，不影響試算表 ★ */
     var themeMode = lsGet("APP_THEME", "dark");
@@ -5688,19 +5757,34 @@ function buildMobileAppHtml(data, standalone) {
       });
     }
 
-    var currentTab = "holdings";
-    function switchTab(name) {
-      currentTab = name;
-      ["holdings", "watch", "news", "perf", "intel"].forEach(function(t) {
+    var VALID_TABS = ["holdings", "watch", "intel", "perf", "news"];
+    function normalizeTabName_(raw) {
+      var s = String(raw === undefined || raw === null ? "" : raw).trim();
+      if (VALID_TABS.indexOf(s) !== -1) return s;
+      var LEGACY_INDEX_MAP = { "0": "holdings", "1": "watch", "2": "news", "3": "perf", "4": "intel" };
+      if (LEGACY_INDEX_MAP[s]) return LEGACY_INDEX_MAP[s];
+      return "holdings";
+    }
+    var currentTab = normalizeTabName_(lsGet("APP_ACTIVE_TAB", "holdings"));
+    function applyActiveTabDom_(tabName) {
+      VALID_TABS.forEach(function(t) {
         var bEl = document.getElementById("btn-tab-" + t);
         var tEl = document.getElementById("tab-" + t);
-        if (bEl) bEl.className = name === t ? "tab-btn active" : "tab-btn";
-        if (tEl) tEl.className = name === t ? "tab-content active" : "tab-content";
+        if (bEl) bEl.className = tabName === t ? "tab-btn active" : "tab-btn";
+        if (tEl) tEl.className = tabName === t ? "tab-content active" : "tab-content";
       });
-      if (name === "perf") renderPerf(currentData);
-      if (name === "watch") renderWatchlist(currentData);
-      if (name === "holdings") renderTreemap_(currentData); // 切回持股頁籤時重新量測高度 (剛才隱藏時量不到)
     }
+    function switchTab(name) {
+      var validName = normalizeTabName_(name);
+      currentTab = validName;
+      lsSet("APP_ACTIVE_TAB", validName);
+      applyActiveTabDom_(validName);
+      if (validName === "perf") renderPerf(currentData);
+      if (validName === "watch") renderWatchlist(currentData);
+      if (validName === "intel") renderIntel(currentData);
+      if (validName === "holdings") renderTreemap_(currentData); // 切回持股頁籤時重新量測高度 (剛才隱藏時量不到)
+    }
+    applyActiveTabDom_(currentTab);
 
     /* ★ 每日情報 ★ */
     /* 順序需與 stock-widget.jsx 的 INTEL_SECTIONS 保持一致 */
@@ -5970,6 +6054,13 @@ function buildMobileAppHtml(data, standalone) {
       var maxWeight = 0;
       sortedStocks.forEach(function(s) { if (s.weightNum > maxWeight) maxWeight = s.weightNum; });
 
+      var diagRoot = (data && data.diagnosis) || null;
+      if (diagRoot && diagRoot.lastRunOk === false) {
+        var failReasonTxt = diagRoot.lastRunReason || "體檢未完成";
+        var shownDateTxt = diagRoot.dataDate || "先前";
+        sHtml += '<div class="diag-run-fail-banner" style="margin-bottom:8px;padding:8px 10px;border-radius:8px;background:rgba(245,158,11,0.15);border:1px solid rgba(245,158,11,0.45);color:#fbbf24;font-size:12px;font-weight:600">⚠️ 今日體檢未完成（' + esc(failReasonTxt) + '），顯示的是 ' + esc(shownDateTxt) + ' 的資料</div>';
+      }
+
       sortedStocks.forEach(function(s) {
         var pnlTier = getPnlTier(s.pnlRate);
         var rtTxtClass = s.isUp ? "rt-text-up" : (s.isDown ? "rt-text-down" : "rt-text-flat");
@@ -6006,7 +6097,8 @@ function buildMobileAppHtml(data, standalone) {
           : '';
         var diagMap = (data && data.diagnosis && data.diagnosis.holdings) || {};
         var dg = diagMap[s.code] || null;
-        var diagHtml = buildHoldingDiagHtml_(dg);
+        var diagKey = "hold_" + (s.pocket || (data && data.pocket) || "1") + "_" + s.code;
+        var diagHtml = buildHoldingDiagHtml_(dg, diagKey);
         sHtml += '<div class="dense-stock-card">' +
           '<div class="d-row-main">' +
             '<div class="d-info-left">' +
@@ -6047,31 +6139,79 @@ function buildMobileAppHtml(data, standalone) {
       renderRisk_(data);
     }
 
-    /* ★ 階段 2：持股卡體檢摘要與觀察清單頁籤渲染 ★ */
-    function buildHoldingDiagHtml_(dg) {
+    /* ★ 階段 2 & 2-7 & 階段 U (U1~U3)：持股卡體檢摘要、明日關鍵價與觀察清單頁籤渲染 ★ */
+    function buildHoldingDiagHtml_(dg, scopeKey) {
       if (!dg) return "";
+      var dKey = String(scopeKey || ("dg_" + (dg.scopeType || "hold") + "_" + (dg.code || "")));
+      var isExp = Boolean(expandedDiagKeys && expandedDiagKeys[dKey]);
+      var keyArg = esc(JSON.stringify(dKey));
+
       var badges = [];
+      // U1：立（正向）用 🔴 紅、破（負向）用 🟢 綠；文字色維持紅立綠破
       if (dg.standStatus && dg.standStatus !== "無") {
-        badges.push('<span class="chip chip-off" style="color:#ef4444;border-color:rgba(239,68,68,0.4)">🟢 ' + esc(dg.standStatus) + '</span>');
+        badges.push('<span class="chip chip-off" style="color:#ef4444;border-color:rgba(239,68,68,0.4)">🔴 ' + esc(dg.standStatus) + '</span>');
       }
       if (dg.breakStatus && dg.breakStatus !== "無") {
-        badges.push('<span class="chip chip-verify" style="color:#22c55e;border-color:rgba(34,197,94,0.4)">🔴 ' + esc(dg.breakStatus) + '</span>');
+        badges.push('<span class="chip chip-verify" style="color:#22c55e;border-color:rgba(34,197,94,0.4)">🟢 ' + esc(dg.breakStatus) + '</span>');
       }
       if (!badges.length) {
         badges.push('<span class="chip">⚪ 無立破訊號</span>');
       }
+      // U3：「★ 強於大盤」精簡標籤與立破燈號同一排；RS 5日/20日數字移到 U2 摺疊區
+      if (dg.rsText && dg.rsText.indexOf("★") !== -1) {
+        badges.push('<span class="chip text-up" style="color:#ef4444;border-color:rgba(239,68,68,0.4)">★ 強於大盤</span>');
+      }
       if (dg.defensePriceText && dg.defensePriceText !== "-") {
         badges.push('<span class="d-sub-item">防守 <b>' + esc(dg.defensePriceText) + '</b>（距 <b>' + esc(dg.defenseDistText || "-") + '</b>）</span>');
       }
-      if (dg.rsText && dg.rsText !== "-") {
-        var isStrong = dg.rsText.indexOf("★") !== -1;
-        badges.push('<span class="d-sub-item">RS <b class="' + (isStrong ? "text-up" : "") + '">' + esc(dg.rsText) + '</b></span>');
+      // 2-7：主要那一行顯示「明日 出場 ≤ X／入場 ≥ Y（量 ≥ N 張）」
+      var nd = dg.nextDay || null;
+      var ndSummary = (nd && nd.summaryText) ? nd.summaryText : "";
+      if (ndSummary) {
+        badges.push('<span class="d-sub-item d-nextday-main"><b>' + esc(ndSummary) + '</b></span>');
       }
-      var reasonLine = dg.signalReasons
-        ? '<div style="font-size:10px;color:#94a3b8;margin-top:2px">' + esc(dg.signalReasons) + '</div>'
-        : '';
+      var isStaleRow = dg.barSource === "資料未更新" || dg.barSource === "資料過期" || (dg.updatedAt && String(dg.updatedAt).indexOf("資料過期") !== -1);
+      if (dg.barSource === "盤中報價補值" && !isStaleRow) {
+        badges.push('<span class="d-sub-item" style="color:#60a5fa">📌 盤中報價補值</span>');
+      } else if (isStaleRow) {
+        badges.push('<span class="d-sub-item" style="color:#f59e0b">⚠️ 資料未更新</span>');
+      }
+
+      badges.push(
+        '<button type="button" class="diag-toggle-btn" aria-expanded="' + (isExp ? "true" : "false") + '" onclick="toggleDiagDetail(' + keyArg + ')" style="background:none;border:none;color:#60a5fa;font-size:11px;cursor:pointer;padding:0 2px">' +
+        (isExp ? "▾ 收合細項" : "▸ 展開細項") + '</button>'
+      );
+
+      // U2 & U3 & 2-7：成立原因、RS 5日/20日完整數字、明日關鍵價細項皆放進同一個摺疊區
+      var rsDetailTxt = (dg.rsText && dg.rsText !== "-") ? dg.rsText : "不可用";
+      var detailLines = [];
+      detailLines.push('<div>📌 成立原因：' + esc(dg.signalReasons || "無特殊訊號") + '</div>');
+      detailLines.push('<div>📊 相對強弱 RS：' + esc(rsDetailTxt) + '</div>');
+      if (nd) {
+        detailLines.push('<div style="margin-top:3px;color:#cbd5e1;font-weight:600">🎯 明日關鍵價（' + esc(nd.conditionNote || "條件價格，假設明日收盤之觸發條件，非預測") + '）</div>');
+        if (nd.nearestExit && nd.nearestExit.text) {
+          detailLines.push('<div>・最近出場價：' + esc(nd.nearestExit.text) + '</div>');
+        }
+        if (nd.nearestEntry && nd.nearestEntry.text) {
+          detailLines.push('<div>・最近入場價：' + esc(nd.nearestEntry.text) + '</div>');
+        }
+        if (dg.defensePriceText && dg.defensePriceText !== "-") {
+          detailLines.push('<div>・防守價：' + esc(dg.defensePriceText) + '（距 ' + esc(dg.defenseDistText || "-") + '）</div>');
+        }
+        if (nd.breakMa && nd.breakMa.text) detailLines.push('<div>・破線價：' + esc(nd.breakMa.text) + '</div>');
+        if (nd.standMa && nd.standMa.text) detailLines.push('<div>・立線價：' + esc(nd.standMa.text) + '</div>');
+        if (nd.breakVolLow && nd.breakVolLow.text) detailLines.push('<div>・破量低價：' + esc(nd.breakVolLow.text) + '</div>');
+        if (nd.breakPivotLow && nd.breakPivotLow.text) detailLines.push('<div>・破前低價：' + esc(nd.breakPivotLow.text) + '</div>');
+        if (nd.standMomentum && nd.standMomentum.text) detailLines.push('<div>・立勢價：' + esc(nd.standMomentum.text) + '</div>');
+        if (nd.standVolText) detailLines.push('<div>・立勢需要的量：' + esc(nd.standVolText) + '（僅適用立勢條件）</div>');
+        if (nd.atrRange && nd.atrRange.text) detailLines.push('<div>・震盪區間：' + esc(nd.atrRange.text) + '</div>');
+      }
+
+      var detailBox = '<div class="d-diag-detail" data-diag-key="' + esc(dKey) + '" style="display:' + (isExp ? "block" : "none") + ';font-size:10px;color:#94a3b8;margin-top:4px;padding:6px 8px;background:rgba(15,23,42,0.45);border-radius:6px;line-height:1.5">' +
+        detailLines.join("") + '</div>';
+
       return '<div class="d-diag-row" style="margin-top:4px;padding-top:4px;border-top:1px dashed rgba(148,163,184,0.16);font-size:11px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">' +
-        badges.join("") + '</div>' + reasonLine;
+        badges.join("") + '</div>' + detailBox;
     }
 
     function renderWatchlist(data) {
@@ -6098,10 +6238,21 @@ function buildMobileAppHtml(data, standalone) {
       var html = "";
       list.forEach(function(w) {
         var dg = diagMap[w.code] || null;
-        var closeTxt = dg && dg.close ? dg.close : "-";
+        var closeNum = (dg && typeof dg.close === "number" && dg.close > 0) ? dg.close : parseFloat(String((dg && dg.close) || "").replace(/,/g, ""));
+        var closeTxt = (!isNaN(closeNum) && closeNum > 0) ? dg.close : "-";
         var chgTxt = dg && dg.chgPct ? dg.chgPct : "-";
-        var entryTxt = w.entryPrice !== null && w.entryPrice !== undefined ? w.entryPrice : "-";
-        var diagSummary = buildHoldingDiagHtml_(dg);
+        var entryNum = (w.entryPrice !== null && w.entryPrice !== undefined && w.entryPrice !== "") ? parseFloat(String(w.entryPrice).replace(/,/g, "")) : NaN;
+        var entryTxt = (!isNaN(entryNum) && entryNum > 0) ? w.entryPrice : "-";
+        var entryDiffHtml = "";
+        if (!isNaN(entryNum) && entryNum > 0 && !isNaN(closeNum) && closeNum > 0) {
+          var eDiff = closeNum - entryNum;
+          var eDiffPct = (eDiff / entryNum) * 100;
+          var eDiffTxt = (eDiff > 0 ? "+" : "") + eDiff.toFixed(2) + " (" + (eDiffPct > 0 ? "+" : "") + eDiffPct.toFixed(2) + "%)";
+          entryDiffHtml = '<span class="d-dot">•</span><span class="d-sub-item">距預計進場價 <b class="' + colorClass(eDiff > 0, eDiff < 0) + '">' + esc(eDiffTxt) + '</b></span>';
+        } else {
+          entryDiffHtml = '<span class="d-dot">•</span><span class="d-sub-item">距預計進場價 <b>不可用</b></span>';
+        }
+        var diagSummary = buildHoldingDiagHtml_(dg, "watch_" + w.code);
         var extraMeta = [];
         if (dg && dg.maAlignment) extraMeta.push("均線 " + dg.maAlignment);
         if (dg && dg.pvPatterns && dg.pvPatterns !== "-") extraMeta.push("型態 " + dg.pvPatterns);
@@ -6120,6 +6271,7 @@ function buildMobileAppHtml(data, standalone) {
           '<div class="d-row-sub">' +
             '<div class="d-sub-left">' +
               '<span class="d-sub-item">預計進場價 <b>' + esc(entryTxt) + '</b></span>' +
+              entryDiffHtml +
               (w.addedDate ? '<span class="d-dot">•</span><span class="d-sub-item">加入 ' + esc(w.addedDate) + '</span>' : '') +
             '</div>' +
           '</div>' +
@@ -6492,7 +6644,7 @@ function buildMobileAppHtml(data, standalone) {
       var triggeredCount = rows.filter(function(x) { return x.triggered; }).length;
       document.querySelector("#alert-card .today-chart-label span").innerText = "🔔 價格警示（" + triggeredCount + "/" + rows.length + " 筆觸發中）";
       var html = rows.map(function(x) {
-        var icon = !x.ok ? "⚪" : (x.triggered ? (x.r.type.indexOf("above") > -1 ? "🟢" : "🔴") : "⚪");
+        var icon = !x.ok ? "⚪" : (x.triggered ? (x.r.type.indexOf("above") > -1 ? "🔴" : "🟢") : "⚪");
         var cls = x.triggered ? (x.r.type.indexOf("above") > -1 ? "text-up" : "text-down") : "text-flat";
         var name = x.s ? x.s.name : x.r.code;
         return '<div class="alert-row" style="display:flex;align-items:center;gap:8px;padding:6px 0;">' +
@@ -6662,36 +6814,51 @@ function buildMobileAppHtml(data, standalone) {
       renderTradeReview_(data, opt.key === "ALL" ? "" : rows[1].d, opt.key === "ALL" ? "" : rows[rows.length - 1].d);
     }
 
-    /* ★ 1-4 交易績效檢討卡片 (隨上方期間選擇連動，支援錢袋1 / 錢袋2 / 合計) ★ */
+    /* ★ 1-4 & U4 交易績效檢討卡片 (隨上方期間選擇連動，支援錢袋1 / 錢袋2 / 合計；U4 完全排除當沖) ★ */
+    function filterOutDayTradeLots_(lots) {
+      var norm = function(v) {
+        if (!v) return "";
+        var m = String(v).trim().match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})/);
+        return m ? (m[1] + "/" + ("0" + m[2]).slice(-2) + "/" + ("0" + m[3]).slice(-2)) : String(v).trim();
+      };
+      return (Array.isArray(lots) ? lots : []).filter(function(l) {
+        if (!l) return false;
+        var b = norm(l.buy);
+        var s = norm(l.sell);
+        if (b && s && b === s) return false;
+        return true;
+      });
+    }
+
     function renderTradeReview_(data, startDateKey, endDateKey) {
       var box = document.getElementById("perf-trade-review");
       if (!box) return;
-      var lots = (data && data.tradeLots) ? data.tradeLots.slice() : [];
-      if (!lots.length && data && data.tradeLotsByPocket) {
+      var rawLots = (data && data.tradeLots) ? data.tradeLots.slice() : [];
+      if (!rawLots.length && data && data.tradeLotsByPocket) {
         Object.keys(data.tradeLotsByPocket).forEach(function(k) {
-          (data.tradeLotsByPocket[k] || []).forEach(function(l) { lots.push(l); });
+          (data.tradeLotsByPocket[k] || []).forEach(function(l) { rawLots.push(l); });
         });
       }
+      var lots = filterOutDayTradeLots_(rawLots);
       var opts = { startDate: startDateKey || "", endDate: endDateKey || "" };
       var st = computeTradeStats_(lots, opts);
       var periodLabel = (startDateKey && endDateKey) ? (startDateKey + " ～ " + endDateKey) : "全部期間";
       if (!st || st.count === 0) {
         box.innerHTML = '<div class="perf-chart-card" style="margin-top:10px">' +
-          '<div class="today-chart-label">📋 交易績效檢討（' + esc(periodLabel) + '）</div>' +
-          '<div style="font-size:12px;color:#64748b;padding:8px 2px">所選期間內尚無已平倉交易紀錄</div></div>';
+          '<div class="today-chart-label">📋 交易績效檢討（不含當沖・' + esc(periodLabel) + '）</div>' +
+          '<div style="font-size:12px;color:#64748b;padding:8px 2px">所選期間內尚無非當沖已平倉交易紀錄</div></div>';
         return;
       }
       var fRate = function(v) { return v === null || v === undefined || isNaN(v) ? "-" : v.toFixed(1) + "%"; };
       var fRatio = function(v) { return v === null || v === undefined || isNaN(v) ? "-" : v.toFixed(2); };
       var fDays = function(v) { return v === null || v === undefined || isNaN(v) ? "-" : v.toFixed(1) + " 日"; };
-      var dt = st.dayTrade || { count: 0, winRate: null, totalPnl: 0 };
       var sw = st.swing || { count: 0, avgWinHoldDays: null, medianWinHoldDays: null, avgLossHoldDays: null, medianLossHoldDays: null };
       var lt = st.longTerm || { count: 0, avgWinHoldDays: null, medianWinHoldDays: null, avgLossHoldDays: null, medianLossHoldDays: null };
 
       var pocketCmpHtml = "";
       if (data && data.pocket === "combined" && data.tradeLotsByPocket) {
-        var s1 = computeTradeStats_(data.tradeLotsByPocket["1"] || [], opts);
-        var s2 = computeTradeStats_(data.tradeLotsByPocket["2"] || [], opts);
+        var s1 = computeTradeStats_(filterOutDayTradeLots_(data.tradeLotsByPocket["1"] || []), opts);
+        var s2 = computeTradeStats_(filterOutDayTradeLots_(data.tradeLotsByPocket["2"] || []), opts);
         var rowTr = function(lbl, x) {
           return '<tr><td>' + esc(lbl) + '</td><td>' + x.count + '</td><td>' + fRate(x.winRate) + '</td>' +
             '<td>' + fRatio(x.payoffRatio) + '</td><td class="' + colorClass(x.expectancy > 0, x.expectancy < 0) + '">' + fmtMoney(x.expectancy) + '</td>' +
@@ -6703,7 +6870,7 @@ function buildMobileAppHtml(data, standalone) {
 
       box.innerHTML =
         '<div class="perf-chart-card" style="margin-top:10px">' +
-          '<div class="today-chart-label">📋 交易績效檢討（已平倉・' + esc(periodLabel) + '）</div>' +
+          '<div class="today-chart-label">📋 交易績效檢討（已平倉・不含當沖・' + esc(periodLabel) + '）</div>' +
           '<div class="perf-tiles" style="margin-top:6px">' +
             '<div class="perf-tile"><div class="perf-tile-label">已平倉筆數 / 勝率</div>' +
               '<div class="perf-tile-val">' + st.count + ' 筆 · ' + fRate(st.winRate) + '</div>' +
@@ -6717,8 +6884,7 @@ function buildMobileAppHtml(data, standalone) {
             '<div class="perf-tile"><div class="perf-tile-label">持有天數（均 / 中位數）</div>' +
               '<div class="perf-tile-val">勝 ' + fDays(st.avgWinHoldDays) + '（中位 ' + fDays(st.medianWinHoldDays) + '） / 敗 ' + fDays(st.avgLossHoldDays) + '（中位 ' + fDays(st.medianLossHoldDays) + '）</div>' +
               '<div class="perf-tile-sub">波段(≤180日) ' + sw.count + ' 筆：勝 ' + fDays(sw.avgWinHoldDays) + '(中位 ' + fDays(sw.medianWinHoldDays) + ') / 敗 ' + fDays(sw.avgLossHoldDays) + '(中位 ' + fDays(sw.medianLossHoldDays) + ')</div>' +
-              '<div class="perf-tile-sub">長期(>180日) ' + lt.count + ' 筆：勝 ' + fDays(lt.avgWinHoldDays) + '(中位 ' + fDays(lt.medianWinHoldDays) + ') / 敗 ' + fDays(lt.avgLossHoldDays) + '(中位 ' + fDays(lt.medianLossHoldDays) + ')</div>' +
-              '<div class="perf-tile-sub">當沖（買日=賣日）' + dt.count + ' 筆・損益 ' + fmtMoney(dt.totalPnl) + (dt.count ? '・勝率 ' + fRate(dt.winRate) : '') + '</div></div>' +
+              '<div class="perf-tile-sub">長期(>180日) ' + lt.count + ' 筆：勝 ' + fDays(lt.avgWinHoldDays) + '(中位 ' + fDays(lt.medianWinHoldDays) + ') / 敗 ' + fDays(lt.avgLossHoldDays) + '(中位 ' + fDays(lt.medianLossHoldDays) + ')</div></div>' +
             '<div class="perf-tile"><div class="perf-tile-label">交易成本（估算，未計手續費折扣）</div>' +
               '<div class="perf-tile-val">' + Math.round(st.tradeCost).toLocaleString() + ' 元</div>' +
               '<div class="perf-tile-sub">占總獲利比例 ' + fRate(st.costToProfitPct) + '</div></div>' +
@@ -7802,16 +7968,49 @@ function alertRetry_(fn, tries) {
   }
   throw err;
 }
+/**
+ * s13b #1：可重入補齊既有工作表尾端缺少的標題與必要欄數（絕不移動或覆寫既有欄位與資料列）
+ */
+function ensureSheetHeaders_(sh, headers) {
+  if (!sh || !Array.isArray(headers) || !headers.length) return sh;
+  var targetCols = headers.length;
+  if (typeof sh.getMaxColumns === "function" && typeof sh.insertColumnsAfter === "function") {
+    var maxCols = sh.getMaxColumns();
+    if (typeof maxCols === "number" && maxCols > 0 && maxCols < targetCols) {
+      sh.insertColumnsAfter(maxCols, targetCols - maxCols);
+    }
+  }
+  if (sh.getLastRow() === 0 || String(sh.getRange(1, 1).getValue() || "").trim() === "") {
+    sh.getRange(1, 1, 1, targetCols).setValues([headers]).setFontWeight("bold");
+    sh.setFrozenRows(1);
+    return sh;
+  }
+  var existingRow = sh.getRange(1, 1, 1, targetCols).getValues()[0] || [];
+  var i = 0;
+  while (i < targetCols) {
+    var cellVal = String(existingRow[i] === undefined || existingRow[i] === null ? "" : existingRow[i]).trim();
+    if (cellVal === "") {
+      var startIdx = i;
+      var missingSlice = [];
+      while (i < targetCols && String(existingRow[i] === undefined || existingRow[i] === null ? "" : existingRow[i]).trim() === "") {
+        missingSlice.push(headers[i]);
+        i++;
+      }
+      sh.getRange(1, startIdx + 1, 1, missingSlice.length).setValues([missingSlice]).setFontWeight("bold");
+    } else {
+      i++;
+    }
+  }
+  return sh;
+}
+
 function alertGetSheet_(ss, name, headers) {
   var sh = ss.getSheetByName(name);
   if (!sh) {
     sh = ss.insertSheet(name);
-    sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight("bold");
-    sh.setFrozenRows(1);
-  } else if (String(sh.getRange(1, 1).getValue() || "") === "") {
-    // 先前建立分頁時若遇到逾時，可能只建了空白分頁、沒寫到標題列，這裡補上
-    sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight("bold");
-    sh.setFrozenRows(1);
+    ensureSheetHeaders_(sh, headers);
+  } else {
+    ensureSheetHeaders_(sh, headers);
   }
   return sh;
 }
@@ -8469,7 +8668,8 @@ var DIAGNOSIS_HEADERS = [
   "MA5", "MA10", "MA20", "MA60", "均線排列", "MA20扣抵(今/未3日均/方向)", "MA60扣抵(今/未3日均/方向)", "糾結度%", "BIAS20%",
   "MAV5", "MAV20", "量比(5日/20日)", "近20日最大量K(日/高/低)", "價量型態",
   "KD(K/D)", "MACD(DIF/MACD/OSC)", "ATR14", "波段高點(日/價)", "波段低點(日/價)", "背離/鈍化",
-  "RS(5日/20日/強弱)", "三立狀態", "三破狀態", "立破原因", "防守價(來源)", "距防守價%(ATR倍)", "更新時間"
+  "RS(5日/20日/強弱)", "三立狀態", "三破狀態", "立破原因", "防守價(來源)", "距防守價%(ATR倍)", "更新時間", "K棒來源",
+  "明日破線價", "明日立線價", "明日破量低價", "明日破前低價", "明日立勢價", "明日立勢量(張)", "明日震盪區間(±ATR)", "明日最近出場/入場彙總", "明日關鍵價JSON"
 ];
 
 var BACKTEST_SHEET_NAME = "訊號回測";
@@ -8533,6 +8733,8 @@ function setupWatchlistSheet() {
     sh.getRange(1, 1, 1, WATCHLIST_HEADERS.length).setValues([WATCHLIST_HEADERS]).setFontWeight("bold").setBackground("#EFEFEF");
     sh.setFrozenRows(1);
     sh.getRange("A:A").setNumberFormat("@");
+  } else {
+    ensureSheetHeaders_(sh, WATCHLIST_HEADERS);
   }
   return sh;
 }
@@ -8727,15 +8929,18 @@ function cacheGetChunked_(cache, baseKey) {
 /**
  * 2-2 平行取得多檔個股或大盤指數 (TSE000 / OTC000) 之日 K OHLCV
  * - 共用 klineUrl_，用 fetchAll 平行抓取，ETF 失敗自動互換；結果以 CacheService 快取到當日收盤後（需分片時分片）
+ * - F-DIAG #3：交易日 13:50 之後，若 K 線最新日期不是今天，不寫入快取（讀取時亦忽略最新日期非今天的舊快取）；補值後的 K 線絕不寫入快取
  */
 function fetchOhlcvFor_(codeList, opts) {
   opts = opts || {};
   var reqMaxBars = Math.max(Number(opts.maxBars) || 180, 120);
   var storeMaxBars = Math.max(reqMaxBars, 360);
   var ohlcv = {}, reasons = {};
-  var now = new Date();
+  var now = (opts.now instanceof Date) ? opts.now : new Date();
   var dayKey = Utilities.formatDate(now, "Asia/Taipei", "yyyyMMdd");
+  var todayKey = Utilities.formatDate(now, "Asia/Taipei", "yyyy/MM/dd");
   var hhmm = parseInt(Utilities.formatDate(now, "Asia/Taipei", "HHmm"), 10) || 0;
+  var isTradingPost = isTradingDay_(now) && hhmm >= 1350;
   var sessionTag = hhmm >= 1350 ? (dayKey + "_post") : (dayKey + "_pre");
   var cache = null;
   try { cache = CacheService.getScriptCache(); } catch (eC) {}
@@ -8762,8 +8967,11 @@ function fetchOhlcvFor_(codeList, opts) {
           var cachedBars = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.bars) ? parsed.bars : null);
           var cachedCap = (parsed && !Array.isArray(parsed) && Number(parsed.cap)) ? Number(parsed.cap) : (cachedBars ? cachedBars.length : 0);
           if (cachedBars && cachedBars.length && cachedCap >= reqMaxBars) {
-            ohlcv[c] = sliceBars(cachedBars);
-            return;
+            var cachedLastDate = String((cachedBars[cachedBars.length - 1] && cachedBars[cachedBars.length - 1][0]) || "").trim();
+            if (!isTradingPost || cachedLastDate === todayKey) {
+              ohlcv[c] = sliceBars(cachedBars);
+              return;
+            }
           }
         } catch (eP) {}
       }
@@ -8772,30 +8980,58 @@ function fetchOhlcvFor_(codeList, opts) {
   });
 
   var fetchedCount = 0;
+  var failTypeByCode = {};
   var parseOpts = Object.assign({}, opts, { maxBars: storeMaxBars });
   var attempt = function(codes, etfFlags) {
     if (!codes.length) return [];
     fetchedCount += codes.length;
-    var resps = UrlFetchApp.fetchAll(codes.map(function(c, i) {
-      return {
-        url: klineUrl_(c, etfFlags[i]),
-        muteHttpExceptions: true
-      };
-    }));
+    var resps = null;
+    try {
+      resps = UrlFetchApp.fetchAll(codes.map(function(c, i) {
+        return {
+          url: klineUrl_(c, etfFlags[i]),
+          muteHttpExceptions: true
+        };
+      }));
+    } catch (eFetchAll) {
+      var netMsg = String((eFetchAll && eFetchAll.message) || eFetchAll || "fetchAll_error");
+      codes.forEach(function(c) {
+        reasons[c] = "網路失敗: " + netMsg;
+        failTypeByCode[c] = "network";
+      });
+      return codes.slice();
+    }
     var bad = [];
     resps.forEach(function(res, i) {
       var c = codes[i];
       try {
-        if (res.getResponseCode() !== 200) throw new Error("HTTP " + res.getResponseCode());
-        var bars = parseKlineOhlcv_(JSON.parse(res.getContentText()), parseOpts);
-        if (!bars.length) throw new Error("解析不到 OHLCV 資料");
+        var codeStatus = res && typeof res.getResponseCode === "function" ? res.getResponseCode() : 0;
+        if (codeStatus !== 200) {
+          failTypeByCode[c] = "network";
+          throw new Error("HTTP " + codeStatus);
+        }
+        var bars = [];
+        try {
+          bars = parseKlineOhlcv_(JSON.parse(res.getContentText()), parseOpts);
+        } catch (eJson) {
+          failTypeByCode[c] = "empty_data";
+          throw new Error("解析不到 OHLCV 資料");
+        }
+        if (!bars.length) {
+          failTypeByCode[c] = "empty_data";
+          throw new Error("解析不到 OHLCV 資料");
+        }
         ohlcv[c] = sliceBars(bars);
         delete reasons[c];
-        if (cache) {
+        delete failTypeByCode[c];
+        var latestBarDate = String((bars[bars.length - 1] && bars[bars.length - 1][0]) || "").trim();
+        var shouldCache = !(isTradingPost && latestBarDate !== todayKey);
+        if (cache && shouldCache) {
           cachePutChunked_(cache, "OHLCV_" + c + "_" + sessionTag, JSON.stringify({ cap: storeMaxBars, bars: bars }), 21600);
         }
       } catch (e) {
         reasons[c] = e.message;
+        if (!failTypeByCode[c]) failTypeByCode[c] = "network";
         bad.push(c);
       }
     });
@@ -8812,13 +9048,345 @@ function fetchOhlcvFor_(codeList, opts) {
   }
 
   var failed = [];
+  var networkFailed = [];
+  var emptyDataFailed = [];
   unique.forEach(function(c) {
     if (!ohlcv[c]) {
       ohlcv[c] = [];
-      failed.push(c + "(" + (reasons[c] || "未知") + ")");
+      var itemDesc = c + "(" + (reasons[c] || "未知") + ")";
+      failed.push(itemDesc);
+      if (failTypeByCode[c] === "empty_data") emptyDataFailed.push(itemDesc);
+      else networkFailed.push(itemDesc);
     }
   });
-  return { ohlcv: ohlcv, failed: failed, fetchedCount: fetchedCount };
+  return {
+    ohlcv: ohlcv,
+    failed: failed,
+    networkFailed: networkFailed,
+    emptyDataFailed: emptyDataFailed,
+    fetchedCount: fetchedCount
+  };
+}
+
+function isValidCalendarYmd_(y, m, d) {
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+  if (y < 1970 || y > 2100 || m < 1 || m > 12 || d < 1) return false;
+  var isLeap = (y % 4 === 0 && y % 100 !== 0) || (y % 400 === 0);
+  var mdays = [31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return d <= mdays[m - 1];
+}
+
+function formatEpochToTaipei_(ms) {
+  if (typeof ms !== "number" || !isFinite(ms)) return null;
+  var t = new Date(ms + 8 * 3600000);
+  if (isNaN(t.getTime())) return null;
+  var pad2 = function(n) { return ("0" + n).slice(-2); };
+  var y = t.getUTCFullYear();
+  var m = t.getUTCMonth() + 1;
+  var d = t.getUTCDate();
+  var hh = t.getUTCHours();
+  var mm = t.getUTCMinutes();
+  var mdStr = pad2(m) + "/" + pad2(d);
+  return {
+    dateStr: y + "/" + mdStr,
+    mdStr: mdStr,
+    hhmm: hh * 100 + mm
+  };
+}
+
+/**
+ * D-b 條件 1 & 3 純函式：嚴格驗證每分鐘報價寫入的「更新時間」（含完整日期）
+ * - Date 物件一律以 Asia/Taipei (UTC+8) 格式化為 yyyy/MM/dd 後比對完整日期（含年份）
+ * - 字串必須為含完整年份之台北時間 `^\d{4}[\/\-]\d{2}[\/\-]\d{2} \d{2}:\d{2}(?::\d{2})?$` 或具明確時區偏移之 ISO 字串
+ * - 時、分、秒與曆法日期皆須在合法範圍內，且換算為台北時區後日期 === todayStr、時間 >= 13:30
+ */
+function parseUpdateTimeTaipei_(rawUpdateTime, todayStr) {
+  if (rawUpdateTime === null || rawUpdateTime === undefined || rawUpdateTime === "" || rawUpdateTime === "-") {
+    return { ok: false, isToday: false, hhmm: -1, dateStr: "" };
+  }
+  var normToday = equityDateKey_(todayStr);
+  if (!normToday || !/^\d{4}\/\d{2}\/\d{2}$/.test(normToday)) {
+    return { ok: false, isToday: false, hhmm: -1, dateStr: "" };
+  }
+
+  if (rawUpdateTime instanceof Date) {
+    if (isNaN(rawUpdateTime.getTime())) return { ok: false, isToday: false, hhmm: -1, dateStr: "" };
+    var tpDate = formatEpochToTaipei_(rawUpdateTime.getTime());
+    if (!tpDate) return { ok: false, isToday: false, hhmm: -1, dateStr: "" };
+    return {
+      ok: true,
+      isToday: tpDate.dateStr === normToday,
+      hhmm: tpDate.hhmm,
+      dateStr: tpDate.dateStr
+    };
+  }
+
+  if (typeof rawUpdateTime !== "string") {
+    return { ok: false, isToday: false, hhmm: -1, dateStr: "" };
+  }
+  var s = rawUpdateTime;
+
+  // 1. 台北時區完整年月日時分秒：^\d{4}[\/\-]\d{2}[\/\-]\d{2} \d{2}:\d{2}(?::\d{2})?$
+  var mLocal = s.match(/^(\d{4})[\/\-](\d{2})[\/\-](\d{2}) (\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (mLocal) {
+    var y1 = parseInt(mLocal[1], 10);
+    var mo1 = parseInt(mLocal[2], 10);
+    var d1 = parseInt(mLocal[3], 10);
+    var hh1 = parseInt(mLocal[4], 10);
+    var mm1 = parseInt(mLocal[5], 10);
+    var ss1 = mLocal[6] !== undefined ? parseInt(mLocal[6], 10) : 0;
+    if (!isValidCalendarYmd_(y1, mo1, d1) || hh1 < 0 || hh1 > 23 || mm1 < 0 || mm1 > 59 || ss1 < 0 || ss1 > 59) {
+      return { ok: false, isToday: false, hhmm: -1, dateStr: "" };
+    }
+    var fullD1 = mLocal[1] + "/" + mLocal[2] + "/" + mLocal[3];
+    return {
+      ok: true,
+      isToday: fullD1 === normToday,
+      hhmm: hh1 * 100 + mm1,
+      dateStr: fullD1
+    };
+  }
+
+  // 2. ISO-8601 含明確時區偏移 (Z 或 ±HH:mm)，嚴格換算為台北時區 (UTC+8)
+  var mIso = s.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|([+-])(\d{2}):?(\d{2}))$/);
+  if (mIso) {
+    var y2 = parseInt(mIso[1], 10);
+    var mo2 = parseInt(mIso[2], 10);
+    var d2 = parseInt(mIso[3], 10);
+    var hh2 = parseInt(mIso[4], 10);
+    var mm2 = parseInt(mIso[5], 10);
+    var ss2 = mIso[6] !== undefined ? parseInt(mIso[6], 10) : 0;
+    if (!isValidCalendarYmd_(y2, mo2, d2) || hh2 < 0 || hh2 > 23 || mm2 < 0 || mm2 > 59 || ss2 < 0 || ss2 > 59) {
+      return { ok: false, isToday: false, hhmm: -1, dateStr: "" };
+    }
+    var offsetMin = 0;
+    if (mIso[8] !== "Z") {
+      var sign = mIso[9] === "-" ? -1 : 1;
+      var offH = parseInt(mIso[10], 10);
+      var offM = parseInt(mIso[11], 10);
+      if (offH > 14 || offM > 59) return { ok: false, isToday: false, hhmm: -1, dateStr: "" };
+      offsetMin = sign * (offH * 60 + offM);
+    }
+    var utcMs = Date.UTC(y2, mo2 - 1, d2, hh2, mm2, ss2) - offsetMin * 60000;
+    var tpIso = formatEpochToTaipei_(utcMs);
+    if (!tpIso) return { ok: false, isToday: false, hhmm: -1, dateStr: "" };
+    return {
+      ok: true,
+      isToday: tpIso.dateStr === normToday,
+      hhmm: tpIso.hhmm,
+      dateStr: tpIso.dateStr
+    };
+  }
+
+  return { ok: false, isToday: false, hhmm: -1, dateStr: "" };
+}
+
+/**
+ * D-b 條件 2 & 3 純函式：嚴格驗證 list 分頁之「資料時間」
+ * - 字串必須完整符合 `^\d{2}/\d{2} \d{2}:\d{2}$`（不接受尾隨字元或非法時分），月日等於今天，時(00..23)、分(00..59)在合法範圍內
+ * - Date 物件一律以 Asia/Taipei 格式化成 yyyy/MM/dd 後比對完整日期（含年份，去年同月日不通過）
+ */
+function parseQuoteDataTime_(rawTime, todayStr) {
+  if (rawTime === null || rawTime === undefined || rawTime === "" || rawTime === "-") {
+    return { ok: false, isToday: false, hhmm: -1, dateStr: "" };
+  }
+  var normToday = equityDateKey_(todayStr);
+  if (!normToday || !/^\d{4}\/\d{2}\/\d{2}$/.test(normToday)) {
+    return { ok: false, isToday: false, hhmm: -1, dateStr: "" };
+  }
+  var todayYear = parseInt(normToday.slice(0, 4), 10);
+  var todayMd = normToday.slice(5); // "MM/dd"
+
+  if (rawTime instanceof Date) {
+    if (isNaN(rawTime.getTime())) return { ok: false, isToday: false, hhmm: -1, dateStr: "" };
+    var tp = formatEpochToTaipei_(rawTime.getTime());
+    if (!tp) return { ok: false, isToday: false, hhmm: -1, dateStr: "" };
+    return {
+      ok: true,
+      isToday: tp.dateStr === normToday,
+      hhmm: tp.hhmm,
+      dateStr: tp.dateStr
+    };
+  }
+
+  if (typeof rawTime !== "string") {
+    return { ok: false, isToday: false, hhmm: -1, dateStr: "" };
+  }
+  var mMd = rawTime.match(/^(\d{2})\/(\d{2}) (\d{2}):(\d{2})$/);
+  if (!mMd) {
+    return { ok: false, isToday: false, hhmm: -1, dateStr: "" };
+  }
+  var mo = parseInt(mMd[1], 10);
+  var da = parseInt(mMd[2], 10);
+  var hh = parseInt(mMd[3], 10);
+  var mm = parseInt(mMd[4], 10);
+  if (!isValidCalendarYmd_(todayYear, mo, da) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return { ok: false, isToday: false, hhmm: -1, dateStr: "" };
+  }
+  var mdPart = mMd[1] + "/" + mMd[2];
+  return {
+    ok: true,
+    isToday: mdPart === todayMd,
+    hhmm: hh * 100 + mm,
+    dateStr: normToday.slice(0, 5) + mdPart
+  };
+}
+
+/**
+ * F-DIAG #2 & D-a & D-b 純函式：盤中報價補當天 K 棒
+ * - D-a：大盤指數 (TSE000 / OTC000) 不做盤中補值
+ * - 若旺得富 K 線最新 K 棒已是 todayKey，直接回傳原 K 線（barSource: "旺得富日K"）
+ * - D-b：否則必須同時滿足：
+ *   1. 前一交易日 K 棒存在（lastBar[0] === prevTradingDay，不跨日補洞）
+ *   2. 每分鐘報價寫入的「更新時間」(quote.updateTime，含完整日期) 以台北時區換算為今天且 >= 13:30
+ *   3. 該列「資料時間」(quote.dataTime) 字串完整符合 `^\d{2}/\d{2} \d{2}:\d{2}$`（或 Date 台北完整日期等於今天），月日等於今天、時分合法且 >= 13:30
+ *   4. 開高低收皆 > 0、符合「最低 <= 開、收 <= 最高」、且成交量 > 0（停牌/無量不補）
+ */
+function synthesizeTodayBar_(bars, quote, todayKey, opts) {
+  opts = opts || {};
+  var safeBars = Array.isArray(bars) ? bars.map(function(b) { return Array.isArray(b) ? b.slice() : b; }) : [];
+  var todayStr = equityDateKey_(todayKey);
+  if (!todayStr) {
+    return { bars: safeBars, synthesized: false, hasTodayBar: false, barSource: "資料未更新", reason: "invalid_today_key" };
+  }
+  if (!safeBars.length) {
+    return { bars: safeBars, synthesized: false, hasTodayBar: false, barSource: "資料未更新", reason: "empty_bars" };
+  }
+
+  var lastBar = safeBars[safeBars.length - 1];
+  var lastDate = String((lastBar && lastBar[0]) || "").trim();
+  if (lastDate === todayStr) {
+    return { bars: safeBars, synthesized: false, hasTodayBar: true, barSource: "旺得富日K", reason: "already_has_today" };
+  }
+
+  // D-a：大盤指數不做盤中補值
+  var codeCheck = String(opts.code || (quote && quote.code) || "").trim().toUpperCase();
+  if (codeCheck === "TSE000" || codeCheck === "OTC000") {
+    return { bars: safeBars, synthesized: false, hasTodayBar: false, barSource: "資料未更新", reason: "index_no_synthesis" };
+  }
+
+  var prevTradingDay = opts.prevTradingDay ? equityDateKey_(opts.prevTradingDay) : "";
+  if (!prevTradingDay) {
+    var prevDays = alertTradingDays_(alertShiftDays_(todayStr, -1), 1);
+    prevTradingDay = prevDays.length ? prevDays[0] : "";
+  }
+  if (!prevTradingDay || lastDate !== prevTradingDay) {
+    return {
+      bars: safeBars,
+      synthesized: false,
+      hasTodayBar: false,
+      barSource: "資料未更新",
+      reason: "missing_prev_trading_day",
+      expectedPrevTradingDay: prevTradingDay,
+      actualLastDate: lastDate
+    };
+  }
+
+  if (!quote || typeof quote !== "object") {
+    return { bars: safeBars, synthesized: false, hasTodayBar: false, barSource: "資料未更新", reason: "missing_quote" };
+  }
+
+  // D-b 條件 1：每分鐘報價寫入的「更新時間」（含完整日期）以台北時區換算為今天且 >= 13:30
+  var utInfo = parseUpdateTimeTaipei_(quote.updateTime, todayStr);
+  if (!utInfo.ok || !utInfo.isToday) {
+    return { bars: safeBars, synthesized: false, hasTodayBar: false, barSource: "資料未更新", reason: "update_time_not_today" };
+  }
+  if (utInfo.hhmm < 1330) {
+    return { bars: safeBars, synthesized: false, hasTodayBar: false, barSource: "資料未更新", reason: "update_time_before_1330" };
+  }
+
+  // D-b 條件 2 & 3：資料時間完整符合 ^\d{2}/\d{2} \d{2}:\d{2}$（或 Date 台北完整日期），為今天且 >= 13:30
+  var dtInfo = parseQuoteDataTime_(quote.dataTime !== undefined ? quote.dataTime : quote.time, todayStr);
+  if (!dtInfo.ok || !dtInfo.isToday) {
+    return { bars: safeBars, synthesized: false, hasTodayBar: false, barSource: "資料未更新", reason: "data_time_not_today" };
+  }
+  if (dtInfo.hhmm < 1330) {
+    return { bars: safeBars, synthesized: false, hasTodayBar: false, barSource: "資料未更新", reason: "data_time_before_1330" };
+  }
+
+  var strictNum = function(v) {
+    if (v === null || v === undefined || v === "" || v === "-" || typeof v === "boolean") return NaN;
+    if (typeof v === "number") return isFinite(v) ? v : NaN;
+    if (typeof v !== "string") return NaN;
+    var clean = v.replace(/,/g, "").trim();
+    if (!/^[+-]?\d+(?:\.\d+)?$/.test(clean)) return NaN;
+    var parsed = Number(clean);
+    return isFinite(parsed) ? parsed : NaN;
+  };
+  var open = strictNum(quote.open);
+  var high = strictNum(quote.high);
+  var low = strictNum(quote.low);
+  var close = strictNum(quote.close !== undefined ? quote.close : quote.price);
+  var rawVol = quote.volume !== undefined ? quote.volume : quote.vol;
+  var vol = strictNum(rawVol);
+
+  if (isNaN(open) || isNaN(high) || isNaN(low) || isNaN(close) || open <= 0 || high <= 0 || low <= 0 || close <= 0) {
+    return { bars: safeBars, synthesized: false, hasTodayBar: false, barSource: "資料未更新", reason: "ohlc_non_positive" };
+  }
+  if (!(low <= open && open <= high && low <= close && close <= high)) {
+    return { bars: safeBars, synthesized: false, hasTodayBar: false, barSource: "資料未更新", reason: "ohlc_out_of_range" };
+  }
+  // 停牌 / 缺量 / 0 量不補
+  if (isNaN(vol) || vol <= 0) {
+    return { bars: safeBars, synthesized: false, hasTodayBar: false, barSource: "資料未更新", reason: "invalid_volume" };
+  }
+
+  var finalVol = Math.round(vol);
+  if (finalVol <= 0) {
+    return { bars: safeBars, synthesized: false, hasTodayBar: false, barSource: "資料未更新", reason: "invalid_volume" };
+  }
+  var newBar = [todayStr, open, high, low, close, finalVol];
+
+  return {
+    bars: safeBars.concat([newBar]),
+    synthesized: true,
+    hasTodayBar: true,
+    barSource: "盤中報價補值",
+    reason: "ok",
+    bar: newBar
+  };
+}
+
+/**
+ * F-DIAG #2 & D-a & D-b 輔助：僅從 list 分頁讀取個股盤中報價（含 O 欄更新時間與 Q 欄資料時間；大盤不做盤中補值）
+ */
+function readIntradayQuotesForDiagnosis_(ss) {
+  ss = ss || SpreadsheetApp.getActiveSpreadsheet();
+  var quotes = {};
+  if (!ss) return quotes;
+
+  var listSheet = ss.getSheetByName(CONFIG.LIST_SHEET_NAME);
+  if (listSheet && listSheet.getLastRow() >= 2) {
+    var lRows = listSheet.getLastRow() - 1;
+    var rg = listSheet.getRange(2, 11, lRows, 18); // K~AB 欄 (0-based: 0=K, 1=L, 4=O更新時間, 6=Q資料時間, 8=S現價, 11=V開, 12=W高, 13=X低, 17=AB總量)
+    var vals = rg.getValues();
+    var dispVals = typeof rg.getDisplayValues === "function" ? rg.getDisplayValues() : null;
+    for (var i = 0; i < vals.length; i++) {
+      var r = vals[i];
+      var c = normalizeCode_(r[0] || r[1]);
+      if (!c || c === "TSE000" || c === "OTC000") continue;
+      var uTime = r[4];
+      if ((uTime === "" || uTime === null || uTime === undefined) && dispVals && dispVals[i]) {
+        uTime = dispVals[i][4];
+      }
+      var qTime = r[6];
+      if ((qTime === "" || qTime === null || qTime === undefined) && dispVals && dispVals[i]) {
+        qTime = dispVals[i][6];
+      }
+      quotes[c] = {
+        code: c,
+        updateTime: uTime,
+        dataTime: qTime,
+        open: r[11],
+        high: r[12],
+        low: r[13],
+        close: r[8],
+        volume: r[17]
+      };
+    }
+  }
+
+  return quotes;
 }
 
 /**
@@ -9270,7 +9838,7 @@ function computeDivergence_(bars, pivots, kdInfo, macdInfo) {
 }
 
 /**
- * 2-3 純函式：相對強弱 RS (5 日與 20 日報酬差百分點；「★ 強於大盤」= 大盤當日下跌而個股收紅，或 5 日 RS > +3)
+ * 2-3 & s12b #5 純函式：相對強弱 RS (5 日與 20 日報酬差百分點，依交易日期對齊起點；任一方缺少該起點日期就標示「不可用」)
  */
 function computeRS_(stockBars, benchBars) {
   if (!Array.isArray(stockBars) || stockBars.length < 2) {
@@ -9281,26 +9849,50 @@ function computeRS_(stockBars, benchBars) {
   }
   var sLen = stockBars.length;
   var bLen = benchBars.length;
+  var sLastDate = String((stockBars[sLen - 1] && stockBars[sLen - 1][0]) || "").trim();
+  var bLastDate = String((benchBars[bLen - 1] && benchBars[bLen - 1][0]) || "").trim();
+  if (!sLastDate || !bLastDate || sLastDate !== bLastDate) {
+    return { rs5d: null, rs20d: null, strongerThanMarket: false, label: "不可用" };
+  }
+
+  var stockByDate = {};
+  for (var si = 0; si < sLen; si++) {
+    var sb = stockBars[si];
+    if (Array.isArray(sb) && sb[0]) {
+      stockByDate[String(sb[0]).trim()] = sb;
+    }
+  }
 
   var sCur = Number(stockBars[sLen - 1][4]) || 0;
-  var sPrev1 = Number(stockBars[sLen - 2][4]) || 0;
   var sOpen = Number(stockBars[sLen - 1][1]) || sCur;
   var bCur = Number(benchBars[bLen - 1][4]) || 0;
+  if (sCur <= 0 || bCur <= 0) {
+    return { rs5d: null, rs20d: null, strongerThanMarket: false, label: "不可用" };
+  }
+
+  // 1 日報酬亦按前一交易日期對齊
+  var bPrev1Date = String((benchBars[bLen - 2] && benchBars[bLen - 2][0]) || "").trim();
+  var sPrev1Bar = bPrev1Date ? stockByDate[bPrev1Date] : null;
+  var sPrev1 = sPrev1Bar ? (Number(sPrev1Bar[4]) || 0) : 0;
   var bPrev1 = Number(benchBars[bLen - 2][4]) || 0;
+  var sRet1 = sPrev1 > 0 ? ((sCur / sPrev1 - 1) * 100) : null;
+  var bRet1 = bPrev1 > 0 ? ((bCur / bPrev1 - 1) * 100) : null;
 
-  var sRet1 = sPrev1 > 0 ? ((sCur / sPrev1 - 1) * 100) : 0;
-  var bRet1 = bPrev1 > 0 ? ((bCur / bPrev1 - 1) * 100) : 0;
-
+  // 5 日與 20 日報酬以大盤第 -5、-20 個交易日期為基準起點，個股與大盤必須同時具備該日期之收盤價
   var rs5d = null, rs20d = null;
-  if (sLen >= 6 && bLen >= 6) {
-    var s5 = Number(stockBars[sLen - 6][4]) || 0;
+  if (bLen >= 6) {
+    var d5 = String((benchBars[bLen - 6] && benchBars[bLen - 6][0]) || "").trim();
+    var sBar5 = d5 ? stockByDate[d5] : null;
+    var s5 = sBar5 ? (Number(sBar5[4]) || 0) : 0;
     var b5 = Number(benchBars[bLen - 6][4]) || 0;
     if (s5 > 0 && b5 > 0) {
       rs5d = ((sCur / s5 - 1) * 100) - ((bCur / b5 - 1) * 100);
     }
   }
-  if (sLen >= 21 && bLen >= 21) {
-    var s20 = Number(stockBars[sLen - 21][4]) || 0;
+  if (bLen >= 21) {
+    var d20 = String((benchBars[bLen - 21] && benchBars[bLen - 21][0]) || "").trim();
+    var sBar20 = d20 ? stockByDate[d20] : null;
+    var s20 = sBar20 ? (Number(sBar20[4]) || 0) : 0;
     var b20 = Number(benchBars[bLen - 21][4]) || 0;
     if (s20 > 0 && b20 > 0) {
       rs20d = ((sCur / s20 - 1) * 100) - ((bCur / b20 - 1) * 100);
@@ -9308,9 +9900,19 @@ function computeRS_(stockBars, benchBars) {
   }
 
   // 大盤當日下跌而個股收紅 (收 > 昨收 或 收 > 開)，或 5 日 RS > +3
-  var stockRed = sRet1 > 0 || sCur > sOpen;
-  var stronger = (bRet1 < 0 && stockRed) || (rs5d !== null && rs5d > 3);
-  var fmt = function(v) { return v === null ? "-" : (v > 0 ? "+" : "") + v.toFixed(1); };
+  var stockRed = (sRet1 !== null && sRet1 > 0) || sCur > sOpen;
+  var stronger = (bRet1 !== null && bRet1 < 0 && stockRed) || (rs5d !== null && rs5d > 3);
+  if (rs5d === null && rs20d === null) {
+    return {
+      rs5d: null,
+      rs20d: null,
+      stockRet1d: sRet1,
+      benchRet1d: bRet1,
+      strongerThanMarket: false,
+      label: "不可用"
+    };
+  }
+  var fmt = function(v) { return v === null ? "不可用" : (v > 0 ? "+" : "") + v.toFixed(1); };
   var label = "5日 " + fmt(rs5d) + " / 20日 " + fmt(rs20d) + (stronger ? " ★ 強於大盤" : "");
 
   return {
@@ -9522,6 +10124,619 @@ function computeThreeBreakStand_(bars, signalCfg, precomputed) {
 }
 
 /**
+ * 2-7 純函式：台股合法升降單位 (tick size)
+ * - 股票：<10 為 0.01、<50 為 0.05、<100 為 0.1、<500 為 0.5、<1000 為 1、>=1000 為 5
+ * - ETF：<50 為 0.01、>=50 為 0.05
+ */
+function tickSize_(price, isEtf) {
+  if (price === null || price === undefined || price === "" || typeof price === "boolean") return null;
+  var p = typeof price === "number" ? price : parseFloat(String(price).replace(/,/g, ""));
+  if (typeof p !== "number" || !isFinite(p) || p <= 0) return null;
+  if (isEtf === true) {
+    return p < 50 ? 0.01 : 0.05;
+  }
+  if (p < 10) return 0.01;
+  if (p < 50) return 0.05;
+  if (p < 100) return 0.1;
+  if (p < 500) return 0.5;
+  if (p < 1000) return 1;
+  return 5;
+}
+
+function tickStepCentsAt_(cent, isEtf) {
+  if (isEtf === true) return cent < 5000 ? 1 : 5;
+  if (cent < 1000) return 1;
+  if (cent < 5000) return 5;
+  if (cent < 10000) return 10;
+  if (cent < 50000) return 50;
+  if (cent < 100000) return 100;
+  return 500;
+}
+
+/**
+ * 2-7 純函式：將門檻價 X 換算為合法升降單位價位（以整數分 cent 運算避免浮點誤差跨檔）
+ * - dir = "down" / "<" / "exit"：取嚴格小於 X 的最大合法價位
+ * - dir = "up"   / ">" / "entry"：取嚴格大於 X 的最小合法價位
+ * - dir = "lte"  / "<="：取小於等於 X 的最大合法價位（如漲停價）
+ * - dir = "gte"  / ">="：取大於等於 X 的最小合法價位（如跌停價）
+ */
+function roundToTick_(x, dir, isEtf) {
+  if (x === null || x === undefined || x === "" || typeof x === "boolean") return null;
+  var val = typeof x === "number" ? x : parseFloat(String(x).replace(/,/g, ""));
+  if (typeof val !== "number" || !isFinite(val) || val <= 0) return null;
+
+  var mode = String(dir || "down").toLowerCase();
+  var isStrictDown = (mode === "down" || mode === "<" || mode === "exit" || mode === "below" || mode === "strict_down");
+  var isStrictUp = (mode === "up" || mode === ">" || mode === "entry" || mode === "above" || mode === "strict_up");
+  var isLte = (mode === "lte" || mode === "<=" || mode === "floor" || mode === "limit_up");
+  var isGte = (mode === "gte" || mode === ">=" || mode === "ceil" || mode === "limit_down");
+  if (!isStrictDown && !isStrictUp && !isLte && !isGte) isStrictDown = true;
+
+  var rawCents = val * 100;
+  var nearInt = Math.round(rawCents);
+  var isExactCent = Math.abs(rawCents - nearInt) < 1e-7;
+
+  if (isStrictDown || isLte) {
+    var maxCent = isStrictDown
+      ? (isExactCent ? (nearInt - 1) : Math.floor(rawCents))
+      : (isExactCent ? nearInt : Math.floor(rawCents));
+    if (maxCent < 1) return null;
+    var stepD = tickStepCentsAt_(maxCent, isEtf === true);
+    var validDownCent = Math.floor(maxCent / stepD) * stepD;
+    if (validDownCent < 1) return null;
+    return Number((validDownCent / 100).toFixed(2));
+  } else {
+    var minCent = isStrictUp
+      ? (isExactCent ? (nearInt + 1) : Math.ceil(rawCents))
+      : (isExactCent ? nearInt : Math.ceil(rawCents));
+    if (minCent < 1) minCent = 1;
+    var stepU = tickStepCentsAt_(minCent, isEtf === true);
+    var validUpCent = Math.ceil(minCent / stepU) * stepU;
+    return Number((validUpCent / 100).toFixed(2));
+  }
+}
+
+function fmtTickPrice_(p) {
+  if (p === null || p === undefined || isNaN(p)) return "-";
+  var n = Number(p);
+  var c = Math.round(n * 100);
+  if (c % 100 === 0) return String(Math.round(n));
+  if (c % 10 === 0) return n.toFixed(1);
+  return n.toFixed(2);
+}
+
+/**
+ * 2-7 純函式：明日關鍵價（條件價格，非預測）
+ * @param {Array<Array>} bars - 截至今日之 OHLCV 陣列 [[date, open, high, low, close, vol], ...]
+ * @param {Object} [diag] - 選填之已計算指標物件 { code, ma, vol, pivots, atr, signal }
+ * @param {Object} [opts] - 選填 { code, isEtf, entryPrice, signalCfg }
+ */
+function computeNextDayLevels_(bars, diag, opts) {
+  opts = opts || {};
+  diag = diag || {};
+  if (!Array.isArray(bars) || !bars.length) return null;
+  var n = bars.length;
+  var lastBar = bars[n - 1];
+  if (!Array.isArray(lastBar) || lastBar.length < 5) return null;
+  var close = Number(lastBar[4]);
+  if (!isFinite(close) || close <= 0) return null;
+
+  var cfg = Object.assign({
+    KEY_MA: 20,
+    WARN_MA: 10,
+    BREAK_MA_DAYS: 3,
+    MAX_VOL_LOOKBACK: 20,
+    PIVOT_BARS: 3,
+    STAND_VOL_MULT: 1.3
+  }, CONFIG.SIGNAL || {}, opts.signalCfg || {});
+
+  var code = String(opts.code !== undefined ? opts.code : (diag.code || "")).trim();
+  var isEtf = typeof opts.isEtf === "boolean" ? opts.isEtf : /^00/.test(code);
+
+  var maInfo = diag.ma || computeMAIndicators_(bars);
+  var pivots = diag.pivots || findPivots_(bars, cfg.PIVOT_BARS, cfg.PIVOT_BARS);
+  var atrInfo = diag.atr || computeATR_(bars, 14);
+  var sig = diag.signal || computeThreeBreakStand_(bars, cfg, { ma: maInfo, pivots: pivots, atr: atrInfo });
+
+  // 漲跌停（今日收盤 ±10% 原始邊界與合法價位換算）
+  var rawLimitUp = Number((close * 1.10).toFixed(6));
+  var rawLimitDown = Number((close * 0.90).toFixed(6));
+  var limitUpPrice = roundToTick_(rawLimitUp, "lte", isEtf);
+  var limitDownPrice = roundToTick_(rawLimitDown, "gte", isEtf);
+
+  var checkLimit = function(trigPrice) {
+    if (trigPrice === null || trigPrice === undefined || !isFinite(trigPrice)) {
+      return { outOfLimit: false, limitNote: "" };
+    }
+    var belowDown = (trigPrice < rawLimitDown - 1e-9) || (limitDownPrice !== null && trigPrice < limitDownPrice - 1e-9);
+    var aboveUp = (trigPrice > rawLimitUp + 1e-9) || (limitUpPrice !== null && trigPrice > limitUpPrice + 1e-9);
+    if (belowDown || aboveUp) {
+      return { outOfLimit: true, limitNote: "超出漲跌停，明日不會觸發" };
+    }
+    return { outOfLimit: false, limitNote: "" };
+  };
+
+  // 1 & 2. 破線價與立線價（需至少 20 根有效收盤 K 棒，不能以 0 補齊）
+  var breakMa = {
+    available: false,
+    rawThreshold: null,
+    triggerPrice: null,
+    s19Sum: null,
+    belowMaDaysToday: sig ? sig.belowMaDays : 0,
+    nextBelowMaDaysIfTriggered: null,
+    willConfirmBreak: false,
+    outOfLimit: false,
+    limitNote: "",
+    text: "不可用（資料不足 20 根）"
+  };
+  var standMa = {
+    available: false,
+    rawThreshold: null,
+    triggerPrice: null,
+    s19Avg: null,
+    deductPrice: null,
+    outOfLimit: false,
+    limitNote: "",
+    text: "不可用（資料不足 20 根）"
+  };
+
+  var hasValid20Closes = n >= 20;
+  if (hasValid20Closes) {
+    for (var ci = n - 20; ci < n; ci++) {
+      var cVal = Number(bars[ci] && bars[ci][4]);
+      if (!isFinite(cVal) || cVal <= 0) {
+        hasValid20Closes = false;
+        break;
+      }
+    }
+  }
+
+  if (hasValid20Closes) {
+    var s19Sum = 0;
+    for (var mi = n - 19; mi < n; mi++) {
+      s19Sum += Number(bars[mi][4]);
+    }
+    var s19Avg = s19Sum / 19;
+    var deduct20 = Number(bars[n - 20][4]); // c[t-19]
+    var belowToday = sig ? sig.belowMaDays : 0;
+    var nextBelowDays = belowToday + 1;
+    var willConfirm = nextBelowDays >= cfg.BREAK_MA_DAYS;
+
+    var trigBreakMa = roundToTick_(s19Avg, "down", isEtf);
+    var limBMa = checkLimit(trigBreakMa, "down");
+    var bMaDayNote = "";
+    if (belowToday === 2) {
+      bMaDayNote = "今日已連 2 日收在 MA20 之下，明日觸發即破線成立（第 3 日）";
+    } else if (belowToday >= 3) {
+      bMaDayNote = "今日已連 " + belowToday + " 日收在 MA20 之下（破線已成立），明日觸發為第 " + nextBelowDays + " 日";
+    } else {
+      bMaDayNote = "今日已連 " + belowToday + " 日收在 MA20 之下，明日觸發為第 " + nextBelowDays + " 日（未滿 3 日）";
+    }
+    var bMaTxt = trigBreakMa !== null
+      ? ("≤ " + fmtTickPrice_(trigBreakMa) + "（門檻 < " + s19Avg.toFixed(2) + "；" + bMaDayNote + (limBMa.outOfLimit ? "；" + limBMa.limitNote : "") + "）")
+      : "不可用";
+
+    breakMa = {
+      available: trigBreakMa !== null,
+      rawThreshold: s19Avg,
+      triggerPrice: trigBreakMa,
+      s19Sum: s19Sum,
+      belowMaDaysToday: belowToday,
+      nextBelowMaDaysIfTriggered: nextBelowDays,
+      willConfirmBreak: willConfirm,
+      outOfLimit: limBMa.outOfLimit,
+      limitNote: limBMa.limitNote,
+      dayStatusNote: bMaDayNote,
+      text: bMaTxt
+    };
+
+    var rawStandMa = Math.max(s19Avg, deduct20);
+    var trigStandMa = roundToTick_(rawStandMa, "up", isEtf);
+    var limSMa = checkLimit(trigStandMa, "up");
+    var sMaTxt = trigStandMa !== null
+      ? ("≥ " + fmtTickPrice_(trigStandMa) + "（門檻 > " + rawStandMa.toFixed(2) + "，由明日MA20均價 " + s19Avg.toFixed(2) + " 與扣抵價 c[t-19]=" + deduct20.toFixed(2) + " 取大" + (limSMa.outOfLimit ? "；" + limSMa.limitNote : "") + "）")
+      : "不可用";
+
+    standMa = {
+      available: trigStandMa !== null,
+      rawThreshold: rawStandMa,
+      triggerPrice: trigStandMa,
+      s19Avg: s19Avg,
+      deductPrice: deduct20,
+      outOfLimit: limSMa.outOfLimit,
+      limitNote: limSMa.limitNote,
+      text: sMaTxt
+    };
+  }
+
+  // 3. 破量低價：以明日的回溯視窗計算（最近 20 根，含今天）中，量最大那根 K 棒的低點
+  // 決勝規則與 computeVolumeIndicators_ 一致：嚴格大於 (>) 才替換，同量時保留視窗內較早出現之 K 棒；僅考慮量 > 0 且低點 > 0 之有效 K 棒
+  var lookbackVol = Number(cfg.MAX_VOL_LOOKBACK) || 20;
+  var nextVolWindow = bars.slice(Math.max(0, n - lookbackVol), n);
+  var nextMaxVolBar = null;
+  nextVolWindow.forEach(function(b) {
+    if (!Array.isArray(b) || b.length < 6) return;
+    var v = Number(b[5]);
+    var l = Number(b[3]);
+    var h = Number(b[2]);
+    if (!isFinite(v) || v <= 0 || !isFinite(l) || l <= 0) return;
+    if (!nextMaxVolBar || v > nextMaxVolBar.volume) {
+      nextMaxVolBar = {
+        date: String(b[0]),
+        open: Number(b[1]),
+        high: isFinite(h) && h > 0 ? h : l,
+        low: l,
+        close: Number(b[4]),
+        volume: v
+      };
+    }
+  });
+
+  var breakVolLow = {
+    available: false,
+    rawThreshold: null,
+    triggerPrice: null,
+    maxVolBar: nextMaxVolBar,
+    outOfLimit: false,
+    limitNote: "",
+    text: "不可用（無有效最大量 K 棒）"
+  };
+  if (nextMaxVolBar) {
+    var rawBVol = nextMaxVolBar.low;
+    var trigBVol = roundToTick_(rawBVol, "down", isEtf);
+    var limBVol = checkLimit(trigBVol, "down");
+    breakVolLow = {
+      available: trigBVol !== null,
+      rawThreshold: rawBVol,
+      triggerPrice: trigBVol,
+      maxVolBar: nextMaxVolBar,
+      outOfLimit: limBVol.outOfLimit,
+      limitNote: limBVol.limitNote,
+      text: trigBVol !== null
+        ? ("≤ " + fmtTickPrice_(trigBVol) + "（門檻 < " + rawBVol.toFixed(2) + "，" + nextMaxVolBar.date + " 最大量 " + nextMaxVolBar.volume + " 張低點" + (limBVol.outOfLimit ? "；" + limBVol.limitNote : "") + "）")
+        : "不可用"
+    };
+  }
+
+  // 4. 立勢需要的量：V >= 1.3 * (最近 4 日量加總 + V) / 5 => V >= 0.26 * 最近 4 日量加總 / 0.74（張，無條件進位）
+  // s13b #3：null、空字串、非數字皆視為「量資料不可用」（絕不以 Number() 轉成 0）
+  var parseBarVol_ = function(rawV) {
+    if (rawV === null || rawV === undefined || rawV === "" || typeof rawV === "boolean") return null;
+    if (typeof rawV === "string") {
+      var s = rawV.trim();
+      if (!s || s === "-") return null;
+      var nVal = Number(s);
+      return (isFinite(nVal) && nVal >= 0) ? nVal : null;
+    }
+    if (typeof rawV === "number" && isFinite(rawV) && rawV >= 0) return rawV;
+    return null;
+  };
+  var standVolRequired = null;
+  var sum4Vol = null;
+  var rawStandVol = null;
+  if (n >= 4) {
+    var valid4Vol = true;
+    var s4 = 0;
+    for (var vi = n - 4; vi < n; vi++) {
+      var bRow = bars[vi];
+      if (!Array.isArray(bRow) || bRow.length < 6) {
+        valid4Vol = false;
+        break;
+      }
+      var vv = parseBarVol_(bRow[5]);
+      if (vv === null) {
+        valid4Vol = false;
+        break;
+      }
+      s4 += vv;
+    }
+    if (valid4Vol) {
+      sum4Vol = s4;
+      var mult = Number(cfg.STAND_VOL_MULT) || 1.3;
+      if (Math.abs(mult - 1.3) < 1e-9) {
+        // 0.26 / 0.74 === 26 / 74 === 13 / 37，以精確分子分母計算避免浮點誤差
+        rawStandVol = (13 * sum4Vol) / 37;
+        if (sum4Vol === 0) {
+          standVolRequired = 0;
+        } else if (Number.isInteger(sum4Vol)) {
+          standVolRequired = Math.floor((13 * sum4Vol + 36) / 37);
+        } else {
+          standVolRequired = Math.ceil(rawStandVol - 1e-9);
+        }
+      } else if (mult > 0 && mult < 5) {
+        rawStandVol = ((mult / 5) * sum4Vol) / (1 - mult / 5);
+        standVolRequired = sum4Vol === 0 ? 0 : Math.ceil(rawStandVol - 1e-9);
+      }
+    }
+  }
+  var standVolText = standVolRequired !== null
+    ? (standVolRequired + " 張（近 4 日量合計 " + sum4Vol + " 張）")
+    : (n < 4 ? "不可用（量資料不足，未滿 4 根）" : "不可用（量資料不足）");
+
+  // 5. 破前低價 / 立勢價（截至今天已確認的最近波段低點、波段高點；並註明明天可能會確認新的波段點）
+  var pivotDynamicNote = "明天可能會確認新的波段點";
+  var lastPivotLow = pivots ? pivots.lastLow : null;
+  var lastPivotHigh = pivots ? pivots.lastHigh : null;
+
+  var breakPivotLow = {
+    available: false,
+    rawThreshold: null,
+    triggerPrice: null,
+    pivot: lastPivotLow,
+    pivotNote: pivotDynamicNote,
+    outOfLimit: false,
+    limitNote: "",
+    text: "不可用（尚無已確認波段低點；" + pivotDynamicNote + "）"
+  };
+  if (lastPivotLow && isFinite(Number(lastPivotLow.low)) && Number(lastPivotLow.low) > 0) {
+    var rawBPiv = Number(lastPivotLow.low);
+    var trigBPiv = roundToTick_(rawBPiv, "down", isEtf);
+    var limBPiv = checkLimit(trigBPiv, "down");
+    breakPivotLow = {
+      available: trigBPiv !== null,
+      rawThreshold: rawBPiv,
+      triggerPrice: trigBPiv,
+      pivot: lastPivotLow,
+      pivotNote: pivotDynamicNote,
+      outOfLimit: limBPiv.outOfLimit,
+      limitNote: limBPiv.limitNote,
+      text: trigBPiv !== null
+        ? ("≤ " + fmtTickPrice_(trigBPiv) + "（門檻 < " + rawBPiv.toFixed(2) + "，" + lastPivotLow.date + " 波段低點；" + pivotDynamicNote + (limBPiv.outOfLimit ? "；" + limBPiv.limitNote : "") + "）")
+        : "不可用"
+    };
+  }
+
+  var standMomentum = {
+    available: false,
+    rawThreshold: null,
+    triggerPrice: null,
+    pivot: lastPivotHigh,
+    volRequired: standVolRequired,
+    pivotNote: pivotDynamicNote,
+    outOfLimit: false,
+    limitNote: "",
+    text: "不可用（尚無已確認波段高點" + (standVolRequired === null ? "、量資料不足" : "") + "；" + pivotDynamicNote + "）"
+  };
+  if (lastPivotHigh && isFinite(Number(lastPivotHigh.high)) && Number(lastPivotHigh.high) > 0) {
+    var rawSMom = Number(lastPivotHigh.high);
+    var trigSMom = roundToTick_(rawSMom, "up", isEtf);
+    var limSMom = checkLimit(trigSMom, "up");
+    var hasMomVol = standVolRequired !== null;
+    var momVolNote = hasMomVol ? ("且量 ≥ " + standVolRequired + " 張") : "量資料不足";
+    standMomentum = {
+      available: trigSMom !== null && hasMomVol,
+      rawThreshold: rawSMom,
+      triggerPrice: trigSMom,
+      pivot: lastPivotHigh,
+      volRequired: standVolRequired,
+      pivotNote: pivotDynamicNote,
+      outOfLimit: limSMom.outOfLimit,
+      limitNote: limSMom.limitNote,
+      text: trigSMom !== null
+        ? (hasMomVol
+            ? ("≥ " + fmtTickPrice_(trigSMom) + "（門檻 > " + rawSMom.toFixed(2) + "，" + lastPivotHigh.date + " 波段高點，" + momVolNote + "；" + pivotDynamicNote + (limSMom.outOfLimit ? "；" + limSMom.limitNote : "") + "）")
+            : ("不可用（價位 ≥ " + fmtTickPrice_(trigSMom) + "，門檻 > " + rawSMom.toFixed(2) + "，" + lastPivotHigh.date + " 波段高點；量資料不足；" + pivotDynamicNote + (limSMom.outOfLimit ? "；" + limSMom.limitNote : "") + "）"))
+        : "不可用（量資料不足）"
+    };
+  }
+
+  // 6. 震盪區間：今日收盤 ± ATR(14)（使用原始 ATR 數值）
+  var rawAtr = (atrInfo && typeof atrInfo.atr === "number" && isFinite(atrInfo.atr) && atrInfo.atr > 0) ? atrInfo.atr : null;
+  var atrRange = {
+    available: rawAtr !== null,
+    atr14: rawAtr,
+    low: rawAtr !== null ? (close - rawAtr) : null,
+    high: rawAtr !== null ? (close + rawAtr) : null,
+    text: rawAtr !== null
+      ? ((close - rawAtr).toFixed(2) + " ～ " + (close + rawAtr).toFixed(2) + "（±ATR " + rawAtr.toFixed(2) + "）")
+      : "不可用"
+  };
+
+  // 7. 彙總：最近出場價（嚴格低於今日收盤的出場觸發價中最高者）与最近入場價（嚴格高於今日收盤的入場觸發價中最低者）
+  var BREAK_SHORT = ["破 0", "破 1", "破 2", "破 3"];
+  var BREAK_FULL = ["無", "破 1（警戒）", "破 2（減碼）", "破 3（出場）"];
+  var todayBreakCount = sig ? sig.breakCount : 0;
+
+  var evalTomorrowBreakAtPrice = function(cTest) {
+    var b1 = breakMa.available && cTest < breakMa.rawThreshold && ((breakMa.belowMaDaysToday + 1) >= cfg.BREAK_MA_DAYS);
+    var b2 = breakVolLow.available && cTest < breakVolLow.rawThreshold;
+    var b3 = breakPivotLow.available && cTest < breakPivotLow.rawThreshold;
+    return (b1 ? 1 : 0) + (b2 ? 1 : 0) + (b3 ? 1 : 0);
+  };
+
+  var exitCandidatesRaw = [];
+  if (breakMa.available && breakMa.triggerPrice !== null && breakMa.triggerPrice < close - 1e-9) {
+    var bMaReason = breakMa.belowMaDaysToday === 2
+      ? "破線（第3日成立）"
+      : (breakMa.belowMaDaysToday >= 3 ? ("破線（第" + (breakMa.belowMaDaysToday + 1) + "日）") : ("跌破MA20（第" + (breakMa.belowMaDaysToday + 1) + "日）"));
+    exitCandidatesRaw.push({
+      key: "breakMa",
+      reason: bMaReason,
+      triggerPrice: breakMa.triggerPrice,
+      outOfLimit: breakMa.outOfLimit
+    });
+  }
+  if (breakVolLow.available && breakVolLow.triggerPrice !== null && breakVolLow.triggerPrice < close - 1e-9) {
+    exitCandidatesRaw.push({
+      key: "breakVolLow",
+      reason: "破量低",
+      triggerPrice: breakVolLow.triggerPrice,
+      outOfLimit: breakVolLow.outOfLimit
+    });
+  }
+  if (breakPivotLow.available && breakPivotLow.triggerPrice !== null && breakPivotLow.triggerPrice < close - 1e-9) {
+    exitCandidatesRaw.push({
+      key: "breakPivotLow",
+      reason: "破前低",
+      triggerPrice: breakPivotLow.triggerPrice,
+      outOfLimit: breakPivotLow.outOfLimit
+    });
+  }
+
+  var validExitCands = exitCandidatesRaw.filter(function(c) { return !c.outOfLimit; });
+  var nearestExit = {
+    available: false,
+    price: null,
+    reason: "",
+    fromBreakCount: todayBreakCount,
+    toBreakCount: todayBreakCount,
+    levelTransition: "",
+    allOutOfLimit: exitCandidatesRaw.length > 0 && validExitCands.length === 0,
+    text: "無"
+  };
+
+  if (validExitCands.length > 0) {
+    var bestExitPrice = Math.max.apply(null, validExitCands.map(function(c) { return c.triggerPrice; }));
+    var matchedExits = validExitCands.filter(function(c) { return Math.abs(c.triggerPrice - bestExitPrice) < 1e-9; });
+    var mergedExitReason = matchedExits.map(function(c) { return c.reason; }).join(" + ");
+    var toBreakCnt = evalTomorrowBreakAtPrice(bestExitPrice);
+    var transTxt = (BREAK_SHORT[todayBreakCount] || ("破 " + todayBreakCount)) + " → " + (BREAK_FULL[toBreakCnt] || ("破 " + toBreakCnt));
+    nearestExit = {
+      available: true,
+      price: bestExitPrice,
+      reason: mergedExitReason,
+      fromBreakCount: todayBreakCount,
+      toBreakCount: toBreakCnt,
+      levelTransition: transTxt,
+      allOutOfLimit: false,
+      text: "≤ " + fmtTickPrice_(bestExitPrice) + "（" + mergedExitReason + "，" + transTxt + "）"
+    };
+  } else if (nearestExit.allOutOfLimit) {
+    nearestExit.text = "超出漲跌停，明日不會觸發";
+  }
+
+  var entryCandidatesRaw = [];
+  if (standMa.available && standMa.triggerPrice !== null && standMa.triggerPrice > close + 1e-9) {
+    entryCandidatesRaw.push({
+      key: "standMa",
+      reason: "立線",
+      triggerPrice: standMa.triggerPrice,
+      requiresVol: false,
+      outOfLimit: standMa.outOfLimit
+    });
+  }
+  if (standMomentum.available && standMomentum.triggerPrice !== null && standMomentum.triggerPrice > close + 1e-9) {
+    entryCandidatesRaw.push({
+      key: "standMomentum",
+      reason: "立勢",
+      triggerPrice: standMomentum.triggerPrice,
+      requiresVol: true,
+      outOfLimit: standMomentum.outOfLimit
+    });
+  }
+
+  var validEntryCands = entryCandidatesRaw.filter(function(c) { return !c.outOfLimit; });
+  var nearestEntry = {
+    available: false,
+    price: null,
+    reason: "",
+    requiresMomentumVol: false,
+    volRequired: standVolRequired,
+    volNote: "",
+    allOutOfLimit: entryCandidatesRaw.length > 0 && validEntryCands.length === 0,
+    text: "無"
+  };
+
+  if (validEntryCands.length > 0) {
+    var bestEntryPrice = Math.min.apply(null, validEntryCands.map(function(c) { return c.triggerPrice; }));
+    var matchedEntries = validEntryCands.filter(function(c) { return Math.abs(c.triggerPrice - bestEntryPrice) < 1e-9; });
+    var mergedEntryReason = matchedEntries.map(function(c) { return c.reason; }).join(" + ");
+    var reqMomVol = matchedEntries.some(function(c) { return c.requiresVol; });
+    var onlyMomVol = matchedEntries.every(function(c) { return c.requiresVol; });
+    var entryVolNote = "";
+    if (onlyMomVol) {
+      entryVolNote = standVolRequired !== null ? ("需量 ≥ " + standVolRequired + " 張") : "量門檻不可用";
+    } else if (reqMomVol) {
+      entryVolNote = standVolRequired !== null ? ("立線無量門檻；立勢需量 ≥ " + standVolRequired + " 張") : "立線無量門檻";
+    } else {
+      entryVolNote = standVolRequired !== null ? ("立線無量門檻；若達立勢需量 ≥ " + standVolRequired + " 張") : "立線無量門檻";
+    }
+    nearestEntry = {
+      available: true,
+      price: bestEntryPrice,
+      reason: mergedEntryReason,
+      requiresMomentumVol: reqMomVol,
+      onlyMomentumVol: onlyMomVol,
+      volRequired: standVolRequired,
+      volNote: entryVolNote,
+      allOutOfLimit: false,
+      text: "≥ " + fmtTickPrice_(bestEntryPrice) + "（" + mergedEntryReason + "；" + entryVolNote + "）"
+    };
+  } else if (nearestEntry.allOutOfLimit) {
+    nearestEntry.text = "超出漲跌停，明日不會觸發";
+  }
+
+  // 8. 觀察股與預計進場價之差距
+  var entryPriceNum = (opts.entryPrice !== null && opts.entryPrice !== undefined && opts.entryPrice !== "")
+    ? parseFloat(String(opts.entryPrice).replace(/,/g, ""))
+    : NaN;
+  var entryPriceDiff = {
+    available: false,
+    entryPrice: (!isNaN(entryPriceNum) && entryPriceNum > 0) ? entryPriceNum : null,
+    diff: null,
+    diffPct: null,
+    text: "不可用"
+  };
+  if (!isNaN(entryPriceNum) && entryPriceNum > 0 && close > 0) {
+    var eDiff = close - entryPriceNum;
+    var eDiffPct = (eDiff / entryPriceNum) * 100;
+    entryPriceDiff = {
+      available: true,
+      entryPrice: entryPriceNum,
+      diff: eDiff,
+      diffPct: eDiffPct,
+      text: (eDiff > 0 ? "+" : "") + eDiff.toFixed(2) + " (" + (eDiffPct > 0 ? "+" : "") + eDiffPct.toFixed(2) + "%)"
+    };
+  }
+
+  // 主要那一行顯示：「明日 出場 ≤ X／入場 ≥ Y（量 ≥ N 張）」
+  // s12b #8：沒有入場價時（nearestEntry.available 為 false）不要顯示「（量 ≥ N 張）」；量的門檻只附在立勢那一個入場價後面
+  var exitMainTxt = nearestExit.available
+    ? ("出場 ≤ " + fmtTickPrice_(nearestExit.price))
+    : (nearestExit.allOutOfLimit ? "出場 超跌停" : "出場 -");
+      var entryMainTxt = nearestEntry.available
+    ? ("入場 ≥ " + fmtTickPrice_(nearestEntry.price))
+    : (nearestEntry.allOutOfLimit ? "入場 超漲停" : "入場 -");
+  var volMainTxt = "";
+  if (nearestEntry.available && nearestEntry.requiresMomentumVol && standVolRequired !== null) {
+    volMainTxt = nearestEntry.onlyMomentumVol
+      ? ("（量 ≥ " + standVolRequired + " 張）")
+      : ("（立線無量門檻；立勢需量 ≥ " + standVolRequired + " 張）");
+  }
+  var summaryText = "明日 " + exitMainTxt + "／" + entryMainTxt + volMainTxt;
+
+  var defPrice = sig && sig.defensePrice !== null ? sig.defensePrice : null;
+  var defSource = sig && sig.defenseSource ? sig.defenseSource : null;
+
+  return {
+    isConditional: true,
+    conditionNote: "條件價格（假設明日收盤之觸發條件，非預測）",
+    code: code,
+    isEtf: isEtf,
+    close: close,
+    rawLimitUp: rawLimitUp,
+    rawLimitDown: rawLimitDown,
+    limitUpPrice: limitUpPrice,
+    limitDownPrice: limitDownPrice,
+    breakMa: breakMa,
+    standMa: standMa,
+    breakVolLow: breakVolLow,
+    breakPivotLow: breakPivotLow,
+    standMomentum: standMomentum,
+    standVolRequired: standVolRequired,
+    sum4Vol: sum4Vol,
+    standVolText: standVolText,
+    atrRange: atrRange,
+    nearestExit: nearestExit,
+    nearestEntry: nearestEntry,
+    defensePrice: defPrice,
+    defenseSource: defSource,
+    entryPriceDiff: entryPriceDiff,
+    summaryText: summaryText
+  };
+}
+
+/**
  * 2-3 ~ 2-5 純函式：綜合計算單檔個股完整技術體檢物件與資料列
  */
 function computeStockDiagnosis_(code, meta, bars, benchBars, signalCfg) {
@@ -9543,6 +10758,11 @@ function computeStockDiagnosis_(code, meta, bars, benchBars, signalCfg) {
   var div = computeDivergence_(bars, pivots, kd, macd);
   var rs = computeRS_(bars, benchBars);
   var sig = computeThreeBreakStand_(bars, signalCfg, { ma: ma, vol: vol, pivots: pivots, atr: atr });
+  var nextDay = computeNextDayLevels_(bars, { code: code, ma: ma, vol: vol, pivots: pivots, atr: atr, signal: sig }, {
+    code: code,
+    entryPrice: meta.entryPrice !== undefined ? meta.entryPrice : null,
+    signalCfg: signalCfg
+  });
 
   var f2 = function(v) { return (v === null || v === undefined || isNaN(v)) ? "-" : Number(v).toFixed(2); };
   var f1 = function(v) { return (v === null || v === undefined || isNaN(v)) ? "-" : Number(v).toFixed(1); };
@@ -9586,6 +10806,7 @@ function computeStockDiagnosis_(code, meta, bars, benchBars, signalCfg) {
     divergence: div,
     rs: rs,
     signal: sig,
+    nextDay: nextDay,
     // 壓平供試算表與前端直接顯示的文字欄位
     maAlignment: ma ? ma.alignment : "-",
     ma20DeductText: ma20DedTxt,
@@ -9606,16 +10827,186 @@ function computeStockDiagnosis_(code, meta, bars, benchBars, signalCfg) {
     breakStatus: sig ? sig.breakLevel : "無",
     signalReasons: sig ? sig.reasonText : "-",
     defensePriceText: defPriceTxt,
-    defenseDistText: defDistTxt
+    defenseDistText: defDistTxt,
+    barSource: String(meta.barSource || "旺得富日K"),
+    nextBreakMaText: nextDay && nextDay.breakMa ? nextDay.breakMa.text : "不可用",
+    nextStandMaText: nextDay && nextDay.standMa ? nextDay.standMa.text : "不可用",
+    nextBreakVolLowText: nextDay && nextDay.breakVolLow ? nextDay.breakVolLow.text : "不可用",
+    nextBreakPivotLowText: nextDay && nextDay.breakPivotLow ? nextDay.breakPivotLow.text : "不可用",
+    nextStandMomentumText: nextDay && nextDay.standMomentum ? nextDay.standMomentum.text : "不可用",
+    nextStandVolText: nextDay ? nextDay.standVolText : "不可用",
+    nextAtrRangeText: nextDay && nextDay.atrRange ? nextDay.atrRange.text : "不可用",
+    nextSummaryText: nextDay ? nextDay.summaryText : "-"
   };
 }
 
 /**
- * 2-5 將診斷結果轉為「技術體檢」工作表列（全部文字經 intelStr_ 防護公式注入）
+ * s13b #2：將 nextDay 序列化為「技術體檢」第 45 欄 JSON 字串（限制上限 4000 字元，絕不字串截斷，寫入前執行往返解析驗證）
+ */
+function serializeNextDayForSheet_(nd, maxLen) {
+  if (!nd || typeof nd !== "object") return "";
+  var limit = (typeof maxLen === "number" && maxLen > 0) ? maxLen : 4000;
+  var numOrNull = function(v) { return (typeof v === "number" && isFinite(v)) ? v : null; };
+  var bm = nd.breakMa || {};
+  var sm = nd.standMa || {};
+  var bv = nd.breakVolLow || {};
+  var bp = nd.breakPivotLow || {};
+  var sMom = nd.standMomentum || {};
+  var ar = nd.atrRange || {};
+  var ne = nd.nearestExit || {};
+  var ni = nd.nearestEntry || {};
+  var ep = nd.entryPriceDiff || {};
+
+  var payload = {
+    isConditional: true,
+    code: String(nd.code || "").slice(0, 20),
+    isEtf: Boolean(nd.isEtf),
+    close: numOrNull(nd.close),
+    limitUpPrice: numOrNull(nd.limitUpPrice),
+    limitDownPrice: numOrNull(nd.limitDownPrice),
+    nearestExit: {
+      available: Boolean(ne.available),
+      price: numOrNull(ne.price),
+      reason: String(ne.reason || ""),
+      fromBreakCount: numOrNull(ne.fromBreakCount),
+      toBreakCount: numOrNull(ne.toBreakCount),
+      levelTransition: String(ne.levelTransition || ""),
+      allOutOfLimit: Boolean(ne.allOutOfLimit),
+      text: String(ne.text || "無")
+    },
+    nearestEntry: {
+      available: Boolean(ni.available),
+      price: numOrNull(ni.price),
+      reason: String(ni.reason || ""),
+      requiresMomentumVol: Boolean(ni.requiresMomentumVol),
+      onlyMomentumVol: Boolean(ni.onlyMomentumVol),
+      volRequired: numOrNull(ni.volRequired),
+      volNote: String(ni.volNote || ""),
+      allOutOfLimit: Boolean(ni.allOutOfLimit),
+      text: String(ni.text || "無")
+    },
+    breakMa: {
+      available: Boolean(bm.available),
+      rawThreshold: numOrNull(bm.rawThreshold),
+      triggerPrice: numOrNull(bm.triggerPrice),
+      belowMaDaysToday: numOrNull(bm.belowMaDaysToday),
+      willConfirmBreak: Boolean(bm.willConfirmBreak),
+      outOfLimit: Boolean(bm.outOfLimit),
+      text: String(bm.text || "不可用")
+    },
+    standMa: {
+      available: Boolean(sm.available),
+      rawThreshold: numOrNull(sm.rawThreshold),
+      triggerPrice: numOrNull(sm.triggerPrice),
+      outOfLimit: Boolean(sm.outOfLimit),
+      text: String(sm.text || "不可用")
+    },
+    breakVolLow: {
+      available: Boolean(bv.available),
+      rawThreshold: numOrNull(bv.rawThreshold),
+      triggerPrice: numOrNull(bv.triggerPrice),
+      outOfLimit: Boolean(bv.outOfLimit),
+      text: String(bv.text || "不可用")
+    },
+    breakPivotLow: {
+      available: Boolean(bp.available),
+      rawThreshold: numOrNull(bp.rawThreshold),
+      triggerPrice: numOrNull(bp.triggerPrice),
+      outOfLimit: Boolean(bp.outOfLimit),
+      text: String(bp.text || "不可用")
+    },
+    standMomentum: {
+      available: Boolean(sMom.available),
+      rawThreshold: numOrNull(sMom.rawThreshold),
+      triggerPrice: numOrNull(sMom.triggerPrice),
+      volRequired: numOrNull(sMom.volRequired),
+      outOfLimit: Boolean(sMom.outOfLimit),
+      text: String(sMom.text || "不可用")
+    },
+    standVolRequired: numOrNull(nd.standVolRequired),
+    standVolText: String(nd.standVolText || "不可用"),
+    atrRange: {
+      available: Boolean(ar.available),
+      atr14: numOrNull(ar.atr14),
+      low: numOrNull(ar.low),
+      high: numOrNull(ar.high),
+      text: String(ar.text || "不可用")
+    },
+    defensePrice: numOrNull(nd.defensePrice),
+    defenseSource: nd.defenseSource ? String(nd.defenseSource) : null,
+    entryPriceDiff: {
+      available: Boolean(ep.available),
+      entryPrice: numOrNull(ep.entryPrice),
+      diff: numOrNull(ep.diff),
+      diffPct: numOrNull(ep.diffPct),
+      text: String(ep.text || "不可用")
+    },
+    summaryText: String(nd.summaryText || "明日 出場 -／入場 -")
+  };
+
+  var jsonStr = JSON.stringify(payload);
+
+  // 第 1 階精簡：若超過上限，先移除已獨立存在於第 37~43 欄的單項細項文字與次要比較欄位
+  if (jsonStr.length > limit) {
+    delete payload.breakMa.text;
+    delete payload.standMa.text;
+    delete payload.breakVolLow.text;
+    delete payload.breakPivotLow.text;
+    delete payload.standMomentum.text;
+    delete payload.atrRange.text;
+    delete payload.standVolText;
+    delete payload.entryPriceDiff;
+    delete payload.defenseSource;
+    jsonStr = JSON.stringify(payload);
+  }
+
+  // 第 2 階精簡：若仍超過上限（如夾帶外部異常長文字），移除次要敘述文字欄位，只保留結構化數值與必要欄位
+  if (jsonStr.length > limit) {
+    delete payload.nearestExit.text;
+    delete payload.nearestExit.levelTransition;
+    delete payload.nearestEntry.text;
+    delete payload.nearestEntry.volNote;
+    jsonStr = JSON.stringify(payload);
+  }
+
+  // 第 3 階精簡：若 reason 或 summaryText 本身夾帶超長異常字串，以精簡原因與標準摘要重組（絕不對 JSON 字串做 slice 截斷）
+  if (jsonStr.length > limit) {
+    payload.nearestExit.reason = String(payload.nearestExit.reason || "").slice(0, 60);
+    payload.nearestEntry.reason = String(payload.nearestEntry.reason || "").slice(0, 60);
+    var exTxt = payload.nearestExit.available && payload.nearestExit.price !== null
+      ? ("出場 ≤ " + fmtTickPrice_(payload.nearestExit.price))
+      : (payload.nearestExit.allOutOfLimit ? "出場 超跌停" : "出場 -");
+    var enTxt = payload.nearestEntry.available && payload.nearestEntry.price !== null
+      ? ("入場 ≥ " + fmtTickPrice_(payload.nearestEntry.price))
+      : (payload.nearestEntry.allOutOfLimit ? "入場 超漲停" : "入場 -");
+    var vTxt = "";
+    if (payload.nearestEntry.available && payload.nearestEntry.requiresMomentumVol && payload.standVolRequired !== null) {
+      vTxt = payload.nearestEntry.onlyMomentumVol
+        ? ("（量 ≥ " + payload.standVolRequired + " 張）")
+        : ("（立線無量門檻；立勢需量 ≥ " + payload.standVolRequired + " 張）");
+    }
+    payload.summaryText = "明日 " + exTxt + "／" + enTxt + vTxt;
+    jsonStr = JSON.stringify(payload);
+  }
+
+  // 寫入前往返解析驗證 (round-trip parse verification)
+  try {
+    if (jsonStr.length > limit) return "";
+    var roundTrip = JSON.parse(jsonStr);
+    if (!roundTrip || typeof roundTrip !== "object" || roundTrip.isConditional !== true) return "";
+    return jsonStr;
+  } catch (eRt) {
+    return "";
+  }
+}
+
+/**
+ * 2-5 將診斷結果轉為「技術體檢」工作表列（全部文字經 intelStr_ 防護公式注入；明日關鍵價JSON 經結構化精簡與往返解析驗證，絕不截斷 JSON）
  */
 function diagnosisToSheetRow_(d, updatedAt) {
   var f2 = function(v) { return (v === null || v === undefined || isNaN(v)) ? "" : Number(Number(v).toFixed(2)); };
   var codeCell = /^\d+$/.test(d.code) ? ("'" + d.code) : intelStr_(d.code, 20);
+  var ndJson = d.nextDay ? serializeNextDayForSheet_(d.nextDay, 4000) : "";
   return [
     codeCell,
     intelStr_(d.name, 40),
@@ -9651,35 +11042,138 @@ function diagnosisToSheetRow_(d, updatedAt) {
     intelStr_(d.signalReasons, 300),
     intelStr_(d.defensePriceText, 40),
     intelStr_(d.defenseDistText, 40),
-    intelStr_(updatedAt, 30)
+    intelStr_(updatedAt, 30),
+    intelStr_(d.barSource || "旺得富日K", 20),
+    intelStr_(d.nextBreakMaText || "不可用", 120),
+    intelStr_(d.nextStandMaText || "不可用", 120),
+    intelStr_(d.nextBreakVolLowText || "不可用", 120),
+    intelStr_(d.nextBreakPivotLowText || "不可用", 120),
+    intelStr_(d.nextStandMomentumText || "不可用", 120),
+    intelStr_(d.nextStandVolText || "不可用", 60),
+    intelStr_(d.nextAtrRangeText || "不可用", 60),
+    intelStr_(d.nextSummaryText || "-", 120),
+    ndJson
   ];
 }
 
+var DIAG_LAST_RUN_STATUS_PROP = "DIAG_LAST_RUN_STATUS";
+
+function readDiagnosisLastRunStatus_() {
+  var out = { lastRunOk: true, lastRunReason: "", lastRunFailedAt: "", lastRunDate: "" };
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var raw = props ? props.getProperty(DIAG_LAST_RUN_STATUS_PROP) : null;
+    if (raw) {
+      var parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        out.lastRunOk = parsed.ok !== false;
+        out.lastRunReason = String(parsed.reason || parsed.error || "");
+        out.lastRunFailedAt = String(parsed.failedAt || "");
+        out.lastRunDate = String(parsed.date || "");
+      }
+    }
+  } catch (eSt) {}
+  return out;
+}
+
+function writeDiagnosisLastRunStatus_(statusObj) {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    if (!props) {
+      return { ok: false, error: "properties_unavailable" };
+    }
+    props.setProperty(DIAG_LAST_RUN_STATUS_PROP, JSON.stringify(statusObj || {}));
+    return { ok: true, error: "" };
+  } catch (eW) {
+    return { ok: false, error: String((eW && eW.message) || eW) };
+  }
+}
+
 /**
- * 2-5 讀取「技術體檢」工作表，並依持股與觀察清單拆分為 { updatedAt, holdings, watchlist }
+ * 2-5 讀取「技術體檢」工作表，並依持股與觀察清單拆分為 { updatedAt, dataDate, lastRunOk, lastRunReason, lastRunFailedAt, holdings, watchlist }
  */
 function readDiagnosisForApi_(ss, holdingsStocks, watchlistItems) {
   ss = ss || SpreadsheetApp.getActiveSpreadsheet();
-  var empty = { updatedAt: "", holdings: {}, watchlist: {} };
+  var runSt = readDiagnosisLastRunStatus_();
+  var empty = {
+    updatedAt: "",
+    dataDate: "",
+    lastRunOk: runSt.lastRunOk,
+    lastRunReason: runSt.lastRunReason,
+    lastRunFailedAt: runSt.lastRunFailedAt,
+    holdings: {},
+    watchlist: {}
+  };
   if (!ss) return empty;
   var sh = ss.getSheetByName(DIAGNOSIS_SHEET_NAME);
   if (!sh || sh.getLastRow() < 2) return empty;
-  var vals = sh.getRange(2, 1, sh.getLastRow() - 1, DIAGNOSIS_HEADERS.length).getValues();
+  var readCols = Math.min(DIAGNOSIS_HEADERS.length, typeof sh.getLastColumn === "function" ? Math.max(1, sh.getLastColumn()) : DIAGNOSIS_HEADERS.length);
+  var vals = sh.getRange(2, 1, sh.getLastRow() - 1, readCols).getValues();
   var unq = function(s) { s = String(s === undefined || s === null ? "" : s); return s.charAt(0) === "'" ? s.substring(1) : s; };
 
   var byCode = {};
   var latestStamp = "";
+  var latestDataDate = "";
   vals.forEach(function(r) {
     var c = normalizeCode_(unq(r[0]));
     if (!c) return;
     var stamp = unq(r[34]);
+    var dStr = unq(r[4]);
+    var bSrc = unq(r[35]) || "旺得富日K";
     if (stamp > latestStamp) latestStamp = stamp;
+    if (/^\d{4}\/\d{2}\/\d{2}$/.test(dStr) && dStr > latestDataDate) latestDataDate = dStr;
+    var parsedNextDay = null;
+    var rawNdJson = unq(r[44]);
+    if (rawNdJson) {
+      try { parsedNextDay = JSON.parse(rawNdJson); } catch (eNdP) { parsedNextDay = null; }
+    }
+    if (parsedNextDay && typeof parsedNextDay === "object") {
+      if (!parsedNextDay.conditionNote) parsedNextDay.conditionNote = "條件價格（假設明日收盤之觸發條件，非預測）";
+      if (!parsedNextDay.breakMa) parsedNextDay.breakMa = {};
+      if (!parsedNextDay.breakMa.text) parsedNextDay.breakMa.text = unq(r[36]) || "不可用";
+      if (!parsedNextDay.standMa) parsedNextDay.standMa = {};
+      if (!parsedNextDay.standMa.text) parsedNextDay.standMa.text = unq(r[37]) || "不可用";
+      if (!parsedNextDay.breakVolLow) parsedNextDay.breakVolLow = {};
+      if (!parsedNextDay.breakVolLow.text) parsedNextDay.breakVolLow.text = unq(r[38]) || "不可用";
+      if (!parsedNextDay.breakPivotLow) parsedNextDay.breakPivotLow = {};
+      if (!parsedNextDay.breakPivotLow.text) parsedNextDay.breakPivotLow.text = unq(r[39]) || "不可用";
+      if (!parsedNextDay.standMomentum) parsedNextDay.standMomentum = {};
+      if (!parsedNextDay.standMomentum.text) parsedNextDay.standMomentum.text = unq(r[40]) || "不可用";
+      if (!parsedNextDay.standVolText) parsedNextDay.standVolText = unq(r[41]) || "不可用";
+      if (!parsedNextDay.atrRange) parsedNextDay.atrRange = {};
+      if (!parsedNextDay.atrRange.text) parsedNextDay.atrRange.text = unq(r[42]) || "不可用";
+      if (!parsedNextDay.summaryText) parsedNextDay.summaryText = unq(r[43]) || "明日 出場 -／入場 -";
+      if (parsedNextDay.nearestExit && !parsedNextDay.nearestExit.text) {
+        parsedNextDay.nearestExit.text = parsedNextDay.nearestExit.available && parsedNextDay.nearestExit.price !== null
+          ? ("≤ " + fmtTickPrice_(parsedNextDay.nearestExit.price) + (parsedNextDay.nearestExit.reason ? "（" + parsedNextDay.nearestExit.reason + "）" : ""))
+          : (parsedNextDay.nearestExit.allOutOfLimit ? "超出漲跌停，明日不會觸發" : "無");
+      }
+      if (parsedNextDay.nearestEntry && !parsedNextDay.nearestEntry.text) {
+        parsedNextDay.nearestEntry.text = parsedNextDay.nearestEntry.available && parsedNextDay.nearestEntry.price !== null
+          ? ("≥ " + fmtTickPrice_(parsedNextDay.nearestEntry.price) + (parsedNextDay.nearestEntry.reason ? "（" + parsedNextDay.nearestEntry.reason + "）" : ""))
+          : (parsedNextDay.nearestEntry.allOutOfLimit ? "超出漲跌停，明日不會觸發" : "無");
+      }
+    } else {
+      parsedNextDay = {
+        isConditional: true,
+        conditionNote: "條件價格（假設明日收盤之觸發條件，非預測）",
+        code: c,
+        breakMa: { text: unq(r[36]) || "不可用" },
+        standMa: { text: unq(r[37]) || "不可用" },
+        breakVolLow: { text: unq(r[38]) || "不可用" },
+        breakPivotLow: { text: unq(r[39]) || "不可用" },
+        standMomentum: { text: unq(r[40]) || "不可用" },
+        standVolText: unq(r[41]) || "不可用",
+        atrRange: { text: unq(r[42]) || "不可用" },
+        summaryText: unq(r[43]) || "明日 出場 -／入場 -"
+      };
+    }
     byCode[c] = {
       code: c,
       name: unq(r[1]),
       scopeType: unq(r[2]),
       market: unq(r[3]),
-      date: unq(r[4]),
+      date: dStr,
       close: r[5],
       chgPct: unq(r[6]),
       volume: r[7],
@@ -9709,7 +11203,9 @@ function readDiagnosisForApi_(ss, holdingsStocks, watchlistItems) {
       signalReasons: unq(r[31]),
       defensePriceText: unq(r[32]),
       defenseDistText: unq(r[33]),
-      updatedAt: stamp
+      updatedAt: stamp,
+      barSource: bSrc,
+      nextDay: parsedNextDay
     };
   });
 
@@ -9723,6 +11219,10 @@ function readDiagnosisForApi_(ss, holdingsStocks, watchlistItems) {
 
   return {
     updatedAt: latestStamp,
+    dataDate: latestDataDate,
+    lastRunOk: runSt.lastRunOk,
+    lastRunReason: runSt.lastRunReason,
+    lastRunFailedAt: runSt.lastRunFailedAt,
     holdings: hMap,
     watchlist: wMap
   };
@@ -9767,11 +11267,12 @@ function collectStage2TargetCodes_(ss) {
   var wl = readWatchlist_(ss, true);
   wl.forEach(function(w) {
     if (!map[w.code]) {
-      map[w.code] = { code: w.code, name: w.name, isHolding: false, isWatchlist: true, market: marketByCode[w.code] || "上市" };
+      map[w.code] = { code: w.code, name: w.name, isHolding: false, isWatchlist: true, market: marketByCode[w.code] || "上市", entryPrice: w.entryPrice };
       order.push(w.code);
     } else {
       map[w.code].isWatchlist = true;
       if (!map[w.code].name && w.name) map[w.code].name = w.name;
+      if (w.entryPrice !== null && w.entryPrice !== undefined) map[w.code].entryPrice = w.entryPrice;
     }
   });
 
@@ -9783,13 +11284,493 @@ function collectStage2TargetCodes_(ss) {
 }
 
 /**
- * 2-5 每日技術體檢排程主函式（每交易日 14:45 自動執行；休市日跳過，沿用 CONFIG.HOLIDAYS）
+ * F-DIAG #4 & s12b #4：僅刪除已記錄之 trigger ID（絕不誤刪其他 handler 或未記錄之觸發器）
  */
-function runDailyTechnicalDiagnosisManual() {
-  return runDailyTechnicalDiagnosis(true);
+function deleteDiagnosisRetryTriggersByIds_(triggerIds) {
+  var idList = Array.isArray(triggerIds)
+    ? triggerIds.filter(function(x) { return Boolean(x); }).map(String)
+    : (triggerIds ? [String(triggerIds)] : []);
+  if (!idList.length) return 0;
+  var idSet = {};
+  idList.forEach(function(id) { idSet[id] = true; });
+  var deleted = 0;
+  try {
+    if (typeof ScriptApp !== "undefined" && ScriptApp && typeof ScriptApp.getProjectTriggers === "function") {
+      ScriptApp.getProjectTriggers().forEach(function(t) {
+        if (!t || typeof t.getUniqueId !== "function") return;
+        var uid = String(t.getUniqueId() || "");
+        if (uid && idSet[uid]) {
+          ScriptApp.deleteTrigger(t);
+          deleted++;
+        }
+      });
+    }
+  } catch (eT) {
+    Logger.log("依 ID 清理技術體檢重試觸發器異常: " + eT.message);
+  }
+  return deleted;
 }
 
-function runDailyTechnicalDiagnosis(isManual, nowOverride) {
+/**
+ * 相容輔助：讀取 DIAG_RETRY_STATE 內記錄之 triggerIds 並刪除
+ */
+function clearDiagnosisRetryTriggers_() {
+  var deleted = 0;
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var raw = props ? props.getProperty("DIAG_RETRY_STATE") : null;
+    if (raw) {
+      var parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.triggerIds) && parsed.triggerIds.length) {
+        deleted += deleteDiagnosisRetryTriggersByIds_(parsed.triggerIds);
+        parsed.triggerIds = [];
+        props.setProperty("DIAG_RETRY_STATE", JSON.stringify(parsed));
+      }
+    }
+  } catch (eC) {
+    Logger.log("清理已記錄技術體檢重試觸發器異常: " + eC.message);
+  }
+  return deleted;
+}
+
+/**
+ * F-DIAG #4 & s13d #2：一次性重試觸發器入口（30 分鐘後自動重跑，使用事件的 triggerUid 在 finally 裡精確刪除自己這個觸發器，包含休市、無目標股或鎖忙碌提早 return 的情況）
+ */
+function runDailyTechnicalDiagnosisRetry(eOrNow, nowOverride) {
+  var dt = null;
+  var eventTriggerUid = "";
+  if (eOrNow instanceof Date) {
+    dt = eOrNow;
+  } else if (eOrNow && typeof eOrNow === "object") {
+    if (eOrNow.triggerUid) eventTriggerUid = String(eOrNow.triggerUid).trim();
+    if (eOrNow.now instanceof Date) dt = eOrNow.now;
+  } else if (typeof eOrNow === "string" && eOrNow.trim()) {
+    eventTriggerUid = eOrNow.trim();
+  }
+  if (nowOverride instanceof Date) dt = nowOverride;
+
+  // 若呼叫端未傳入 event.triggerUid，於進入前先記下本輪啟動前已記錄之舊重試 triggerIds（避免 finally 誤刪本輪新排定的下一次觸發器）
+  var targetUidsToClean = eventTriggerUid ? [eventTriggerUid] : [];
+  if (!targetUidsToClean.length) {
+    try {
+      var preProps = PropertiesService.getScriptProperties();
+      var preRaw = preProps ? preProps.getProperty("DIAG_RETRY_STATE") : null;
+      if (preRaw) {
+        var preParsed = JSON.parse(preRaw);
+        if (preParsed && Array.isArray(preParsed.triggerIds) && preParsed.triggerIds.length) {
+          targetUidsToClean = preParsed.triggerIds.map(String);
+        }
+      }
+    } catch (ePreRead) {}
+  }
+
+  try {
+    return runDailyTechnicalDiagnosis(false, dt, true, eventTriggerUid);
+  } finally {
+    // 1. 無條件先精確刪除本次觸發器本身（即使休市、無目標或鎖忙碌提早 return 亦不殘留，且絕不誤刪剛新建的下一次重試觸發器）
+    if (targetUidsToClean.length) {
+      deleteDiagnosisRetryTriggersByIds_(targetUidsToClean);
+    }
+    // 2. 嘗試在鎖保護下同步從 DIAG_RETRY_STATE.triggerIds 移除本次已執行的 triggerUid（拿不到鎖則不強寫狀態）
+    if (targetUidsToClean.length) {
+      var cleanSet = {};
+      targetUidsToClean.forEach(function(id) { cleanSet[String(id)] = true; });
+      var cleanLock = null;
+      var lockedClean = false;
+      try {
+        cleanLock = LockService.getScriptLock();
+        lockedClean = Boolean(cleanLock && typeof cleanLock.tryLock === "function" && cleanLock.tryLock(5000));
+        if (lockedClean) {
+          var props = PropertiesService.getScriptProperties();
+          var raw = props ? props.getProperty("DIAG_RETRY_STATE") : null;
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed && Array.isArray(parsed.triggerIds) && parsed.triggerIds.length) {
+              var filteredIds = parsed.triggerIds.filter(function(id) { return !cleanSet[String(id)]; });
+              if (filteredIds.length !== parsed.triggerIds.length) {
+                parsed.triggerIds = filteredIds;
+                props.setProperty("DIAG_RETRY_STATE", JSON.stringify(parsed));
+              }
+            }
+          }
+        }
+      } catch (eFin) {} finally {
+        if (cleanLock && lockedClean && typeof cleanLock.releaseLock === "function") {
+          try { cleanLock.releaseLock(); } catch (eRelF) {}
+        }
+      }
+    }
+  }
+}
+
+/**
+ * F-DIAG #6 & s12b #3 純函式：逐筆過濾資料日等於今天且非過期/未更新之體檢項目
+ */
+function filterTodayDiagnosisItems_(diagItems, todayKey) {
+  var normToday = equityDateKey_(todayKey);
+  if (!normToday || !Array.isArray(diagItems) || !diagItems.length) return [];
+  return diagItems.filter(function(it) {
+    if (!it) return false;
+    var dStr = String(it.date || "").trim();
+    if (dStr !== normToday) return false;
+    if (it.barSource === "資料未更新" || it.barSource === "資料過期") return false;
+    if (it.updatedAt && String(it.updatedAt).indexOf("資料過期") !== -1) return false;
+    return true;
+  });
+}
+
+/**
+ * F-DIAG #6 & s12b #3 純函式：判斷體檢結果是否符合階段 T 發送條件（只在過濾後仍有今日資料時發送）
+ */
+function shouldSendTelegramDiagnosis_(diagItems, todayKey) {
+  return filterTodayDiagnosisItems_(diagItems, todayKey).length > 0;
+}
+
+/**
+ * s12b #3：發送端二次檢查包裝函式（確保傳入 sendTelegramDiagnosisSummary_ 的每一筆皆為今日資料，全部過期則不發）
+ */
+function dispatchTelegramDiagnosisSummary_(diagItems, todayKey) {
+  var todayOnly = filterTodayDiagnosisItems_(diagItems, todayKey);
+  if (!todayOnly.length) return { ok: false, skipped: true, reason: "no_today_items", sentCount: 0 };
+  if (typeof sendTelegramDiagnosisSummary_ === "function") {
+    var res = sendTelegramDiagnosisSummary_(todayOnly, todayKey);
+    return { ok: true, skipped: false, sentCount: todayOnly.length, items: todayOnly, result: res };
+  }
+  return { ok: false, skipped: true, reason: "handler_not_defined", sentCount: 0, items: todayOnly };
+}
+
+/**
+ * F-DIAG #4 & s12b #4：排程執行時若仍有「資料未更新」股票，建立 30 分鐘後一次性觸發器重跑（最多 2 次；仍不行就寫【通知】）
+ * - 重跑狀態的讀改寫以 LockService 保護
+ * - 記下建立之 trigger ID，只刪除自己記錄的那個 ID，絕不刪除其他觸發器
+ * - 觸發器建立成功之後才增加計數
+ * - 檢查 writeIntelPart_ 回傳是否 ok === true，失敗就不標記為已通知
+ */
+function handleDiagnosisRetryAndNotify_(unupdatedCodes, todayKey, isManual, isRetryRun, eventTriggerUid) {
+  var out = {
+    scheduled: false,
+    count: 0,
+    generation: 0,
+    notified: false,
+    triggerId: "",
+    notificationItem: null
+  };
+  var retryLock = null;
+  try { retryLock = LockService.getScriptLock(); } catch (eL) {}
+  if (!retryLock || typeof retryLock.tryLock !== "function" || !retryLock.tryLock(20000)) {
+    out.error = "lock_busy";
+    return out;
+  }
+
+  var needSendNotify = false;
+  var notifyItem = null;
+  var props = null;
+  var expectedGeneration = 0;
+  var state = {
+    date: todayKey,
+    generation: 0,
+    count: 0,
+    notified: false,
+    resolved: false,
+    triggerIds: [],
+    unupdatedCodes: []
+  };
+
+  try {
+    try { props = PropertiesService.getScriptProperties(); } catch (eP) {}
+    if (props) {
+      try {
+        var raw = props.getProperty("DIAG_RETRY_STATE");
+        if (raw) {
+          var parsed = JSON.parse(raw);
+          if (parsed && parsed.date === todayKey) {
+            state = Object.assign({}, parsed, {
+              date: todayKey,
+              generation: Number(parsed.generation) || 0,
+              count: Number(parsed.count) || 0,
+              notified: Boolean(parsed.notified),
+              resolved: Boolean(parsed.resolved),
+              triggerIds: Array.isArray(parsed.triggerIds) ? parsed.triggerIds.slice() : [],
+              unupdatedCodes: Array.isArray(parsed.unupdatedCodes) ? parsed.unupdatedCodes.slice() : []
+            });
+          } else if (parsed && Array.isArray(parsed.triggerIds) && parsed.triggerIds.length) {
+            // 跨日先清理前一日記錄之重試觸發器 ID
+            deleteDiagnosisRetryTriggersByIds_(parsed.triggerIds);
+          }
+        }
+      } catch (eJ) {}
+    }
+
+    // 若本次為重試執行或全部皆已更新，先刪除自己記錄過的舊一次性觸發器 ID
+    if (eventTriggerUid) {
+      deleteDiagnosisRetryTriggersByIds_([eventTriggerUid]);
+      state.triggerIds = state.triggerIds.filter(function(id) { return String(id) !== String(eventTriggerUid); });
+    }
+    if (isRetryRun === true && state.triggerIds.length) {
+      deleteDiagnosisRetryTriggersByIds_(state.triggerIds);
+      state.triggerIds = [];
+    }
+
+    // 若全部皆已取得今日資料且無計算異常，清理自己記錄的重試觸發器 ID 並標記完成
+    if (!Array.isArray(unupdatedCodes) || unupdatedCodes.length === 0) {
+      if (state.triggerIds.length) {
+        deleteDiagnosisRetryTriggersByIds_(state.triggerIds);
+        state.triggerIds = [];
+      }
+      if (props) {
+        try {
+          var resolvedStateObj = Object.assign({}, state, {
+            date: todayKey,
+            generation: state.generation,
+            count: state.count,
+            notified: state.notified,
+            triggerIds: [],
+            unupdatedCodes: [],
+            resolved: true
+          });
+          props.setProperty("DIAG_RETRY_STATE", JSON.stringify(resolvedStateObj));
+        } catch (eS0) {
+          out.error = "state_persist_failed: " + String((eS0 && eS0.message) || eS0);
+        }
+      }
+      out.count = state.count;
+      out.generation = state.generation;
+      return out;
+    }
+
+    // 手動執行不建立排程重試觸發器
+    if (isManual === true) {
+      out.count = state.count;
+      out.generation = state.generation;
+      return out;
+    }
+
+    // 排程執行：先清理自己已記錄的舊 trigger ID（避免重複排程累積）
+    if (state.triggerIds.length) {
+      deleteDiagnosisRetryTriggersByIds_(state.triggerIds);
+      state.triggerIds = [];
+    }
+
+    if (state.count < 2) {
+      var createdTrig = null;
+      var createErr = "";
+      try {
+        if (typeof ScriptApp !== "undefined" && ScriptApp && typeof ScriptApp.newTrigger === "function") {
+          createdTrig = ScriptApp.newTrigger("runDailyTechnicalDiagnosisRetry")
+            .timeBased()
+            .after(30 * 60 * 1000)
+            .create();
+        }
+      } catch (eTrig) {
+        createdTrig = null;
+        createErr = String((eTrig && eTrig.message) || eTrig);
+        Logger.log("建立技術體檢一次性重試觸發器失敗: " + createErr);
+      }
+
+      if (!createdTrig) {
+        out.scheduled = false;
+        out.count = state.count;
+        out.generation = state.generation;
+        out.error = createErr || "trigger_create_failed";
+        return out;
+      }
+
+      // s12b #4 & s13d #2 & s13e：建立觸發器後必須成功寫入 DIAG_RETRY_STATE（每次重新安排時遞增 generation）；若 setProperty 失敗，刪除剛建立的觸發器並回報錯誤
+      var uid = typeof createdTrig.getUniqueId === "function" ? String(createdTrig.getUniqueId() || "") : "";
+      var nextCount = state.count + 1;
+      var nextGeneration = (Number(state.generation) || 0) + 1;
+      var nextTriggerIds = uid ? state.triggerIds.concat([uid]) : state.triggerIds.slice();
+      var persistOk = false;
+      var persistErr = "";
+      if (props) {
+        try {
+          var nextStateObj = Object.assign({}, state, {
+            date: todayKey,
+            generation: nextGeneration,
+            count: nextCount,
+            notified: state.notified,
+            resolved: false,
+            triggerIds: nextTriggerIds,
+            unupdatedCodes: unupdatedCodes.slice()
+          });
+          props.setProperty("DIAG_RETRY_STATE", JSON.stringify(nextStateObj));
+          persistOk = true;
+        } catch (eS1) {
+          persistOk = false;
+          persistErr = String((eS1 && eS1.message) || eS1);
+        }
+      } else {
+        persistErr = "properties_unavailable";
+      }
+
+      if (!persistOk) {
+        if (uid) {
+          deleteDiagnosisRetryTriggersByIds_([uid]);
+        } else {
+          try { ScriptApp.deleteTrigger(createdTrig); } catch (eDelCreated) {}
+        }
+        out.scheduled = false;
+        out.count = state.count;
+        out.generation = state.generation;
+        out.triggerId = "";
+        out.error = "state_persist_failed: " + persistErr;
+        return out;
+      }
+
+      state.count = nextCount;
+      state.generation = nextGeneration;
+      state.triggerIds = nextTriggerIds;
+      out.scheduled = true;
+      out.count = state.count;
+      out.generation = state.generation;
+      out.triggerId = uid;
+      return out;
+    }
+
+    // 已重跑滿 2 次仍未更新或計算失敗：不再建立觸發器，準備寫入【通知】至每日情報
+    out.count = state.count;
+    out.generation = state.generation;
+    expectedGeneration = Number(state.generation) || 0;
+    if (!state.notified && !state.resolved) {
+      needSendNotify = true;
+      notifyItem = {
+        cat: "待查證",
+        code: "",
+        name: "",
+        title: "【通知】技術體檢部分個股資料未更新（已重試 2 次）",
+        summary: "今日（" + todayKey + "）技術體檢經 2 次延後 30 分鐘重試後，仍有以下代號尚未取得當日 K 棒或計算異常：" + unupdatedCodes.join("、") + "。系統已標示為「資料未更新」。",
+        value: "未更新 " + unupdatedCodes.length + " 檔",
+        url: "",
+        src: "系統排程監控",
+        level: "官方",
+        tc: "",
+        verify: true
+      };
+      out.notificationItem = notifyItem;
+      if (props) {
+        try {
+          var preNotifyStateObj = Object.assign({}, state, {
+            date: todayKey,
+            generation: expectedGeneration,
+            count: state.count,
+            notified: false,
+            resolved: false,
+            triggerIds: state.triggerIds.slice(),
+            unupdatedCodes: unupdatedCodes.slice()
+          });
+          props.setProperty("DIAG_RETRY_STATE", JSON.stringify(preNotifyStateObj));
+        } catch (ePre) {}
+      }
+    }
+  } finally {
+    if (retryLock && typeof retryLock.releaseLock === "function") {
+      try { retryLock.releaseLock(); } catch (eRel) {}
+    }
+  }
+
+  // s12b #4 & s13d #2 & s13e：在鎖外呼叫 writeIntelPart_，寫入成功後必須取得鎖（拿不到鎖不寫狀態並回報 lock_busy）、
+  // 重新讀取最新狀態後，必須確認日期相同、世代相同（generation）、而且尚未 resolved，才把 notified:true 合併進最新的物件（保留最新物件的所有欄位）
+  if (needSendNotify && notifyItem) {
+    var writeRes = null;
+    try {
+      writeRes = writeIntelPart_("通知", todayKey, "盤後", [notifyItem]);
+    } catch (eW) {
+      Logger.log("寫入技術體檢未更新通知失敗: " + eW.message);
+      writeRes = { ok: false, error: String((eW && eW.message) || eW) };
+    }
+    if (writeRes && writeRes.ok === true) {
+      var postLock = null;
+      try { postLock = LockService.getScriptLock(); } catch (eL2) {}
+      if (!postLock || typeof postLock.tryLock !== "function" || !postLock.tryLock(20000)) {
+        out.notified = false;
+        out.error = "lock_busy";
+        return out;
+      }
+      try {
+        if (!props) {
+          try { props = PropertiesService.getScriptProperties(); } catch (eP2) {}
+        }
+        if (!props) {
+          out.notified = false;
+          out.error = "state_persist_failed: properties_unavailable";
+          return out;
+        }
+        var latestRaw = props.getProperty("DIAG_RETRY_STATE");
+        var latestParsed = null;
+        if (latestRaw) {
+          try { latestParsed = JSON.parse(latestRaw); } catch (eLP) { latestParsed = null; }
+        }
+        if (!latestParsed || typeof latestParsed !== "object") {
+          out.notified = false;
+          out.skippedOverwrite = true;
+          out.skipOverwriteReason = "state_missing";
+          return out;
+        }
+        if (latestParsed.date !== todayKey) {
+          out.notified = false;
+          out.skippedOverwrite = true;
+          out.skipOverwriteReason = "date_mismatch";
+          return out;
+        }
+        var latestGen = Number(latestParsed.generation) || 0;
+        if (latestGen !== expectedGeneration) {
+          out.notified = false;
+          out.skippedOverwrite = true;
+          out.skipOverwriteReason = "generation_mismatch";
+          return out;
+        }
+        if (latestParsed.resolved === true) {
+          out.notified = false;
+          out.skippedOverwrite = true;
+          out.skipOverwriteReason = "already_resolved";
+          return out;
+        }
+
+        // 保留最新物件的所有欄位，僅將 notified: true 合併進最新物件（絕不用舊的 unupdatedCodes 重建）
+        var mergedPayload = Object.assign({}, latestParsed, {
+          notified: true
+        });
+        props.setProperty("DIAG_RETRY_STATE", JSON.stringify(mergedPayload));
+        var confirmRaw = props.getProperty("DIAG_RETRY_STATE");
+        var confirmParsed = confirmRaw ? JSON.parse(confirmRaw) : null;
+        if (
+          confirmParsed &&
+          confirmParsed.date === todayKey &&
+          (Number(confirmParsed.generation) || 0) === expectedGeneration &&
+          confirmParsed.resolved !== true &&
+          confirmParsed.notified === true
+        ) {
+          out.notified = true;
+          out.count = Number(confirmParsed.count) || state.count;
+          out.generation = Number(confirmParsed.generation) || expectedGeneration;
+        } else {
+          out.notified = false;
+          out.error = "state_confirm_failed";
+        }
+      } catch (eS2) {
+        out.notified = false;
+        out.error = "state_persist_failed: " + String((eS2 && eS2.message) || eS2);
+      } finally {
+        try { postLock.releaseLock(); } catch (eRel2) {}
+      }
+    } else {
+      out.notified = false;
+      out.notifyError = (writeRes && writeRes.error) ? String(writeRes.error) : "notify_write_failed";
+    }
+  }
+  return out;
+}
+
+/**
+ * 2-5 每日技術體檢排程主函式（每交易日 14:45 自動執行；休市日跳過，沿用 CONFIG.HOLIDAYS）
+ * - F-DIAG #3：手動執行（選單與 runDailyTechnicalDiagnosisManual）一律 forceRefresh: true
+ */
+function runDailyTechnicalDiagnosisManual(nowOverride) {
+  var dt = (nowOverride instanceof Date) ? nowOverride : null;
+  return runDailyTechnicalDiagnosis(true, dt, false);
+}
+
+function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTriggerUid) {
   var now = (nowOverride instanceof Date) ? nowOverride : new Date();
   if (isManual !== true && !isTradingDay_(now)) {
     Logger.log("今日為休市日，跳過每日技術體檢。");
@@ -9799,46 +11780,104 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride) {
   var targets = collectStage2TargetCodes_(ss);
   if (!targets.length) {
     Logger.log("無持股或啟用之觀察清單，略過技術體檢。");
-    return { ok: true, count: 0 };
+    return { ok: true, count: 0, freshCount: 0, staleCount: 0, noDataCount: 0 };
   }
 
+  var todayKey = Utilities.formatDate(now, "Asia/Taipei", "yyyy/MM/dd");
+  var hhmm = parseInt(Utilities.formatDate(now, "Asia/Taipei", "HHmm"), 10) || 0;
+  var prevDays = alertTradingDays_(alertShiftDays_(todayKey, -1), 1);
+  var prevTradingDay = prevDays.length ? prevDays[0] : "";
+  var isAfterClose = isTradingDay_(now) && hhmm >= 1330;
+  var quotesByCode = isAfterClose ? readIntradayQuotesForDiagnosis_(ss) : {};
+
   var allCodes = ["TSE000", "OTC000"].concat(targets.map(function(t) { return t.code; }));
-  var ohlcvRes = fetchOhlcvFor_(allCodes);
-  var tseBars = ohlcvRes.ohlcv["TSE000"] || [];
-  var otcBars = ohlcvRes.ohlcv["OTC000"] || [];
+  var ohlcvRes = fetchOhlcvFor_(allCodes, { forceRefresh: isManual === true, now: now });
+  var rawTseBars = ohlcvRes.ohlcv["TSE000"] || [];
+  var rawOtcBars = ohlcvRes.ohlcv["OTC000"] || [];
+
+  // D-a：大盤指數 (TSE000 / OTC000) 不做盤中補值；交易日 13:30 後若旺得富沒有今天的指數 K 棒，置為空陣列使 RS 一律標示「不可用」
+  var tseBars = rawTseBars;
+  var otcBars = rawOtcBars;
+  if (isAfterClose) {
+    var tseLastDate = rawTseBars.length ? String((rawTseBars[rawTseBars.length - 1] && rawTseBars[rawTseBars.length - 1][0]) || "").trim() : "";
+    var otcLastDate = rawOtcBars.length ? String((rawOtcBars[rawOtcBars.length - 1] && rawOtcBars[rawOtcBars.length - 1][0]) || "").trim() : "";
+    tseBars = tseLastDate === todayKey ? rawTseBars : [];
+    otcBars = otcLastDate === todayKey ? rawOtcBars : [];
+  }
+
   var stamp = Utilities.formatDate(now, "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
+  var rowsOut = [];
+  var freshCount = 0;
+  var staleCount = 0;
+  var noDataCount = 0;
+  var stalePreservedCodes = [];
+  var staleComputedCodes = [];
+  var noDataCodes = [];
+  var computeFailed = [];
+  var synthesizedCodes = [];
+  var unupdatedCodes = [];
+  var diagnosedItems = [];
+  var pendingUnupdatedRows = [];
+  var combinedFailed = [];
+  var allFetchOrComputeFailed = false;
+  var lastRunReasonText = "";
 
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(20000)) return { ok: false, error: "busy" };
   try {
     var existingRowByCode = {};
     var shExisting = ss.getSheetByName(DIAGNOSIS_SHEET_NAME);
-    if (shExisting && shExisting.getLastRow() >= 2) {
-      var oldVals = shExisting.getRange(2, 1, shExisting.getLastRow() - 1, DIAGNOSIS_HEADERS.length).getValues();
-      oldVals.forEach(function(r) {
-        var rawC = String(r[0] === undefined || r[0] === null ? "" : r[0]).replace(/^'/, "").trim();
-        var c = normalizeCode_(rawC);
-        if (c) existingRowByCode[c] = r.slice();
-      });
+    if (shExisting) {
+      ensureSheetHeaders_(shExisting, DIAGNOSIS_HEADERS);
+      if (shExisting.getLastRow() >= 2) {
+        var oldVals = shExisting.getRange(2, 1, shExisting.getLastRow() - 1, DIAGNOSIS_HEADERS.length).getValues();
+        oldVals.forEach(function(r) {
+          var rawC = String(r[0] === undefined || r[0] === null ? "" : r[0]).replace(/^'/, "").trim();
+          var c = normalizeCode_(rawC);
+          var origD = String(r[4] === undefined || r[4] === null ? "" : r[4]).replace(/^'/, "").trim();
+          if (c && /^\d{4}\/\d{2}\/\d{2}$/.test(origD)) existingRowByCode[c] = r.slice();
+        });
+      }
     }
 
-    var rowsOut = [];
-    var freshSuccessCount = 0;
-    var stalePreservedCodes = [];
-    var diagFailed = [];
-
     targets.forEach(function(t) {
-      var bars = ohlcvRes.ohlcv[t.code] || [];
+      var rawBars = ohlcvRes.ohlcv[t.code] || [];
+      var bars = rawBars;
+      var barSource = "旺得富日K";
+      // s13d #3：「當日資料」的定義全天一致，freshCount 只計算最新 K 棒日期等於今天的股票（13:30 之前也一樣）
+      var rawLastDate = rawBars.length ? String((rawBars[rawBars.length - 1] && rawBars[rawBars.length - 1][0]) || "").trim() : "";
+      var isFreshToday = (rawLastDate === todayKey);
+      if (isAfterClose) {
+        var syn = synthesizeTodayBar_(rawBars, quotesByCode[t.code], todayKey, { prevTradingDay: prevTradingDay, code: t.code });
+        bars = syn.bars;
+        barSource = syn.barSource;
+        isFreshToday = Boolean(syn.hasTodayBar);
+        if (syn.synthesized) {
+          synthesizedCodes.push(t.code);
+        } else if (!syn.hasTodayBar) {
+          unupdatedCodes.push(t.code);
+        }
+      }
+
       var d = null;
       var rowForSheet = null;
       var diagErr = "";
       if (bars.length) {
-        // R1-7 (s4 #4)：大盤指數失敗時不得以另一市場指數替代，直接傳入空陣列使 RS 標記為「不可用」
+        // R1-7 (s4 #4) & F-DIAG #5：大盤指數缺失或無當天資料時不得以另一市場指數或昨天資料替代，使 RS 標記為「不可用」
         var bench = t.market === "上櫃" ? otcBars : tseBars;
+        var metaWithSource = Object.assign({}, t, { barSource: barSource });
         try {
-          d = computeStockDiagnosis_(t.code, t, bars, bench, CONFIG.SIGNAL);
+          d = computeStockDiagnosis_(t.code, metaWithSource, bars, bench, CONFIG.SIGNAL);
           if (d) {
-            rowForSheet = diagnosisToSheetRow_(d, stamp);
+            if (isFreshToday) {
+              rowForSheet = diagnosisToSheetRow_(d, stamp);
+            } else {
+              // s12b #6：舊資料列要標示過期，不得算進當日成功 (freshCount)
+              var staleStamp = "資料過期（原資料日 " + (d.date || "未知") + "）";
+              d.barSource = "資料未更新";
+              d.updatedAt = staleStamp;
+              rowForSheet = diagnosisToSheetRow_(d, staleStamp);
+            }
           }
         } catch (eDiag) {
           d = null;
@@ -9846,60 +11885,173 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride) {
           diagErr = String((eDiag && eDiag.message) || eDiag);
         }
       }
-      // C8：無 K 棒、或 computeStockDiagnosis_ 回傳 null / 拋出例外時，一律視為單檔失敗：保留舊列並標示「資料過期」，其他股票照常處理
+      // C8 & s12b #6 & s13d #1：無 K 棒、或 computeStockDiagnosis_ 回傳 null / 拋出例外時，視為單檔失敗：
+      // 保留舊列並標示「資料過期」，且當日 K 棒已存在但計算失敗時亦必須納入重跑清單 (unupdatedCodes)，錯誤分類保留為「計算異常」
       if (!bars.length || !d || !rowForSheet) {
         if (bars.length && (!d || !rowForSheet)) {
-          diagFailed.push(t.code + "(" + (diagErr || "計算結果為空") + ")");
+          computeFailed.push(t.code + "(計算異常:" + (diagErr || "計算結果為空") + ")");
+        }
+        if (unupdatedCodes.indexOf(t.code) === -1) {
+          unupdatedCodes.push(t.code);
         }
         if (existingRowByCode[t.code]) {
           var staleRow = existingRowByCode[t.code].slice();
+          while (staleRow.length < DIAGNOSIS_HEADERS.length) staleRow.push("");
           var origDate = String(staleRow[4] || "").replace(/^'/, "").trim();
           staleRow[34] = intelStr_("資料過期（原資料日 " + (origDate || "未知") + "）", 40);
+          staleRow[35] = intelStr_("資料未更新", 20);
           rowsOut.push(staleRow);
           stalePreservedCodes.push(t.code);
+          staleCount++;
+        } else {
+          noDataCount++;
+          noDataCodes.push(t.code);
+          if (isAfterClose) {
+            var codeCell = /^\d+$/.test(t.code) ? ("'" + t.code) : intelStr_(t.code, 20);
+            var placeholderRow = new Array(DIAGNOSIS_HEADERS.length).fill("-");
+            placeholderRow[0] = codeCell;
+            placeholderRow[1] = intelStr_(t.name || "", 40);
+            placeholderRow[2] = intelStr_(t.scopeType || "觀察", 20);
+            placeholderRow[3] = intelStr_(t.market || "上市", 10);
+            placeholderRow[4] = "資料未更新";
+            placeholderRow[5] = "";
+            placeholderRow[7] = "";
+            placeholderRow[28] = "不可用";
+            placeholderRow[29] = "無";
+            placeholderRow[30] = "無";
+            placeholderRow[34] = intelStr_("資料過期（尚無歷史日K）", 40);
+            placeholderRow[35] = "資料未更新";
+            pendingUnupdatedRows.push(placeholderRow);
+          }
         }
         return;
       }
       rowsOut.push(rowForSheet);
-      freshSuccessCount++;
+      diagnosedItems.push(d);
+      if (isFreshToday) {
+        freshCount++;
+      } else {
+        staleCount++;
+        staleComputedCodes.push(t.code);
+      }
     });
 
-    var combinedFailed = (ohlcvRes.failed || []).concat(diagFailed);
+    combinedFailed = (ohlcvRes.failed || []).concat(computeFailed);
 
-    if (freshSuccessCount === 0) {
-      Logger.log("⚠️ 技術體檢全部目標皆抓取或計算失敗，保留原工作表不覆寫。");
-      return {
+    var stWriteRes = null;
+    if (freshCount === 0 && staleComputedCodes.length === 0) {
+      // 全部目標皆抓取失敗或計算異常：保留原工作表不覆寫，記錄 DIAG_LAST_RUN_STATUS，並於釋放鎖後繼續安排重跑與通知
+      allFetchOrComputeFailed = true;
+      var hasFetchFail = Array.isArray(ohlcvRes.failed) && ohlcvRes.failed.length > 0;
+      var hasCompFail = computeFailed.length > 0;
+      lastRunReasonText = (hasCompFail && !hasFetchFail)
+        ? "全部目標計算異常"
+        : (hasFetchFail && !hasCompFail ? "全部目標日K抓取失敗" : "全部目標日K抓取或計算失敗");
+      stWriteRes = writeDiagnosisLastRunStatus_({
         ok: false,
         error: "all_targets_failed",
-        count: 0,
-        stalePreservedCount: stalePreservedCodes.length,
-        failed: combinedFailed,
-        fetchedCount: ohlcvRes.fetchedCount
-      };
+        reason: lastRunReasonText,
+        failedAt: stamp,
+        date: todayKey
+      });
+      if (!stWriteRes || !stWriteRes.ok) {
+        Logger.log("⚠️ 寫入 DIAG_LAST_RUN_STATUS 失敗: " + ((stWriteRes && stWriteRes.error) || "status_write_failed"));
+      }
+      clearMobileCache_();
+      Logger.log("⚠️ 技術體檢全部目標皆抓取或計算失敗，保留原工作表不覆寫。");
+    } else {
+      if (pendingUnupdatedRows.length) {
+        pendingUnupdatedRows.forEach(function(pr) { rowsOut.push(pr); });
+      }
+      // C8：先把要寫入的全部資料 rowsOut 準備好，再一次清除並寫入（不先清再算）
+      var sh = alertGetSheet_(ss, DIAGNOSIS_SHEET_NAME, DIAGNOSIS_HEADERS);
+      sh.getRange("A:A").setNumberFormat("@");
+      if (sh.getLastRow() >= 2) {
+        sh.getRange(2, 1, sh.getLastRow() - 1, DIAGNOSIS_HEADERS.length).clearContent();
+      }
+      if (rowsOut.length) {
+        sh.getRange(2, 1, rowsOut.length, DIAGNOSIS_HEADERS.length).setValues(rowsOut);
+      }
+      if (freshCount > 0) {
+        stWriteRes = writeDiagnosisLastRunStatus_({
+          ok: true,
+          error: "",
+          reason: "",
+          updatedAt: stamp,
+          date: todayKey
+        });
+      } else {
+        lastRunReasonText = "尚未取得今日日K資料";
+        stWriteRes = writeDiagnosisLastRunStatus_({
+          ok: false,
+          error: "no_fresh_data",
+          reason: lastRunReasonText,
+          failedAt: stamp,
+          date: todayKey
+        });
+      }
+      if (!stWriteRes || !stWriteRes.ok) {
+        Logger.log("⚠️ 寫入 DIAG_LAST_RUN_STATUS 失敗: " + ((stWriteRes && stWriteRes.error) || "status_write_failed"));
+      }
+      clearMobileCache_();
+      Logger.log("✅ 技術體檢更新完成：當日成功 " + freshCount + " 檔，補值 " + synthesizedCodes.length + " 檔，舊資料/過期 " + staleCount + " 檔，無資料 " + noDataCount + " 檔，失敗 " + combinedFailed.length + " 檔");
     }
-
-    // C8：先把要寫入的全部資料 rowsOut 準備好，再一次清除並寫入（不先清再算）
-    var sh = alertGetSheet_(ss, DIAGNOSIS_SHEET_NAME, DIAGNOSIS_HEADERS);
-    sh.getRange("A:A").setNumberFormat("@");
-    if (sh.getLastRow() >= 2) {
-      sh.getRange(2, 1, sh.getLastRow() - 1, DIAGNOSIS_HEADERS.length).clearContent();
-    }
-    if (rowsOut.length) {
-      sh.getRange(2, 1, rowsOut.length, DIAGNOSIS_HEADERS.length).setValues(rowsOut);
-    }
-    clearMobileCache_();
-    Logger.log("✅ 技術體檢更新完成：成功 " + freshSuccessCount + " 檔，保留舊列 " + stalePreservedCodes.length + " 檔，失敗 " + combinedFailed.length + " 檔");
-    return {
-      ok: true,
-      count: freshSuccessCount,
-      totalRows: rowsOut.length,
-      stalePreservedCodes: stalePreservedCodes,
-      failed: combinedFailed,
-      fetchedCount: ohlcvRes.fetchedCount
-    };
+    var statusWriteErr = (!stWriteRes || !stWriteRes.ok) ? String((stWriteRes && stWriteRes.error) || "status_write_failed") : "";
   } finally {
     lock.releaseLock();
   }
+
+  // F-DIAG #4 & s12b #1 & s13d #1~#2：鎖釋放後，無論是否全部失敗，仍依未更新/計算失敗清單安排一次性重試觸發器或寫入【通知】
+  var retryInfo = { scheduled: false, count: 0, notified: false, notificationItem: null };
+  if (isAfterClose) {
+    retryInfo = handleDiagnosisRetryAndNotify_(unupdatedCodes, todayKey, isManual, isRetryRun, eventTriggerUid);
+  }
+
+  // F-DIAG #6 & s12b #3：發送前逐筆過濾資料日等於今天的項目；全部過期就不發
+  var todayDiagItems = filterTodayDiagnosisItems_(diagnosedItems, todayKey);
+  var telegramEligible = todayDiagItems.length > 0;
+  if (telegramEligible) {
+    try {
+      dispatchTelegramDiagnosisSummary_(todayDiagItems, todayKey);
+    } catch (eTg) {
+      var safeTgErr = typeof redactTelegramSecrets_ === "function"
+        ? redactTelegramSecrets_(String((eTg && eTg.message) || eTg))
+        : "telegram_diagnosis_failed";
+      Logger.log("發送 Telegram 體檢摘要異常: " + safeTgErr);
+    }
+  }
+
+  var isOk = freshCount > 0 && !allFetchOrComputeFailed;
+  var errCode = allFetchOrComputeFailed ? "all_targets_failed" : (freshCount === 0 ? "no_fresh_data" : "");
+
+  var resObj = {
+    ok: isOk,
+    count: freshCount,
+    freshCount: freshCount,
+    staleCount: staleCount,
+    noDataCount: noDataCount,
+    totalRows: allFetchOrComputeFailed ? 0 : rowsOut.length,
+    stalePreservedCount: stalePreservedCodes.length,
+    stalePreservedCodes: stalePreservedCodes,
+    staleComputedCodes: staleComputedCodes,
+    noDataCodes: noDataCodes,
+    synthesizedCodes: synthesizedCodes,
+    unupdatedCodes: unupdatedCodes,
+    retryScheduled: retryInfo.scheduled,
+    retryCount: retryInfo.count,
+    retryNotified: retryInfo.notified,
+    telegramEligible: telegramEligible,
+    telegramSentCount: telegramEligible ? todayDiagItems.length : 0,
+    todayKey: todayKey,
+    networkFailed: ohlcvRes.networkFailed || [],
+    emptyDataFailed: ohlcvRes.emptyDataFailed || [],
+    computeFailed: computeFailed,
+    failed: combinedFailed,
+    fetchedCount: ohlcvRes.fetchedCount
+  };
+  if (errCode) resObj.error = errCode;
+  if (statusWriteErr) resObj.statusWriteError = statusWriteErr;
+  return resObj;
 }
 
 /**
@@ -10927,8 +13079,11 @@ function syncOfficialIndustryToThemeSheet(aiProposals) {
 
     var existingRows = [];
     var sh = ss.getSheetByName(THEME_SHEET_NAME);
-    if (sh && sh.getLastRow() >= 1) {
-      existingRows = sh.getRange(1, 1, sh.getLastRow(), THEME_HEADERS.length).getValues();
+    if (sh) {
+      ensureSheetHeaders_(sh, THEME_HEADERS);
+      if (sh.getLastRow() >= 1) {
+        existingRows = sh.getRange(1, 1, sh.getLastRow(), THEME_HEADERS.length).getValues();
+      }
     }
 
     var officialMap = parseOfficialCompanyBasic_(twseJson, tpexJson);
@@ -10962,8 +13117,11 @@ function suggestConceptThemes(proposals) {
     var targets = collectStage2TargetCodes_(ss);
     var existingRows = [];
     var sh = ss.getSheetByName(THEME_SHEET_NAME);
-    if (sh && sh.getLastRow() >= 1) {
-      existingRows = sh.getRange(1, 1, sh.getLastRow(), THEME_HEADERS.length).getValues();
+    if (sh) {
+      ensureSheetHeaders_(sh, THEME_HEADERS);
+      if (sh.getLastRow() >= 1) {
+        existingRows = sh.getRange(1, 1, sh.getLastRow(), THEME_HEADERS.length).getValues();
+      }
     }
     var todayKey = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd");
     var mergedRows = mergeThemeMappingRows_(existingRows, targets, {}, proposals || [], todayKey);
@@ -11628,8 +13786,11 @@ function collectRawNews(isManual, nowOverride, scheduledSessionOverride) {
 
     var existingRows = [];
     var sh = ss.getSheetByName(RAW_NEWS_SHEET_NAME);
-    if (sh && sh.getLastRow() >= 1) {
-      existingRows = sh.getRange(1, 1, sh.getLastRow(), RAW_NEWS_HEADERS.length).getValues();
+    if (sh) {
+      ensureSheetHeaders_(sh, RAW_NEWS_HEADERS);
+      if (sh.getLastRow() >= 1) {
+        existingRows = sh.getRange(1, 1, sh.getLastRow(), RAW_NEWS_HEADERS.length).getValues();
+      }
     }
 
     var completedStamp = getActualCompletedStamp();
@@ -11780,5 +13941,1679 @@ function getStage3AiContext_(recentDays, withFollowup, statusOnly) {
     signalFollowup: followup
   };
 }
+
+/* =====================================================================
+ * ★ 階段 T (s14b D-T1 ~ D-T7)：Telegram 每日摘要（佇列 + 單一處理者架構） ★
+ * ===================================================================== */
+
+var TG_QUEUE_SHEET_NAME = "TG佇列";
+var TG_QUEUE_HEADERS = ["id", "日期", "事件鍵", "序號", "內容", "內容雜湊", "狀態", "notBefore", "嘗試次數", "message_id", "更新時間"];
+var TG_ENABLED_PROP = "TELEGRAM_ENABLED";
+var TG_QUEUE_PENDING_PROP = "TG_QUEUE_PENDING";
+var TG_TOPIC_PROP_PREFIX = "TG_TOPIC_";
+var TG_DIAG_SNAPSHOT_PROP = "TG_DIAG_SNAPSHOT";
+var TG_KEEP_DAYS = 14;
+var TG_MAX_MSG_LEN = 4096;
+var TG_MAX_BLOCK_LEN = 3500;
+var TG_QUEUE_TIME_BUDGET_MS = 20000;
+var TG_QUEUE_MAX_ITEMS_PER_RUN = 10;
+
+/**
+ * 階段 T (D-T2)：初始化並隱藏「TG佇列」工作表（屬上線閘門動作，僅在獲授權上線或手動初始化時執行）
+ */
+function setupTelegramQueueSheet() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var existed = Boolean(ss && ss.getSheetByName(TG_QUEUE_SHEET_NAME));
+  var sh = alertGetSheet_(ss, TG_QUEUE_SHEET_NAME, TG_QUEUE_HEADERS);
+  sh.getRange("A:K").setNumberFormat("@");
+  if (typeof sh.hideSheet === "function") {
+    try { sh.hideSheet(); } catch (eHide) {}
+  }
+  return { ok: true, created: !existed, sheetName: TG_QUEUE_SHEET_NAME, hidden: true };
+}
+
+/**
+ * 階段 T (D-T8)：讀取 Telegram 總開關（TELEGRAM_ENABLED 必須嚴格為 "Y"）與指令碼屬性（TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID）
+ * - TELEGRAM_ENABLED 未設定或非 "Y" 時回傳 { enabled: false, reason: "telegram_disabled" }
+ * - 任一憑證缺失、空白或讀取失敗時回傳 { enabled: false, reason: "telegram_not_configured" }，絕不拋錯
+ */
+function getTelegramConfig_() {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    if (!props) return { enabled: false, reason: "properties_unavailable", token: "", chatId: "" };
+    var enabledSwitch = String(props.getProperty(TG_ENABLED_PROP) || "").trim();
+    if (enabledSwitch !== "Y") {
+      return { enabled: false, reason: "telegram_disabled", token: "", chatId: "" };
+    }
+    var token = String(props.getProperty("TELEGRAM_BOT_TOKEN") || "").trim();
+    var chatId = String(props.getProperty("TELEGRAM_CHAT_ID") || "").trim();
+    if (!token || !chatId) {
+      return { enabled: false, reason: "telegram_not_configured", token: "", chatId: "" };
+    }
+    return { enabled: true, reason: "", token: token, chatId: chatId };
+  } catch (eCfg) {
+    return { enabled: false, reason: "properties_error", token: "", chatId: "" };
+  }
+}
+
+/**
+ * 階段 T (D-T6)：遮罩字串中之敏感憑證（TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID、群組 ID、其他權杖與 bot URL）
+ * - 確保日誌、錯誤訊息與 Web App run 回應絕不洩漏 token 或群組 ID
+ */
+function redactTelegramSecrets_(text) {
+  var s = String(text === undefined || text === null ? "" : text);
+  if (!s) return "";
+  s = s.replace(/https?:\/\/api\.telegram\.org\/bot[^/\s"'<>]+/gi, "https://api.telegram.org/bot[REDACTED]");
+  s = s.replace(/\bbot\d{5,}:[A-Za-z0-9_-]{10,}/g, "bot[REDACTED]");
+  s = s.replace(/chat_id=[^&\s"'<>]+/gi, "chat_id=[REDACTED]");
+  // D-T6：透過 run 取得 logs 時，一律遮罩超級群組探索紀錄與負數群組 ID
+  s = s.replace(/超級群組：[^\r\n]*/g, "超級群組：[REDACTED]");
+  s = s.replace(/-100\d{6,}/g, "[REDACTED]");
+  try {
+    var props = PropertiesService.getScriptProperties();
+    if (props) {
+      var secretKeys = ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "WEBAPP_TOKEN", "INTEL_TOKEN", "AI_SUMMARY_TOKEN", "FINMIND_TOKEN"];
+      for (var i = 0; i < secretKeys.length; i++) {
+        var val = "";
+        try { val = String(props.getProperty(secretKeys[i]) || "").trim(); } catch (eK) { val = ""; }
+        if (val && val.length >= 4) {
+          s = s.split(val).join("[REDACTED]");
+          var encVal = encodeURIComponent(val);
+          if (encVal && encVal !== val) {
+            s = s.split(encVal).join("[REDACTED]");
+          }
+        }
+      }
+    }
+  } catch (eP) {}
+  return s;
+}
+
+/**
+ * 階段 T (D-T6)：遞迴遮罩字串、數字、物件的鍵；超過深度上限的部分直接以 "[redacted]" 取代
+ */
+function redactSensitiveObject_(val, depth) {
+  var d = typeof depth === "number" ? depth : 0;
+  var MAX_DEPTH = 5;
+  if (val === null || val === undefined) return val;
+  if (d > MAX_DEPTH) return "[redacted]";
+  if (typeof val === "string") return redactTelegramSecrets_(val);
+  if (typeof val === "number") {
+    if (!isFinite(val)) return val;
+    var numStr = String(val);
+    if (val <= -100000 || redactTelegramSecrets_(numStr) !== numStr) {
+      return "[redacted]";
+    }
+    return val;
+  }
+  if (typeof val !== "object") return val;
+  if (val instanceof Date) return val;
+  if (Array.isArray(val)) {
+    return val.map(function(item) { return redactSensitiveObject_(item, d + 1); });
+  }
+  var out = {};
+  var sensitiveKeyRe = /token|secret|chat_?id|authorization|password|credential/i;
+  Object.keys(val).forEach(function(k) {
+    var safeKey = redactTelegramSecrets_(String(k));
+    var childVal = val[k];
+    if (sensitiveKeyRe.test(String(k)) && (typeof childVal === "number" || (typeof childVal === "string" && childVal.trim().length > 0))) {
+      out[safeKey] = "[redacted]";
+    } else {
+      out[safeKey] = redactSensitiveObject_(childVal, d + 1);
+    }
+  });
+  return out;
+}
+
+/**
+ * 階段 T 純函式：HTML 跳脫（所有外部文字：股名、新聞標題、摘要、來源名稱、原因文字、通知內容一律跳脫 & < > " '）
+ */
+function tgEscapeHtml_(raw) {
+  var s = String(raw === undefined || raw === null ? "" : raw);
+  s = s.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * 階段 T 純函式：產生安全之 HTML 連結（僅接受驗證通過之 https 連結；否則僅輸出跳脫後之純文字）
+ */
+function tgSafeHttpsLink_(rawUrl, labelText) {
+  var safeLabel = tgEscapeHtml_(labelText || "來源連結");
+  var u = String(rawUrl === undefined || rawUrl === null ? "" : rawUrl).replace(/^'/, "").trim();
+  if (!u) return safeLabel;
+  var norm = typeof validateAndNormalizeHttpsUrl_ === "function"
+    ? validateAndNormalizeHttpsUrl_(u)
+    : (/^https:\/\/[a-z0-9.-]+\.[a-z]{2,}(\/|$)/i.test(u) ? u : "");
+  if (!norm || !/^https:\/\//i.test(norm)) return safeLabel;
+  return '<a href="' + tgEscapeHtml_(norm) + '">' + safeLabel + '</a>';
+}
+
+/**
+ * 階段 T 純函式：將日期轉為每日 Topic 名稱，如「2026/12/02（三）」（時區 Asia/Taipei）
+ */
+function formatTelegramTopicTitle_(dateKeyOrDate) {
+  var dKey = "";
+  if (dateKeyOrDate instanceof Date) {
+    dKey = Utilities.formatDate(dateKeyOrDate, "Asia/Taipei", "yyyy/MM/dd");
+  } else {
+    var m = String(dateKeyOrDate || "").trim().match(/^(\d{4})[\/.-](\d{1,2})[\/.-](\d{1,2})/);
+    if (m) {
+      dKey = m[1] + "/" + ("0" + m[2]).slice(-2) + "/" + ("0" + m[3]).slice(-2);
+    } else if (/^\d{8}$/.test(String(dateKeyOrDate || "").trim())) {
+      var s8 = String(dateKeyOrDate).trim();
+      dKey = s8.slice(0, 4) + "/" + s8.slice(4, 6) + "/" + s8.slice(6, 8);
+    } else {
+      dKey = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd");
+    }
+  }
+  var parts = dKey.split("/");
+  var dtUtc = new Date(Date.UTC(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10), 4, 0, 0));
+  var weekdays = ["日", "一", "二", "三", "四", "五", "六"];
+  var w = weekdays[dtUtc.getUTCDay()] || "";
+  return dKey + "（" + w + "）";
+}
+
+function normalizeTelegramYmd_(dateKeyOrDate) {
+  var title = formatTelegramTopicTitle_(dateKeyOrDate);
+  return title.slice(0, 10).replace(/\//g, "");
+}
+
+function normalizeTelegramDateSlash_(dateKeyOrDate) {
+  return formatTelegramTopicTitle_(dateKeyOrDate).slice(0, 10);
+}
+
+/**
+ * 階段 T 純函式：計算訊息內容雜湊（供同日同事件冪等比對）
+ */
+function computeTelegramHash_(text) {
+  var s = String(text === undefined || text === null ? "" : text);
+  if (typeof Utilities !== "undefined" && Utilities && typeof Utilities.computeDigest === "function" && Utilities.DigestAlgorithm) {
+    try {
+      var digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s);
+      if (Array.isArray(digest) && digest.length > 0) {
+        return digest.map(function(b) {
+          var v = (b < 0 ? b + 256 : b).toString(16);
+          return v.length === 1 ? "0" + v : v;
+        }).join("");
+      }
+    } catch (eD) {}
+  }
+  var h1 = 0x811c9dc5;
+  var h2 = 0x01000193;
+  for (var i = 0; i < s.length; i++) {
+    var c = s.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= (c + i);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return ("00000000" + h1.toString(16)).slice(-8) + ("00000000" + h2.toString(16)).slice(-8) + "_" + s.length;
+}
+
+/**
+ * 階段 T (D-T5) 純函式：正規化單一區塊
+ * - 若單一區塊 <= 3,500 字，保留該區塊完整 HTML（每個區塊生成時標籤與實體皆完整）
+ * - 若單一區塊超過 3,500 字，先去除所有 HTML 標籤並還原純文字，將純文字安全截短（不拆開 surrogate pair）後再重新做 tgEscapeHtml_（不留任何標籤，且實體字元絕不被拆開）
+ */
+function normalizeSingleTelegramBlock_(blockHtml, maxBlockLen) {
+  var limit = (typeof maxBlockLen === "number" && maxBlockLen > 0) ? maxBlockLen : TG_MAX_BLOCK_LEN;
+  var s = String(blockHtml === undefined || blockHtml === null ? "" : blockHtml).trim();
+  if (!s) return "";
+  if (s.length <= limit) return s;
+
+  // 還原為純文字（移除所有 HTML 標籤並將標準實體還原為單一字元，避免截斷在實體中間）
+  var plain = s
+    .replace(/<[^>]*>/g, "")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+
+  var targetPlainLen = Math.min(plain.length, Math.max(10, limit - 10));
+  while (targetPlainLen > 0) {
+    var cut = targetPlainLen;
+    var prevCode = plain.charCodeAt(cut - 1);
+    if (prevCode >= 0xD800 && prevCode <= 0xDBFF) {
+      cut--;
+    }
+    var subPlain = plain.slice(0, cut);
+    var escaped = tgEscapeHtml_(subPlain) + "...";
+    if (escaped.length <= limit) {
+      return escaped;
+    }
+    var excess = escaped.length - limit;
+    targetPlainLen = cut - Math.max(1, Math.ceil(excess / 2));
+  }
+  return "...";
+}
+
+/**
+ * 階段 T (D-T5) 純函式：只在區塊之間切分訊息（每則 <= 4,096 字元）
+ * @param {string} headerTitle - 標題純文字（可空）
+ * @param {Array<string>|string} blocksOrText - 區塊陣列（或以 \n\n 分隔之區塊字串）
+ * @param {number} [maxLen] - 單則上限（預設 4096）
+ */
+function splitTelegramBlocksToChunks_(headerTitle, blocksOrText, maxLen) {
+  var limit = (typeof maxLen === "number" && maxLen > 0) ? maxLen : TG_MAX_MSG_LEN;
+  var blockLimit = Math.min(TG_MAX_BLOCK_LEN, Math.max(100, limit - 300));
+  var rawBlocks = [];
+  if (Array.isArray(blocksOrText)) {
+    rawBlocks = blocksOrText;
+  } else {
+    var str = String(blocksOrText === undefined || blocksOrText === null ? "" : blocksOrText).trim();
+    if (str) rawBlocks = str.split(/\n\n+/);
+  }
+
+  var safeTitle = String(headerTitle === undefined || headerTitle === null ? "" : headerTitle).trim();
+  if (safeTitle.length > 200) safeTitle = safeTitle.slice(0, 200) + "...";
+  var headerBlock = safeTitle ? ("<b>" + tgEscapeHtml_(safeTitle) + "</b>") : "";
+
+  var normBlocks = [];
+  for (var i = 0; i < rawBlocks.length; i++) {
+    var nb = normalizeSingleTelegramBlock_(rawBlocks[i], blockLimit);
+    if (nb) normBlocks.push(nb);
+  }
+  if (!normBlocks.length) return [];
+
+  var chunks = [];
+  var current = headerBlock ? (headerBlock + "\n\n" + normBlocks[0]) : normBlocks[0];
+  if (current.length > limit && headerBlock) {
+    chunks.push(headerBlock);
+    current = normBlocks[0];
+  }
+
+  for (var bi = 1; bi < normBlocks.length; bi++) {
+    var blk = normBlocks[bi];
+    var candidate = current ? (current + "\n\n" + blk) : blk;
+    if (candidate.length <= limit) {
+      current = candidate;
+    } else {
+      if (current) chunks.push(current);
+      current = blk;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+/**
+ * 相容包裝：供直接傳入單一字串或區塊陣列切分使用（內部一律走 D-T5 區塊切分）
+ */
+function splitTelegramHtmlMessage_(blocksOrHtml, maxLen) {
+  return splitTelegramBlocksToChunks_("", blocksOrHtml, maxLen);
+}
+
+/**
+ * 階段 T (D-T4 & D-T6)：單次 Telegram API 呼叫（不在同一次執行內 sleep 等待 429；只回傳安全欄位 ok / message_id / thread_id / error_code / retry_after / description）
+ */
+function telegramApiCallWithRetry_(token, method, payloadObj) {
+  var url = "https://api.telegram.org/bot" + token + "/" + method;
+  var resp = null;
+  try {
+    resp = UrlFetchApp.fetch(url, {
+      method: "post",
+      contentType: "application/json",
+      payload: JSON.stringify(payloadObj || {}),
+      muteHttpExceptions: true,
+      followRedirects: false
+    });
+  } catch (eNet) {
+    var safeNetErr = redactTelegramSecrets_(String((eNet && eNet.message) || eNet));
+    Logger.log("⚠️ Telegram API (" + method + ") 網路請求異常: " + safeNetErr);
+    return {
+      ok: false,
+      message_id: null,
+      thread_id: null,
+      error_code: 0,
+      retry_after: null,
+      description: safeNetErr || "network_error",
+      unknownRemoteState: true
+    };
+  }
+
+  var code = 0;
+  var text = "";
+  try { code = Number(resp.getResponseCode()) || 0; } catch (eC) { code = 0; }
+  try { text = String(resp.getContentText() || ""); } catch (eT) { text = ""; }
+
+  var parsed = null;
+  try { parsed = text ? JSON.parse(text) : null; } catch (eJ) { parsed = null; }
+
+  // 非 JSON 或 5xx 伺服器逾時/閘道異常屬於遠端結果不明 (unknownRemoteState)
+  if (!parsed || typeof parsed !== "object") {
+    return {
+      ok: false,
+      message_id: null,
+      thread_id: null,
+      error_code: code || 0,
+      retry_after: null,
+      description: "invalid_json_response",
+      unknownRemoteState: true
+    };
+  }
+
+  if (code === 200 && parsed.ok === true) {
+    var resObj = parsed.result || {};
+    var msgId = typeof resObj.message_id === "number" ? resObj.message_id : null;
+    var tid = typeof resObj.message_thread_id === "number" ? resObj.message_thread_id : null;
+    return {
+      ok: true,
+      message_id: msgId,
+      thread_id: tid,
+      error_code: 200,
+      retry_after: null,
+      description: "",
+      unknownRemoteState: false
+    };
+  }
+
+  var errCode = Number(parsed.error_code) || code || 400;
+  var rawRetry = parsed.parameters && parsed.parameters.retry_after;
+  var retrySec = (typeof rawRetry === "number" && isFinite(rawRetry) && rawRetry > 0) ? Math.ceil(rawRetry) : null;
+  var safeDesc = redactTelegramSecrets_(String(parsed.description || ("http_" + errCode)));
+  var isUnknown5xx = errCode >= 500;
+
+  return {
+    ok: false,
+    message_id: null,
+    thread_id: null,
+    error_code: errCode,
+    retry_after: errCode === 429 ? (retrySec || 5) : null,
+    description: safeDesc,
+    unknownRemoteState: isUnknown5xx
+  };
+}
+
+/**
+ * 階段 T：清理超過 14 天的 TG_TOPIC_<yyyyMMdd> 指令碼屬性
+ */
+function cleanupOldTelegramProperties_(props, anchorYmd) {
+  if (!props || typeof props.getProperties !== "function") return 0;
+  var curYmd = String(anchorYmd || "").trim();
+  if (!/^\d{8}$/.test(curYmd)) return 0;
+  var y = parseInt(curYmd.slice(0, 4), 10);
+  var m = parseInt(curYmd.slice(4, 6), 10);
+  var d = parseInt(curYmd.slice(6, 8), 10);
+  var anchorMs = Date.UTC(y, m - 1, d, 4, 0, 0);
+  var cutoffDt = new Date(anchorMs - (TG_KEEP_DAYS - 1) * 86400000);
+  var cutoffYmd = Utilities.formatDate(cutoffDt, "Asia/Taipei", "yyyyMMdd");
+
+  var allProps = {};
+  try { allProps = props.getProperties() || {}; } catch (eAll) { return 0; }
+  var deleted = 0;
+  Object.keys(allProps).forEach(function(k) {
+    var mKey = k.match(/^(?:TG_TOPIC_|TG_SENT_)(\d{8})$/);
+    if (mKey && mKey[1] < cutoffYmd) {
+      try {
+        props.deleteProperty(k);
+        deleted++;
+      } catch (eDel) {}
+    }
+  });
+  return deleted;
+}
+
+/**
+ * 階段 T (D-T3 & D-T4)：在單一處理者已持有鎖的情況下解析或建立當日 Topic（不另外取巢狀鎖）
+ * - 建立前先寫入 TG_TOPIC_<ymd>=creating
+ * - 結果不明時改寫為 unknown，當天不再建立新 topic，該日訊息改送到群組一般主題（不帶 thread_id），標題前加註「（主題建立結果不明）」
+ */
+function resolveDailyTopicInLock_(cfg, props, dateKeyOrDate) {
+  var ymd = normalizeTelegramYmd_(dateKeyOrDate);
+  var propKey = TG_TOPIC_PROP_PREFIX + ymd;
+  var topicName = formatTelegramTopicTitle_(dateKeyOrDate);
+
+  if (!props) {
+    return { ok: false, error: "properties_unavailable" };
+  }
+
+  var existing = "";
+  try { existing = String(props.getProperty(propKey) || "").trim(); } catch (eR) {
+    return { ok: false, error: "topic_prop_read_failed" };
+  }
+
+  if (/^\d+$/.test(existing) && parseInt(existing, 10) > 0) {
+    return { ok: true, threadId: parseInt(existing, 10), topicUnknown: false, created: false, topicName: topicName };
+  }
+
+  // 若前次已在 creating 中斷或已標為 unknown，當天不再重建 topic，改送一般主題並加註「（主題建立結果不明）」
+  if (existing === "unknown" || existing === "creating") {
+    if (existing === "creating") {
+      try { props.setProperty(propKey, "unknown"); } catch (eU0) {}
+    }
+    return { ok: true, threadId: null, topicUnknown: true, created: false, topicName: topicName };
+  }
+
+  // 建立前先持久化寫入 creating（若寫入失敗則不發起外部請求，避免重複建立）
+  try {
+    props.setProperty(propKey, "creating");
+    cleanupOldTelegramProperties_(props, ymd);
+  } catch (ePreSet) {
+    return { ok: false, error: "topic_state_write_failed" };
+  }
+
+  var apiRes = telegramApiCallWithRetry_(cfg.token, "createForumTopic", {
+    chat_id: cfg.chatId,
+    name: topicName
+  });
+
+  if (apiRes.ok && apiRes.thread_id) {
+    try {
+      props.setProperty(propKey, String(apiRes.thread_id));
+      return { ok: true, threadId: apiRes.thread_id, topicUnknown: false, created: true, topicName: topicName };
+    } catch (ePostSet) {
+      // Topic 已在遠端建立但寫入 thread_id 失敗 -> 視為結果不明/不再重建，當天後續不重複建
+      try { props.setProperty(propKey, "unknown"); } catch (eU1) {}
+      return { ok: true, threadId: apiRes.thread_id, topicUnknown: true, created: true, topicName: topicName, transitionedUnknown: true };
+    }
+  }
+
+  if (apiRes.unknownRemoteState) {
+    try { props.setProperty(propKey, "unknown"); } catch (eU2) {}
+    return {
+      ok: true,
+      threadId: null,
+      topicUnknown: true,
+      created: false,
+      topicName: topicName,
+      transitionedUnknown: true
+    };
+  }
+
+  // 明確失敗（429 或其他 4xx，遠端並未建立 topic）：清除 creating 標記
+  try { props.deleteProperty(propKey); } catch (eDel) {}
+  return {
+    ok: false,
+    error_code: apiRes.error_code,
+    retry_after: apiRes.retry_after,
+    error: apiRes.description || ("http_" + apiRes.error_code)
+  };
+}
+
+/**
+ * 相容包裝：獨立呼叫 ensureDailyTopic_ 時以單一鎖包覆 resolveDailyTopicInLock_
+ */
+function ensureDailyTopic_(dateKeyOrDate) {
+  var cfg = getTelegramConfig_();
+  if (!cfg.enabled) {
+    Logger.log("Telegram 未啟用或未設定 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID，靜默略過。");
+    return { ok: false, skipped: true, reason: cfg.reason || "telegram_not_configured" };
+  }
+  var lock = null;
+  try { lock = LockService.getScriptLock(); } catch (eL) {}
+  if (!lock || typeof lock.tryLock !== "function" || !lock.tryLock(5000)) {
+    return { ok: false, error: "topic_lock_busy" };
+  }
+  try {
+    var props = PropertiesService.getScriptProperties();
+    return resolveDailyTopicInLock_(cfg, props, dateKeyOrDate);
+  } finally {
+    try { lock.releaseLock(); } catch (eRel) {}
+  }
+}
+
+/**
+ * 階段 T (D-T1, D-T2, D-T5 & D-T8)：將事件訊息切分後放進隱藏工作表「TG佇列」（不直接呼叫 Telegram API）
+ * - D-T8：TELEGRAM_ENABLED 必須為 "Y"，否則直接略過不碰 TG佇列；工作表不存在時亦靜默略過不拋錯
+ * - 欄位：id、日期、事件鍵、序號、內容（已組好的 HTML）、內容雜湊、狀態（pending／sending／sent／unknown／failed）、notBefore、嘗試次數、message_id、更新時間
+ * - 只保留 14 天
+ * - 同日同事件同雜湊若已存在（pending/sending/sent/unknown）則不重複入列；同日同事件若內容有變，標題加「（更新）」並替換尚未發送之舊 pending 列
+ */
+function enqueueTelegramEvent_(eventKey, headerTitle, blocksOrHtml, dateKeyOrDate) {
+  var cfg = getTelegramConfig_();
+  if (!cfg.enabled) {
+    // D-T6 & D-T8：未啟用或未設定屬性時，日誌不記錄 eventKey 的原文，且直接略過不碰 TG佇列
+    Logger.log("Telegram 未啟用或未設定 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID，靜默略過。");
+    return {
+      ok: false,
+      skipped: true,
+      reason: cfg.reason || "telegram_not_configured",
+      enqueuedCount: 0,
+      enqueuedChunks: 0
+    };
+  }
+
+  var rawBlocks = Array.isArray(blocksOrHtml)
+    ? blocksOrHtml.map(function(b) { return String(b === undefined || b === null ? "" : b).trim(); }).filter(Boolean)
+    : (String(blocksOrHtml === undefined || blocksOrHtml === null ? "" : blocksOrHtml).trim()
+        ? String(blocksOrHtml).trim().split(/\n\n+/)
+        : []);
+  if (!rawBlocks.length) {
+    return { ok: false, skipped: true, reason: "empty_content", enqueuedChunks: 0 };
+  }
+
+  var evKey = String(eventKey || "default").trim().replace(/[\r\n\t]/g, "").slice(0, 80);
+  var baseTitle = String(headerTitle || "系統摘要").trim();
+  var dateStr = normalizeTelegramDateSlash_(dateKeyOrDate);
+  var ymd = dateStr.replace(/\//g, "");
+  var canonicalText = baseTitle + "\n" + rawBlocks.join("\n\n");
+  var eventHash = computeTelegramHash_(canonicalText);
+
+  var lock = null;
+  try { lock = LockService.getScriptLock(); } catch (eL) {}
+  if (!lock || typeof lock.tryLock !== "function" || !lock.tryLock(20000)) {
+    return { ok: false, skipped: false, error: "queue_lock_busy", enqueuedChunks: 0 };
+  }
+
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sh = ss ? ss.getSheetByName(TG_QUEUE_SHEET_NAME) : null;
+    if (!sh) {
+      // D-T2：建立工作表屬於上線動作；若工作表尚未建立則不自動建表
+      Logger.log("⚠️ TG佇列 工作表尚未建立，略過入列。");
+      return { ok: false, skipped: true, reason: "queue_sheet_missing", enqueuedChunks: 0 };
+    }
+    ensureSheetHeaders_(sh, TG_QUEUE_HEADERS);
+
+    var unq = function(v) {
+      var s = String(v === undefined || v === null ? "" : v);
+      return s.charAt(0) === "'" ? s.substring(1) : s;
+    };
+    var fmtDateCell = function(v) {
+      if (v instanceof Date) return Utilities.formatDate(v, "Asia/Taipei", "yyyy/MM/dd");
+      return unq(v).trim();
+    };
+
+    var cutoffDateStr = alertShiftDays_(dateStr, -(TG_KEEP_DAYS - 1));
+    var existingRows = [];
+    if (sh.getLastRow() >= 2) {
+      var rawVals = sh.getRange(2, 1, sh.getLastRow() - 1, TG_QUEUE_HEADERS.length).getValues();
+      for (var ri = 0; ri < rawVals.length; ri++) {
+        var r = rawVals[ri];
+        var rDate = fmtDateCell(r[1]);
+        if (rDate && rDate < cutoffDateStr) continue; // 只保留 14 天
+        r[1] = rDate;
+        existingRows.push(r);
+      }
+    }
+
+    // 檢查同日同事件既有列
+    var sameEventRows = existingRows.filter(function(r) {
+      return fmtDateCell(r[1]) === dateStr && unq(r[2]).trim() === evKey;
+    });
+    var hasSameHashActive = sameEventRows.some(function(r) {
+      var rHash = unq(r[5]).trim();
+      var rSt = unq(r[6]).trim();
+      return rHash === eventHash && (rSt === "pending" || rSt === "sending" || rSt === "sent" || rSt === "unknown");
+    });
+    if (hasSameHashActive) {
+      return {
+        ok: true,
+        skipped: true,
+        reason: "idempotent_duplicate",
+        hash: eventHash,
+        enqueuedChunks: 0
+      };
+    }
+
+    // 若同日同事件已有 sent / sending / unknown 的舊雜湊列，代表本次為內容變更重跑，標題加「（更新）」
+    var hasPriorDeliveredOrInFlight = sameEventRows.some(function(r) {
+      var rSt = unq(r[6]).trim();
+      return rSt === "sent" || rSt === "sending" || rSt === "unknown";
+    });
+    var isUpdated = hasPriorDeliveredOrInFlight;
+    var effectiveTitle = (isUpdated && baseTitle.indexOf("（更新）") === -1)
+      ? (baseTitle + "（更新）")
+      : baseTitle;
+
+    var chunks = splitTelegramBlocksToChunks_(effectiveTitle, rawBlocks, TG_MAX_MSG_LEN);
+    if (!chunks.length) {
+      return { ok: false, skipped: true, reason: "empty_chunks", enqueuedChunks: 0 };
+    }
+
+    // 移除同日同事件尚未送出的舊 pending 列，保留其他事件與已送出/結果不明列
+    var keptRows = existingRows.filter(function(r) {
+      var isSameEv = fmtDateCell(r[1]) === dateStr && unq(r[2]).trim() === evKey;
+      if (!isSameEv) return true;
+      var rSt = unq(r[6]).trim();
+      return rSt !== "pending";
+    });
+
+    var nowStamp = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
+    var newRows = chunks.map(function(chunkHtml, idx) {
+      var seq = idx + 1;
+      var rowId = ymd + "_" + evKey + "_" + eventHash.slice(0, 8) + "_" + seq;
+      return [
+        intelStr_(rowId, 120),
+        dateStr,
+        intelStr_(evKey, 80),
+        String(seq),
+        chunkHtml,
+        eventHash,
+        "pending",
+        "",
+        "0",
+        "",
+        nowStamp
+      ];
+    });
+
+    var allRows = keptRows.concat(newRows);
+    sh.getRange("A:K").setNumberFormat("@");
+    if (sh.getLastRow() >= 2) {
+      sh.getRange(2, 1, sh.getLastRow() - 1, TG_QUEUE_HEADERS.length).clearContent();
+    }
+    if (allRows.length) {
+      sh.getRange(2, 1, allRows.length, TG_QUEUE_HEADERS.length).setValues(allRows);
+    }
+
+    var props = PropertiesService.getScriptProperties();
+    if (!props) {
+      return { ok: false, skipped: false, error: "properties_unavailable", enqueuedChunks: 0 };
+    }
+    props.setProperty(TG_QUEUE_PENDING_PROP, "1");
+
+    return {
+      ok: true,
+      skipped: false,
+      enqueued: true,
+      updated: isUpdated,
+      hash: eventHash,
+      enqueuedCount: chunks.length,
+      enqueuedChunks: chunks.length,
+      totalChunks: chunks.length
+    };
+  } catch (eEnq) {
+    var safeErr = redactTelegramSecrets_(String((eEnq && eEnq.message) || eEnq));
+    Logger.log("⚠️ enqueueTelegramEvent_ 入列失敗: " + safeErr);
+    return {
+      ok: false,
+      skipped: false,
+      error: "queue_write_failed: " + safeErr,
+      enqueuedChunks: 0
+    };
+  } finally {
+    try { lock.releaseLock(); } catch (eRel) {}
+  }
+}
+
+/**
+ * 相容別名：原 telegramSend_ 一律改為入列（D-T1 不再同步呼叫 Telegram）
+ */
+function telegramSend_(eventKey, headerTitle, blocksOrHtml, dateKeyOrDate) {
+  return enqueueTelegramEvent_(eventKey, headerTitle, blocksOrHtml, dateKeyOrDate);
+}
+
+/**
+ * 階段 T (D-T3 & D-T4)：唯一處理者 processTelegramQueue_
+ * - 由每分鐘觸發器 updateStockWatchlist 在檢查交易時段之前呼叫
+ * - 佇列為空時：先讀屬性 TG_QUEUE_PENDING，若非 "1" 立即結束（不開工作表，< 50ms）
+ * - 用 LockService.tryLock(1000) 取鎖，拿不到就跳過這一輪
+ * - 每輪時間預算 20 秒，最多處理 10 則
+ * - 建立 topic、發送、寫回狀態全部在同一把鎖內完成（無巢狀鎖）
+ * - 送出前先寫 sending；成功改 sent + message_id；結果不明改 unknown（不自動重送）並寫【通知】；429 設 notBefore 並回 pending；其他 4xx 改 failed
+ */
+function processTelegramQueue_(opts) {
+  opts = opts || {};
+  var clockFn = typeof opts.nowFn === "function" ? opts.nowFn : function() { return Date.now(); };
+  var nowObj = (opts.now instanceof Date)
+    ? opts.now
+    : (typeof opts.nowMs === "number" && isFinite(opts.nowMs) ? new Date(opts.nowMs) : new Date(clockFn()));
+  var nowMs = nowObj.getTime();
+  var startedWallMs = clockFn();
+  var budgetMs = (typeof opts.budgetMs === "number" && opts.budgetMs > 0)
+    ? opts.budgetMs
+    : ((typeof opts.timeBudgetMs === "number" && opts.timeBudgetMs > 0) ? opts.timeBudgetMs : TG_QUEUE_TIME_BUDGET_MS);
+  var maxItems = typeof opts.maxItems === "number" && opts.maxItems > 0 ? opts.maxItems : TG_QUEUE_MAX_ITEMS_PER_RUN;
+
+  var props = null;
+  try { props = PropertiesService.getScriptProperties(); } catch (eP) {
+    return { ok: false, skipped: true, reason: "properties_unavailable", processed: 0, sent: 0 };
+  }
+  if (!props) {
+    return { ok: false, skipped: true, reason: "properties_unavailable", processed: 0, sent: 0 };
+  }
+
+  // D-T8：總開關 TELEGRAM_ENABLED 必須嚴格為 "Y"；未設定或為其他值時，讀一個屬性後立即返回（< 50ms），不碰 TG佇列 工作表
+  var enabledSwitch = "";
+  try { enabledSwitch = String(props.getProperty(TG_ENABLED_PROP) || "").trim(); } catch (eEn) {}
+  if (enabledSwitch !== "Y") {
+    return { ok: true, skipped: true, reason: "telegram_disabled", processed: 0, sent: 0 };
+  }
+
+  // D-T3：先讀 TG_QUEUE_PENDING，沒有待處理就立即結束，不開工作表（< 50ms）
+  var pendingFlag = "";
+  try { pendingFlag = String(props.getProperty(TG_QUEUE_PENDING_PROP) || "").trim(); } catch (ePf) {}
+  if (pendingFlag !== "1" && opts.forceScan !== true) {
+    return { ok: true, skipped: true, reason: "queue_empty_fast", processed: 0, sent: 0 };
+  }
+
+  var cfg = getTelegramConfig_();
+  if (!cfg.enabled) {
+    Logger.log("Telegram 未啟用或未設定 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID，靜默略過。");
+    return { ok: false, skipped: true, reason: cfg.reason || "telegram_not_configured", processed: 0, sent: 0 };
+  }
+
+  var lock = null;
+  try { lock = LockService.getScriptLock(); } catch (eL) {}
+  if (!lock || typeof lock.tryLock !== "function" || !lock.tryLock(1000)) {
+    return { ok: false, skipped: true, reason: "lock_busy", processed: 0, sent: 0 };
+  }
+
+  var processedCount = 0;
+  var sentCount = 0;
+  var unknownCount = 0;
+  var failedCount = 0;
+  var deferred429Count = 0;
+  var unknownNotices = [];
+  var todayKey = Utilities.formatDate(nowObj, "Asia/Taipei", "yyyy/MM/dd");
+
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sh = ss ? ss.getSheetByName(TG_QUEUE_SHEET_NAME) : null;
+    if (!sh) {
+      // D-T8：工作表不存在時，靜默略過，不拋錯
+      try { props.setProperty(TG_QUEUE_PENDING_PROP, "0"); } catch (eP0a) {}
+      return { ok: true, skipped: true, reason: "queue_sheet_missing", processed: 0, sent: 0 };
+    }
+    if (sh.getLastRow() < 2) {
+      try { props.setProperty(TG_QUEUE_PENDING_PROP, "0"); } catch (eP0) {}
+      return { ok: true, skipped: false, reason: "no_rows", processed: 0, sent: 0 };
+    }
+
+    var numRows = sh.getLastRow() - 1;
+    var vals = sh.getRange(2, 1, numRows, TG_QUEUE_HEADERS.length).getValues();
+    var unq = function(v) {
+      var s = String(v === undefined || v === null ? "" : v);
+      return s.charAt(0) === "'" ? s.substring(1) : s;
+    };
+
+    for (var i = 0; i < vals.length; i++) {
+      var row = vals[i];
+      var status = unq(row[6]).trim();
+      if (status !== "pending") continue;
+
+      var nbRaw = unq(row[7]).trim();
+      if (nbRaw) {
+        var nbMs = Number(nbRaw);
+        if (isFinite(nbMs) && nbMs > nowMs) {
+          continue; // 尚未到達 429 notBefore 時間
+        }
+      }
+
+      var elapsedMs = (typeof opts.elapsedMsFn === "function")
+        ? opts.elapsedMsFn(processedCount)
+        : (clockFn() - startedWallMs);
+      if (processedCount >= maxItems || elapsedMs >= budgetMs) {
+        break;
+      }
+
+      var rowDate = row[1] instanceof Date
+        ? Utilities.formatDate(row[1], "Asia/Taipei", "yyyy/MM/dd")
+        : unq(row[1]).trim();
+      var rowEvKey = unq(row[2]).trim();
+      var rowSeq = unq(row[3]).trim();
+      var rowHtml = String(row[4] === undefined || row[4] === null ? "" : row[4]);
+      if (rowHtml.charAt(0) === "'") rowHtml = rowHtml.substring(1);
+
+      // 1. 解析或建立當日 Topic（在同一把鎖內完成，無巢狀鎖）
+      var topicRes = resolveDailyTopicInLock_(cfg, props, rowDate || todayKey);
+      if (topicRes.transitionedUnknown) {
+        unknownNotices.push({
+          cat: "待查證",
+          code: "",
+          name: "",
+          title: "【通知】Telegram 每日主題建立結果不明，請自行查看群組",
+          summary: "日期 " + (rowDate || todayKey) + " 建立 Telegram 超級群組主題時發生網路中斷或狀態寫入異常，為避免重複建立主題，當日後續訊息將改送至群組一般主題並加註「（主題建立結果不明）」，請自行查看群組確認。",
+          value: "主題結果不明",
+          url: "",
+          src: "Telegram佇列監控",
+          level: "官方",
+          tc: "",
+          verify: true
+        });
+      }
+
+      var stampNow = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
+      if (!topicRes.ok) {
+        if (topicRes.error_code === 429) {
+          var tWaitSec = topicRes.retry_after || 5;
+          row[6] = "pending";
+          row[7] = String(nowMs + tWaitSec * 1000);
+          row[10] = stampNow;
+          sh.getRange(i + 2, 1, 1, TG_QUEUE_HEADERS.length).setValues([row]);
+          deferred429Count++;
+          break; // 遇 429 不在同一次執行等待
+        } else if (topicRes.error === "topic_state_write_failed" || topicRes.error === "topic_prop_read_failed" || topicRes.error === "properties_unavailable") {
+          return { ok: false, error: topicRes.error, processed: processedCount, sent: sentCount };
+        } else {
+          row[6] = "failed";
+          row[10] = stampNow;
+          sh.getRange(i + 2, 1, 1, TG_QUEUE_HEADERS.length).setValues([row]);
+          failedCount++;
+          processedCount++;
+          continue;
+        }
+      }
+
+      // 2. D-T4：送出前先把狀態寫成 sending（若狀態寫入失敗則絕不呼叫外部 API）
+      var attempts = (parseInt(unq(row[8]), 10) || 0) + 1;
+      var sendingRow = row.slice();
+      sendingRow[6] = "sending";
+      sendingRow[8] = String(attempts);
+      sendingRow[10] = stampNow;
+      try {
+        sh.getRange(i + 2, 1, 1, TG_QUEUE_HEADERS.length).setValues([sendingRow]);
+        if (typeof SpreadsheetApp.flush === "function") SpreadsheetApp.flush();
+        row[6] = "sending";
+        row[8] = String(attempts);
+        row[10] = stampNow;
+      } catch (eWriteSending) {
+        return {
+          ok: false,
+          error: "queue_sending_state_write_failed",
+          processed: processedCount,
+          sent: sentCount
+        };
+      }
+
+      // 3. 組裝最終傳送文字（若當日主題結果不明，標題前加註「（主題建立結果不明）」，且不帶 message_thread_id）
+      var finalHtml = rowHtml;
+      if (topicRes.topicUnknown && finalHtml.indexOf("（主題建立結果不明）") === -1) {
+        if (finalHtml.indexOf("<b>") === 0) {
+          finalHtml = "<b>（主題建立結果不明）" + finalHtml.slice(3);
+        } else {
+          finalHtml = "<b>（主題建立結果不明）</b>" + finalHtml;
+        }
+      }
+
+      var msgPayload = {
+        chat_id: cfg.chatId,
+        text: finalHtml,
+        parse_mode: "HTML",
+        disable_web_page_preview: true
+      };
+      if (!topicRes.topicUnknown && topicRes.threadId) {
+        msgPayload.message_thread_id = topicRes.threadId;
+      }
+
+      var sendRes = telegramApiCallWithRetry_(cfg.token, "sendMessage", msgPayload);
+      processedCount++;
+      var afterStamp = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
+
+      if (sendRes.ok) {
+        row[6] = "sent";
+        row[7] = "";
+        row[9] = sendRes.message_id !== null ? String(sendRes.message_id) : "";
+        row[10] = afterStamp;
+        sh.getRange(i + 2, 1, 1, TG_QUEUE_HEADERS.length).setValues([row]);
+        sentCount++;
+      } else if (sendRes.unknownRemoteState) {
+        // D-T4：網路錯誤、逾時等結果不明的情況，改成 unknown，不自動重送；寫一則【通知】請使用者自行查看群組
+        row[6] = "unknown";
+        row[10] = afterStamp;
+        sh.getRange(i + 2, 1, 1, TG_QUEUE_HEADERS.length).setValues([row]);
+        unknownCount++;
+        unknownNotices.push({
+          cat: "待查證",
+          code: "",
+          name: "",
+          title: "【通知】Telegram 訊息發送結果不明，請自行查看群組",
+          summary: "日期 " + (rowDate || todayKey) + " 事件「" + rowEvKey + "」（第 " + rowSeq + " 則）發送時發生網路中斷或逾時，遠端是否已收到結果不明。系統已將狀態標為 unknown 且不會自動重送，請自行查看 Telegram 群組確認。",
+          value: "狀態 unknown",
+          url: "",
+          src: "Telegram佇列監控",
+          level: "官方",
+          tc: "",
+          verify: true
+        });
+      } else if (sendRes.error_code === 429) {
+        // D-T4：429 依 retry_after 設定 notBefore，狀態回到 pending，不在同一次執行中等待
+        var waitSec = sendRes.retry_after || 5;
+        row[6] = "pending";
+        row[7] = String(nowMs + waitSec * 1000);
+        row[10] = afterStamp;
+        sh.getRange(i + 2, 1, 1, TG_QUEUE_HEADERS.length).setValues([row]);
+        deferred429Count++;
+        break;
+      } else {
+        // D-T4：其他 4xx 改成 failed
+        row[6] = "failed";
+        row[10] = afterStamp;
+        sh.getRange(i + 2, 1, 1, TG_QUEUE_HEADERS.length).setValues([row]);
+        failedCount++;
+      }
+    }
+
+    // 檢查是否仍有 pending 列，更新 TG_QUEUE_PENDING 屬性
+    var stillPending = false;
+    for (var k = 0; k < vals.length; k++) {
+      if (unq(vals[k][6]).trim() === "pending") {
+        stillPending = true;
+        break;
+      }
+    }
+    try { props.setProperty(TG_QUEUE_PENDING_PROP, stillPending ? "1" : "0"); } catch (ePend) {}
+    var hasMorePending = stillPending;
+  } finally {
+    try { lock.releaseLock(); } catch (eRel) {}
+  }
+
+  // 鎖釋放後：若有結果不明 (unknown) 的項目，寫入【通知】至每日情報（加 skipTelegramEnqueue: true 避免無限迴圈）
+  if (unknownNotices.length > 0) {
+    try {
+      writeIntelPart_("通知", todayKey, "盤後", unknownNotices, null, { skipTelegramEnqueue: true });
+    } catch (eUnkNot) {}
+  }
+
+  return {
+    ok: true,
+    skipped: false,
+    processed: processedCount,
+    sent: sentCount,
+    unknown: unknownCount,
+    failed: failedCount,
+    deferred429: deferred429Count,
+    rateLimited: deferred429Count,
+    hasMorePending: Boolean(hasMorePending)
+  };
+}
+
+/**
+ * 階段 T (D-T6)：由使用者在 Apps Script 編輯器手動執行：呼叫 getUpdates，只在日誌列出超級群組的名稱與 chat_id，絕不輸出 token
+ * - 透過 run 取得時，logs 一律由 redactTelegramSecrets_ 遮罩其中的群組 ID
+ */
+function telegramDiscoverChatId() {
+  var props = null;
+  try { props = PropertiesService.getScriptProperties(); } catch (eP) {}
+  var token = props ? String(props.getProperty("TELEGRAM_BOT_TOKEN") || "").trim() : "";
+  if (!token) {
+    Logger.log("Telegram 尚未設定 TELEGRAM_BOT_TOKEN，無法查詢超級群組 chat_id。");
+    return { ok: false, skipped: true, reason: "missing_bot_token" };
+  }
+
+  var url = "https://api.telegram.org/bot" + token + "/getUpdates";
+  var resp = null;
+  try {
+    resp = UrlFetchApp.fetch(url, {
+      method: "get",
+      muteHttpExceptions: true,
+      followRedirects: false
+    });
+  } catch (eNet) {
+    Logger.log("⚠️ telegramDiscoverChatId 網路異常: " + redactTelegramSecrets_(String((eNet && eNet.message) || eNet)));
+    return { ok: false, error: "network_error" };
+  }
+
+  var code = 0;
+  var text = "";
+  try { code = Number(resp.getResponseCode()) || 0; } catch (eC) {}
+  try { text = String(resp.getContentText() || ""); } catch (eT) {}
+  var parsed = null;
+  try { parsed = text ? JSON.parse(text) : null; } catch (eJ) {}
+
+  if (code !== 200 || !parsed || parsed.ok !== true || !Array.isArray(parsed.result)) {
+    Logger.log("⚠️ telegramDiscoverChatId 失敗 (status=" + code + ")");
+    return { ok: false, error: "http_" + (code || "unknown") };
+  }
+
+  var seen = {};
+  var count = 0;
+  parsed.result.forEach(function(upd) {
+    if (!upd || typeof upd !== "object") return;
+    var candidates = [
+      upd.message && upd.message.chat,
+      upd.edited_message && upd.edited_message.chat,
+      upd.channel_post && upd.channel_post.chat,
+      upd.my_chat_member && upd.my_chat_member.chat,
+      upd.chat_member && upd.chat_member.chat
+    ];
+    candidates.forEach(function(ch) {
+      if (!ch || typeof ch !== "object") return;
+      if (ch.type !== "supergroup") return;
+      var cid = String(ch.id || "").trim();
+      if (!cid || seen[cid]) return;
+      seen[cid] = true;
+      count++;
+      var title = String(ch.title || "(無名稱)").trim();
+      Logger.log("超級群組：" + title + "｜chat_id=" + cid);
+    });
+  });
+
+  if (count === 0) {
+    Logger.log("未在最近的 getUpdates 中找到超級群組訊息，請先在目標超級群組發送一則訊息後再試。");
+  }
+  return {
+    ok: true,
+    supergroupCount: count,
+    note: "超級群組名稱與 chat_id 已列於 Apps Script 執行紀錄（不經回應回傳）"
+  };
+}
+
+/**
+ * 階段 T：將一則測試訊息放進 TG佇列（供上線時由 Head 事先通知使用者後執行）
+ */
+function telegramSendTestMessage(nowOverride) {
+  var dt = (nowOverride instanceof Date) ? nowOverride : new Date();
+  var todayKey = Utilities.formatDate(dt, "Asia/Taipei", "yyyy/MM/dd");
+  var body = "這是一則系統連線測試訊息，確認每日主題（Topic）與佇列發送正常。";
+  return enqueueTelegramEvent_("test_message", "🔔【系統測試】Telegram 每日摘要連線測試", [tgEscapeHtml_(body)], todayKey);
+}
+
+/**
+ * 階段 T：讀取並格式化錢袋 1、錢袋 2、合計之今日損益、總市值、未實現損益（金額格式沿用前端千分位，不含股數、成本或交易明細）
+ */
+function readPocketAmountsForTelegram_() {
+  var fmtSignedMoney = function(n) {
+    var val = Math.round(Number(n) || 0);
+    if (val > 0) return "+$" + val.toLocaleString();
+    if (val < 0) return "-$" + Math.abs(val).toLocaleString();
+    return "$0";
+  };
+  var fmtUnsignedMoney = function(n) {
+    var val = Math.round(Number(n) || 0);
+    return "$" + val.toLocaleString();
+  };
+  var lines = [];
+  var pocketDefs = [
+    { key: "1", label: "錢袋 1" },
+    { key: "2", label: "錢袋 2" },
+    { key: "combined", label: "合計" }
+  ];
+
+  pocketDefs.forEach(function(pd) {
+    try {
+      var d = getMobileWatchlistData(false, "holdings", pd.key);
+      var p = (d && d.portfolio) || {};
+      var nums = p.nums || {};
+      var todayStr = fmtSignedMoney(nums.today);
+      var todayRateStr = p.todayRate ? ("（" + String(p.todayRate) + "）") : "";
+      var valStr = fmtUnsignedMoney(nums.totalValue);
+      var unrStr = fmtSignedMoney(nums.unrealized);
+      var unrRateStr = p.unrealizedRate ? ("（" + String(p.unrealizedRate) + "）") : "";
+      lines.push(
+        "・<b>" + tgEscapeHtml_(pd.label) + "</b>：今日損益 " + tgEscapeHtml_(todayStr + todayRateStr) +
+        "｜總市值 " + tgEscapeHtml_(valStr) +
+        "｜未實現 " + tgEscapeHtml_(unrStr + unrRateStr)
+      );
+    } catch (ePk) {}
+  });
+  return lines;
+}
+
+/**
+ * 階段 T 純函式：解析立破分級數值（0~3）
+ */
+function parseStandBreakLevelNum_(statusStr, prefixChar) {
+  var s = String(statusStr || "").trim();
+  if (!s || s === "無") return 0;
+  var re = new RegExp(prefixChar + "\\s*([123])");
+  var m = s.match(re);
+  return m ? parseInt(m[1], 10) : 0;
+}
+
+/**
+ * 階段 T：讀取與更新體檢快照 TG_DIAG_SNAPSHOT（供前一交易日立破分級與防守價變化比對；僅保留最近 5 個交易日）
+ */
+function readTelegramDiagSnapshots_() {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    if (!props) return { byDate: {} };
+    var raw = props.getProperty(TG_DIAG_SNAPSHOT_PROP);
+    if (!raw) return { byDate: {} };
+    var parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || !parsed.byDate || typeof parsed.byDate !== "object") {
+      return { byDate: {} };
+    }
+    return parsed;
+  } catch (e) {
+    return { byDate: {} };
+  }
+}
+
+function saveTelegramDiagSnapshotForDay_(todayKey, todayItems) {
+  var normToday = equityDateKey_(todayKey);
+  if (!normToday || !Array.isArray(todayItems) || !todayItems.length) return false;
+  try {
+    var props = PropertiesService.getScriptProperties();
+    if (!props) return false;
+    var store = readTelegramDiagSnapshots_();
+    var byDate = store.byDate || {};
+    var dayMap = {};
+    todayItems.forEach(function(it) {
+      if (!it || !it.code) return;
+      var c = normalizeCode_(it.code);
+      if (!c) return;
+      var sCnt = (it.signal && typeof it.signal.standCount === "number")
+        ? it.signal.standCount
+        : parseStandBreakLevelNum_(it.standStatus, "立");
+      var bCnt = (it.signal && typeof it.signal.breakCount === "number")
+        ? it.signal.breakCount
+        : parseStandBreakLevelNum_(it.breakStatus, "破");
+      var defNum = (it.signal && typeof it.signal.defensePrice === "number")
+        ? it.signal.defensePrice
+        : (it.nextDay && typeof it.nextDay.defensePrice === "number" ? it.nextDay.defensePrice : null);
+      if (defNum === null && it.defensePriceText && it.defensePriceText !== "-") {
+        var mDef = String(it.defensePriceText).match(/^([0-9]+(?:\.[0-9]+)?)/);
+        if (mDef) defNum = parseFloat(mDef[1]);
+      }
+      dayMap[c] = {
+        name: String(it.name || "").slice(0, 24),
+        scopeType: String(it.scopeType || "持股"),
+        standCount: sCnt,
+        standStatus: String(it.standStatus || "無"),
+        breakCount: bCnt,
+        breakStatus: String(it.breakStatus || "無"),
+        defensePrice: (typeof defNum === "number" && isFinite(defNum) && defNum > 0) ? defNum : null,
+        close: Number(it.close) || 0
+      };
+    });
+    if (Object.keys(dayMap).length === 0) return false;
+    byDate[normToday] = Object.assign({}, byDate[normToday] || {}, dayMap);
+
+    var dates = Object.keys(byDate).sort();
+    if (dates.length > 5) {
+      dates.slice(0, dates.length - 5).forEach(function(oldD) {
+        if (oldD !== normToday) delete byDate[oldD];
+      });
+    }
+    props.setProperty(TG_DIAG_SNAPSHOT_PROP, JSON.stringify({ byDate: byDate }));
+    return true;
+  } catch (eS) {
+    return false;
+  }
+}
+
+/**
+ * 階段 T (D-T7) 純函式：依 isTradingDay_ 推算指定日期（yyyy/MM/dd）的前一交易日
+ */
+function getExpectedPrevTradingDay_(todayKey) {
+  var normToday = equityDateKey_(todayKey);
+  if (!normToday) return "";
+  var cur = normToday;
+  for (var step = 0; step < 30; step++) {
+    cur = alertShiftDays_(cur, -1);
+    var dt = alertKeyToDate_(cur);
+    if (dt && isTradingDay_(dt)) {
+      return cur;
+    }
+  }
+  return "";
+}
+
+/**
+ * 階段 T (D-T5 & D-T7) 純函式：比對今日體檢結果與前一交易日快照，並產生區塊陣列（每檔股票一個獨立區塊，方便按區塊切分）
+ * - D-T7：只有快照的日期等於依 isTradingDay_ 推算出的前一交易日時才比較，否則寫「前一交易日無快照，無法比較」
+ */
+function buildTelegramDiagnosisBlocks_(todayItems, prevSnapshotMap, pocketLines, prevDateKey, expectedPrevDateKey) {
+  var items = Array.isArray(todayItems) ? todayItems : [];
+  if (!items.length) return [];
+
+  var fmtStockDetailBlock = function(it, prefixNote) {
+    var codeStr = tgEscapeHtml_(it.code || "");
+    var nameStr = tgEscapeHtml_(it.name || "");
+    var stStr = tgEscapeHtml_(it.standStatus || "無");
+    var brStr = tgEscapeHtml_(it.breakStatus || "無");
+    var defTxt = (it.defensePriceText && it.defensePriceText !== "-") ? tgEscapeHtml_(it.defensePriceText) : "無";
+    var distTxt = (it.defenseDistText && it.defenseDistText !== "-") ? tgEscapeHtml_(it.defenseDistText) : "-";
+    var reasonTxt = tgEscapeHtml_(it.signalReasons || "無特殊訊號");
+    var nd = it.nextDay || null;
+    var ndLine = "";
+    if (nd && nd.summaryText) {
+      ndLine = "｜" + tgEscapeHtml_(nd.summaryText);
+    }
+    return "・<b>" + codeStr + " " + nameStr + "</b>" +
+      (prefixNote ? "（" + tgEscapeHtml_(prefixNote) + "）" : "") +
+      "：立[" + stStr + "] / 破[" + brStr + "]｜防守 " + defTxt + "（距 " + distTxt + "）" + ndLine +
+      "\n  └ 原因：" + reasonTxt;
+  };
+
+  var classifyChange = function(prevCnt, curCnt, labelPrefix) {
+    if (prevCnt === curCnt) return "";
+    if (prevCnt === 0 && curCnt > 0) return labelPrefix + "新出現(無→" + labelPrefix + curCnt + ")";
+    if (prevCnt > 0 && curCnt === 0) return labelPrefix + "消失(" + labelPrefix + prevCnt + "→無)";
+    if (curCnt > prevCnt) return labelPrefix + "升級(" + labelPrefix + prevCnt + "→" + labelPrefix + curCnt + ")";
+    return labelPrefix + "降級(" + labelPrefix + prevCnt + "→" + labelPrefix + curCnt + ")";
+  };
+
+  // D-T7：只有快照日期嚴格等於 expectedPrevDateKey 時才視為有效前一交易日快照
+  var isExactPrevDay = Boolean(
+    expectedPrevDateKey &&
+    prevDateKey === expectedPrevDateKey &&
+    prevSnapshotMap &&
+    typeof prevSnapshotMap === "object" &&
+    Object.keys(prevSnapshotMap).length > 0
+  );
+
+  var changedBlocks = [];
+  var break2HoldingsBlocks = [];
+  var brokePrevDefenseBlocks = [];
+  var watchStand3Blocks = [];
+  var allKeyLevelsLines = [];
+
+  items.forEach(function(it) {
+    if (!it || !it.code) return;
+    var c = normalizeCode_(it.code);
+    var scope = String(it.scopeType || "持股");
+    var isHolding = scope.indexOf("持股") !== -1;
+    var isWatch = scope.indexOf("觀察") !== -1;
+
+    var curStand = (it.signal && typeof it.signal.standCount === "number")
+      ? it.signal.standCount
+      : parseStandBreakLevelNum_(it.standStatus, "立");
+    var curBreak = (it.signal && typeof it.signal.breakCount === "number")
+      ? it.signal.breakCount
+      : parseStandBreakLevelNum_(it.breakStatus, "破");
+
+    // 1. 與前一交易日相比立破分級有變化（僅當 isExactPrevDay 為 true 時比對）
+    if (isExactPrevDay && prevSnapshotMap[c]) {
+      var pv = prevSnapshotMap[c];
+      var prevStand = typeof pv.standCount === "number" ? pv.standCount : parseStandBreakLevelNum_(pv.standStatus, "立");
+      var prevBreak = typeof pv.breakCount === "number" ? pv.breakCount : parseStandBreakLevelNum_(pv.breakStatus, "破");
+      var chgParts = [];
+      var sChg = classifyChange(prevStand, curStand, "立");
+      var bChg = classifyChange(prevBreak, curBreak, "破");
+      if (sChg) chgParts.push(sChg);
+      if (bChg) chgParts.push(bChg);
+      if (chgParts.length > 0) {
+        changedBlocks.push(fmtStockDetailBlock(it, chgParts.join("、")));
+      }
+    }
+
+    // 2. 破 2 以上的持股
+    if (isHolding && curBreak >= 2) {
+      break2HoldingsBlocks.push(fmtStockDetailBlock(it, "持股" + (it.breakStatus || ("破" + curBreak))));
+    }
+
+    // 3. 收盤跌破前一日防守價的持股（僅當 isExactPrevDay 為 true 時比對）
+    if (isHolding && isExactPrevDay && prevSnapshotMap[c]) {
+      var prevDef = prevSnapshotMap[c].defensePrice;
+      var curClose = Number(it.close) || 0;
+      if (typeof prevDef === "number" && isFinite(prevDef) && prevDef > 0 && curClose > 0 && curClose < prevDef - 1e-9) {
+        brokePrevDefenseBlocks.push(
+          fmtStockDetailBlock(it, "收盤 " + curClose + " 跌破前日防守價 " + prevDef.toFixed(2))
+        );
+      }
+    }
+
+    // 4. 觀察清單出現「立 3」的股票
+    if (isWatch && curStand >= 3) {
+      watchStand3Blocks.push(fmtStockDetailBlock(it, "觀察股立 3"));
+    }
+
+    // 5. 2-7 明日關鍵價彙整
+    var nd = it.nextDay || null;
+    if (nd && nd.summaryText) {
+      allKeyLevelsLines.push(
+        "・<b>" + tgEscapeHtml_(it.code + " " + (it.name || "")) + "</b>（" + tgEscapeHtml_(scope) + "）：" +
+        tgEscapeHtml_(nd.summaryText)
+      );
+    }
+  });
+
+  var blocks = [];
+  if (Array.isArray(pocketLines) && pocketLines.length > 0) {
+    blocks.push("💰 <b>帳戶總覽（錢袋 1 / 錢袋 2 / 合計）</b>\n" + pocketLines.join("\n"));
+  }
+
+  if (!isExactPrevDay) {
+    blocks.push("🔄 <b>較前一交易日分級變化</b>\n・前一交易日無快照，無法比較");
+  } else if (changedBlocks.length > 0) {
+    blocks.push("🔄 <b>較前一交易日（" + tgEscapeHtml_(expectedPrevDateKey) + "）分級變化</b>");
+    changedBlocks.forEach(function(b) { blocks.push(b); });
+  } else {
+    blocks.push("🔄 <b>較前一交易日（" + tgEscapeHtml_(expectedPrevDateKey) + "）分級變化</b>\n・無立破分級變化");
+  }
+
+  if (break2HoldingsBlocks.length > 0) {
+    blocks.push("⚠️ <b>破 2 以上持股</b>");
+    break2HoldingsBlocks.forEach(function(b) { blocks.push(b); });
+  } else {
+    blocks.push("⚠️ <b>破 2 以上持股</b>\n・無");
+  }
+
+  if (!isExactPrevDay) {
+    blocks.push("🛡️ <b>跌破前一日防守價之持股</b>\n・前一交易日無快照，無法比較");
+  } else if (brokePrevDefenseBlocks.length > 0) {
+    blocks.push("🛡️ <b>跌破前一日防守價之持股</b>");
+    brokePrevDefenseBlocks.forEach(function(b) { blocks.push(b); });
+  } else {
+    blocks.push("🛡️ <b>跌破前一日防守價之持股</b>\n・無");
+  }
+
+  if (watchStand3Blocks.length > 0) {
+    blocks.push("🌟 <b>觀察清單「立 3」個股</b>");
+    watchStand3Blocks.forEach(function(b) { blocks.push(b); });
+  } else {
+    blocks.push("🌟 <b>觀察清單「立 3」個股</b>\n・無");
+  }
+
+  if (allKeyLevelsLines.length > 0) {
+    blocks.push("🎯 <b>明日關鍵價（條件價格，非預測）</b>\n" + allKeyLevelsLines.join("\n"));
+  }
+
+  return blocks;
+}
+
+function buildTelegramDiagnosisHtml_(todayItems, prevSnapshotMap, pocketLines, prevDateKey, expectedPrevDateKey) {
+  var expKey = expectedPrevDateKey !== undefined ? expectedPrevDateKey : prevDateKey;
+  return buildTelegramDiagnosisBlocks_(todayItems, prevSnapshotMap, pocketLines, prevDateKey, expKey).join("\n\n");
+}
+
+/**
+ * 階段 T (D-T1 & D-T7)：將 14:45 技術體檢與訊號摘要放進 TG佇列（不直接呼叫 Telegram API）
+ */
+function sendTelegramDiagnosisSummary_(todayDiagItems, todayKey) {
+  var validTodayItems = filterTodayDiagnosisItems_(todayDiagItems, todayKey);
+  if (!validTodayItems.length) {
+    return { ok: false, skipped: true, reason: "no_today_items" };
+  }
+
+  var normToday = equityDateKey_(todayKey);
+  var cfg = getTelegramConfig_();
+  if (!cfg.enabled) {
+    Logger.log("Telegram 未啟用或未設定 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID，靜默略過。");
+    saveTelegramDiagSnapshotForDay_(normToday, validTodayItems);
+    return { ok: false, skipped: true, reason: cfg.reason || "telegram_not_configured" };
+  }
+
+  var expectedPrevTradingDay = getExpectedPrevTradingDay_(normToday);
+  var snapStore = readTelegramDiagSnapshots_();
+  var byDate = snapStore.byDate || {};
+  var prevSnapMap = (expectedPrevTradingDay && byDate[expectedPrevTradingDay]) ? byDate[expectedPrevTradingDay] : null;
+  var prevDateKey = prevSnapMap ? expectedPrevTradingDay : "";
+
+  var pocketLines = readPocketAmountsForTelegram_();
+  var blocks = buildTelegramDiagnosisBlocks_(validTodayItems, prevSnapMap, pocketLines, prevDateKey, expectedPrevTradingDay);
+
+  saveTelegramDiagSnapshotForDay_(normToday, validTodayItems);
+
+  var title = "📊 技術體檢與三立三破訊號（" + normToday + "）";
+  return enqueueTelegramEvent_("diag_summary", title, blocks, normToday);
+}
+
+/**
+ * 階段 T (D-T5) 純函式：過濾並產生「籌碼財報」重點訊息區塊陣列
+ */
+function buildTelegramFinMindBlocks_(rawRowsOrItems) {
+  var list = Array.isArray(rawRowsOrItems) ? rawRowsOrItems : [];
+  var unq = function(v) {
+    var s = String(v === undefined || v === null ? "" : v).trim();
+    return s.charAt(0) === "'" ? s.substring(1) : s;
+  };
+
+  var instBlocks = [];
+  var revBlocks = [];
+
+  list.forEach(function(r) {
+    var cat = "", code = "", name = "", title = "", summary = "", value = "";
+    if (Array.isArray(r)) {
+      cat = unq(r[2]);
+      code = normalizeCode_(unq(r[3]));
+      name = unq(r[4]);
+      title = unq(r[5]);
+      summary = unq(r[6]);
+      value = unq(r[7]);
+    } else if (r && typeof r === "object") {
+      cat = unq(r.cat);
+      code = normalizeCode_(unq(r.code));
+      name = unq(r.name);
+      title = unq(r.title);
+      summary = unq(r.summary);
+      value = unq(r.value);
+    }
+    var combined = summary + " " + value + " " + title;
+    var stockLabel = "<b>" + tgEscapeHtml_((code ? code + " " : "") + name) + "</b>";
+
+    if (cat === "三大法人") {
+      var hasTrust3 = combined.indexOf("投信連買 ≥ 3 日") !== -1 || /投信[^】\n]*連買\s*≥?\s*([3-9]|\d{2,})\s*日/.test(combined);
+      var hasCoBuy = combined.indexOf("土洋同買") !== -1;
+      var hasCoSell = combined.indexOf("土洋同賣") !== -1;
+      if (hasTrust3 || hasCoBuy || hasCoSell) {
+        var tags = [];
+        if (hasTrust3) tags.push("投信連買 ≥ 3 日");
+        if (hasCoBuy) tags.push("土洋同買");
+        if (hasCoSell) tags.push("土洋同賣");
+        instBlocks.push(
+          "・" + stockLabel + "【" + tgEscapeHtml_(tags.join("、")) + "】" +
+          (value ? "：" + tgEscapeHtml_(value) : "") +
+          "\n  └ " + tgEscapeHtml_(summary)
+        );
+      }
+    } else if (cat === "月營收") {
+      var is12mHigh = combined.indexOf("近12月新高") !== -1 || combined.indexOf("近 12 月新高") !== -1;
+      var mStreak = combined.match(/連\s*(\d+)\s*月年增/);
+      var streakNum = mStreak ? parseInt(mStreak[1], 10) : 0;
+      var hasStreak3 = streakNum >= 3;
+      if (is12mHigh || hasStreak3) {
+        var rTags = [];
+        if (is12mHigh) rTags.push("近12月新高");
+        if (hasStreak3) rTags.push("連 " + streakNum + " 月年增");
+        var mCum = summary.match(/累計年增\s*([+-]?\d+(?:\.\d+)?%)/);
+        if (mCum && mCum[1]) rTags.push("累計年增 " + mCum[1]);
+        revBlocks.push(
+          "・" + stockLabel + "【" + tgEscapeHtml_(rTags.join("、")) + "】" +
+          "\n  └ " + tgEscapeHtml_(summary)
+        );
+      }
+    }
+  });
+
+  var blocks = [];
+  if (instBlocks.length > 0) {
+    blocks.push("🏦 <b>三大法人重點（投信連買 ≥ 3 日／土洋同買同賣）</b>");
+    instBlocks.forEach(function(b) { blocks.push(b); });
+  }
+  if (revBlocks.length > 0) {
+    blocks.push("📈 <b>月營收重點（近 12 月新高／連 3 月以上年增／累計年增）</b>");
+    revBlocks.forEach(function(b) { blocks.push(b); });
+  }
+  return blocks;
+}
+
+function buildTelegramFinMindHtml_(rawRowsOrItems) {
+  return buildTelegramFinMindBlocks_(rawRowsOrItems).join("\n\n");
+}
+
+/**
+ * 階段 T (D-T5) 純函式：產生「AI 消息摘要」區塊陣列（每檔個股或每個題材一個區塊）
+ */
+function buildTelegramAiSummaryBlocks_(rawRowsOrItems) {
+  var list = Array.isArray(rawRowsOrItems) ? rawRowsOrItems : [];
+  var unq = function(v) {
+    var s = String(v === undefined || v === null ? "" : v).trim();
+    return s.charAt(0) === "'" ? s.substring(1) : s;
+  };
+
+  var stockGroups = {};
+  var stockOrder = [];
+  var themeGroups = {};
+  var themeOrder = [];
+
+  list.forEach(function(r) {
+    var cat = "", code = "", name = "", title = "", summary = "", value = "", url = "", src = "", level = "", verify = false;
+    if (Array.isArray(r)) {
+      cat = unq(r[2]);
+      code = normalizeCode_(unq(r[3]));
+      name = unq(r[4]);
+      title = unq(r[5]);
+      summary = unq(r[6]);
+      value = unq(r[7]);
+      url = unq(r[8]);
+      src = unq(r[9]);
+      level = unq(r[10]);
+      verify = (unq(r[12]) === "是" || r[12] === true);
+    } else if (r && typeof r === "object") {
+      cat = unq(r.cat);
+      code = normalizeCode_(unq(r.code));
+      name = unq(r.name || r.theme);
+      title = unq(r.title);
+      summary = unq(r.summary);
+      value = unq(r.value);
+      url = unq(r.url);
+      src = unq(r.src);
+      level = unq(r.level);
+      verify = (r.verify === true || unq(r.verify) === "是");
+    }
+    if (!title) return;
+
+    var verifyTag = verify ? " ⚠️<b>【需查證】</b>" : "";
+    var lvlTag = level ? ("[" + tgEscapeHtml_(level) + "]") : "";
+    var srcLink = url ? tgSafeHttpsLink_(url, src || "來源連結") : tgEscapeHtml_(src || "無連結");
+    var valBadge = value ? ("（" + tgEscapeHtml_(value) + "）") : "";
+    var itemLine =
+      "・<b>" + tgEscapeHtml_(title) + "</b>" + valBadge + verifyTag +
+      "\n  └ " + tgEscapeHtml_(summary) +
+      "（" + lvlTag + " " + srcLink + "）";
+
+    if (cat === "題材") {
+      var thKey = name || "其他題材";
+      if (!themeGroups[thKey]) {
+        themeGroups[thKey] = [];
+        themeOrder.push(thKey);
+      }
+      themeGroups[thKey].push(itemLine);
+    } else {
+      var stKey = (code ? (code + (name ? " " + name : "")) : (name || "其他個股"));
+      if (!stockGroups[stKey]) {
+        stockGroups[stKey] = [];
+        stockOrder.push(stKey);
+      }
+      stockGroups[stKey].push(itemLine);
+    }
+  });
+
+  var blocks = [];
+  if (stockOrder.length > 0) {
+    blocks.push("📰 <b>個股消息摘要</b>");
+    stockOrder.forEach(function(k) {
+      blocks.push("📌 <b>" + tgEscapeHtml_(k) + "</b>\n" + stockGroups[k].join("\n"));
+    });
+  }
+  if (themeOrder.length > 0) {
+    blocks.push("🔥 <b>題材消息摘要</b>");
+    themeOrder.forEach(function(k) {
+      blocks.push("🏷 <b>題材：" + tgEscapeHtml_(k) + "</b>\n" + themeGroups[k].join("\n"));
+    });
+  }
+  return blocks;
+}
+
+function buildTelegramAiSummaryHtml_(rawRowsOrItems) {
+  return buildTelegramAiSummaryBlocks_(rawRowsOrItems).join("\n\n");
+}
+
+/**
+ * 階段 T (D-T5) 純函式：產生【通知】全文區塊陣列（只針對本次新增且標題以【通知】開頭之列）
+ */
+function buildTelegramNoticeBlocks_(rawRowsOrItems) {
+  var list = Array.isArray(rawRowsOrItems) ? rawRowsOrItems : [];
+  var unq = function(v) {
+    var s = String(v === undefined || v === null ? "" : v).trim();
+    return s.charAt(0) === "'" ? s.substring(1) : s;
+  };
+  var blocks = [];
+  list.forEach(function(r) {
+    var title = "", summary = "", value = "", url = "", src = "";
+    if (Array.isArray(r)) {
+      title = unq(r[5]);
+      summary = unq(r[6]);
+      value = unq(r[7]);
+      url = unq(r[8]);
+      src = unq(r[9]);
+    } else if (r && typeof r === "object") {
+      title = unq(r.title);
+      summary = unq(r.summary);
+      value = unq(r.value);
+      url = unq(r.url);
+      src = unq(r.src);
+    }
+    if (title.indexOf("【通知】") !== 0) return;
+    var line = "🔔 <b>" + tgEscapeHtml_(title) + "</b>" + (value ? "（" + tgEscapeHtml_(value) + "）" : "");
+    if (summary) line += "\n" + tgEscapeHtml_(summary);
+    if (url || src) {
+      var sLink = url ? tgSafeHttpsLink_(url, src || "來源連結") : tgEscapeHtml_(src);
+      line += "\n來源：" + sLink;
+    }
+    blocks.push(line);
+  });
+  return blocks;
+}
+
+function buildTelegramNoticeHtml_(rawRowsOrItems) {
+  return buildTelegramNoticeBlocks_(rawRowsOrItems).join("\n\n");
+}
+
+/**
+ * 階段 T (D-T1)：情報寫入成功後的共用入列掛鉤（在 writeIntelPart_ 釋放鎖之後呼叫，只放進 TG佇列，不直接呼叫 Telegram）
+ */
+function dispatchTelegramIntelHook_(part, date, session, actualNewRows) {
+  var rows = Array.isArray(actualNewRows) ? actualNewRows : [];
+  if (!rows.length) return { ok: false, skipped: true, reason: "no_new_rows" };
+
+  var cfg = getTelegramConfig_();
+  if (!cfg.enabled) {
+    Logger.log("Telegram 未設定 TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID，靜默略過。");
+    return { ok: false, skipped: true, reason: "telegram_not_configured" };
+  }
+
+  var unq = function(v) {
+    var s = String(v === undefined || v === null ? "" : v).trim();
+    return s.charAt(0) === "'" ? s.substring(1) : s;
+  };
+
+  if (part === "通知") {
+    var noticeBlocks = buildTelegramNoticeBlocks_(rows);
+    if (!noticeBlocks.length) return { ok: false, skipped: true, reason: "no_matching_notice_rows" };
+    var noticeBatchHash = computeTelegramHash_(noticeBlocks.join("\n\n")).slice(0, 12);
+    return enqueueTelegramEvent_(
+      "notice_" + noticeBatchHash,
+      "⚠️ 系統通知（" + date + " " + session + "）",
+      noticeBlocks,
+      date
+    );
+  }
+
+  if (part === "籌碼財報") {
+    var fmBlocks = buildTelegramFinMindBlocks_(rows);
+    if (!fmBlocks.length) return { ok: false, skipped: true, reason: "no_finmind_highlights" };
+    return enqueueTelegramEvent_(
+      "finmind_" + session,
+      "💼 籌碼與營收重點（" + date + "）",
+      fmBlocks,
+      date
+    );
+  }
+
+  if (part === "消息摘要" || part === "題材消息") {
+    var aiBlocks = buildTelegramAiSummaryBlocks_(rows);
+    if (!aiBlocks.length) return { ok: false, skipped: true, reason: "no_ai_summary_items" };
+    var partLabel = part === "題材消息" ? "AI 題材消息摘要" : "AI 個股消息摘要";
+    return enqueueTelegramEvent_(
+      "ai_" + part + "_" + session,
+      "🤖 " + partLabel + "（" + date + " " + session + "）",
+      aiBlocks,
+      date
+    );
+  }
+
+  // 其他 part（如「台股」「美股」「podcast」）：依規不發送一般情報，但若其中夾帶標題以【通知】開頭的項目，將該【通知】放進佇列
+  var embeddedNoticeRows = rows.filter(function(r) {
+    var t = Array.isArray(r) ? unq(r[5]) : unq(r && r.title);
+    return t.indexOf("【通知】") === 0;
+  });
+  if (embeddedNoticeRows.length > 0) {
+    var embBlocks = buildTelegramNoticeBlocks_(embeddedNoticeRows);
+    if (embBlocks.length) {
+      var embHash = computeTelegramHash_(embBlocks.join("\n\n")).slice(0, 12);
+      return enqueueTelegramEvent_(
+        "notice_" + embHash,
+        "⚠️ 系統通知（" + date + " " + session + "）",
+        embBlocks,
+        date
+      );
+    }
+  }
+
+  return { ok: false, skipped: true, reason: "ignored_part" };
+}
+
+
 
 

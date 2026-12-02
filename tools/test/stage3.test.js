@@ -871,6 +871,12 @@ test("R1-1, R1-2, R1-3, R1-6 & D3 排程腳本驗證：AI_SUMMARY_TOKEN 強制�
 
     const inv = scheduleRunner.buildIsolatedAgyInvocation(iso.isoDir, "test prompt");
     assert.equal(inv.options.cwd, iso.isoDir);
+    assert.equal(inv.options.timeout, 480000);
+    assert.equal(inv.args[inv.args.indexOf("--print-timeout") + 1], "480s");
+    const shortInv = scheduleRunner.buildIsolatedAgyInvocation(iso.isoDir, "test prompt", 12345);
+    assert.equal(shortInv.options.timeout, 12345);
+    assert.equal(shortInv.args[shortInv.args.indexOf("--print-timeout") + 1], "13s");
+    assert.equal(scheduleRunner.buildIsolatedAgyInvocation(iso.isoDir, "test prompt", 600000).options.timeout, 480000);
     assert.equal(inv.options.env.AI_SUMMARY_TOKEN, undefined);
     assert.equal(inv.options.env.GSHEET_WEBAPP_TOKEN, undefined);
     assert.ok(inv.args.includes("--sandbox"));
@@ -2083,14 +2089,20 @@ test("3-4 靜態安全掃描：驗證 tools/schedule/ 與 realstock.html 無明�
 
   const scheduleDir = path.resolve(__dirname, "..", "schedule");
   const plistFiles = [
-    "com.ziiyuliao.stock.intel-morning.plist",
-    "com.ziiyuliao.stock.intel-evening.plist",
-    "com.ziiyuliao.stock.intel-weekly.plist",
+    "com.ziiyuliao.stock.intel-morning.plist.template",
+    "com.ziiyuliao.stock.intel-evening.plist.template",
+    "com.ziiyuliao.stock.intel-weekly.plist.template",
   ];
   for (const pf of plistFiles) {
     const content = fs.readFileSync(path.join(scheduleDir, pf), "utf8");
     assert.ok(content.includes("/Library/Logs/stock-intel/"), `${pf} 日誌必須寫入 ~/Library/Logs/stock-intel/`);
     assert.ok(!content.includes("/tmp/com.ziiyuliao"), `${pf} 不得將日誌寫入公開 /tmp`);
     assert.ok(!content.includes("--dangerously-skip-permissions"));
+    assert.ok(!content.includes("/Users/"), `${pf} 不得包含使用者路徑`);
+    assert.ok(!/token|Mozilla/i.test(content), `${pf} 不得包含 token 或 Mozilla`);
+    assert.ok(content.includes("__HOME__/Library/Application Support/stock-intel/run_intel_schedule.sh"));
+    assert.ok(content.includes("<key>WorkingDirectory</key>\n  <string>/tmp</string>"));
   }
+  const installer = fs.readFileSync(path.join(scheduleDir, "install_schedule.sh"), "utf8");
+  assert.ok(!/token/i.test(installer), "安裝器不得包含 token");
 });
