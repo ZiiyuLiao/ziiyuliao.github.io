@@ -3111,7 +3111,7 @@ function computeMaxDrawdown_(series, dates) {
  * 權杖：指令碼屬性 INTEL_TOKEN (與 WEBAPP_TOKEN 分開；只能寫情報、讀代號清單，不會拿到任何金額)
  * ===================================================================== */
 var INTEL_SHEET_NAME = "每日情報";
-var INTEL_HEADERS = ["日期", "時段", "分類", "代號", "名稱", "標題", "摘要", "數值", "來源網址", "來源名稱", "來源等級", "時間碼", "需查證", "寫入時間", "部分"];
+var INTEL_HEADERS = ["日期", "時段", "分類", "代號", "名稱", "標題", "摘要", "數值", "來源網址", "來源名稱", "來源等級", "時間碼", "需查證", "寫入時間", "部分", "原標題"];
 var INTEL_KEEP_DAYS = 30;
 var INTEL_MAX_ITEMS = 300;
 var INTEL_CATS = ["摘要", "大盤", "個股", "題材", "三大法人", "月營收", "美股", "ADR", "股癌", "交叉比對", "待查證"];
@@ -3277,7 +3277,8 @@ function validateBackendAiIntelItems_(part, items, opts) {
         if (normU) {
           rawUrlMap[normU] = {
             level: r.level === "官方" ? "官方" : "第三方",
-            src: String(r.src || "").trim()
+            src: String(r.src || "").trim(),
+            title: String(r.title || "").trim()
           };
         }
       });
@@ -3306,10 +3307,10 @@ function validateBackendAiIntelItems_(part, items, opts) {
   }
 
   var allowedItemKeys = {
-    cat: 1, code: 1, name: 1, theme: 1, title: 1, summary: 1, value: 1,
+    cat: 1, code: 1, name: 1, theme: 1, title: 1, origTitle: 1, summary: 1, value: 1,
     url: 1, src: 1, level: 1, tc: 1, verify: 1
   };
-  var stringFields = ["cat", "code", "name", "theme", "title", "summary", "value", "url", "src", "level", "tc"];
+  var stringFields = ["cat", "code", "name", "theme", "title", "origTitle", "summary", "value", "url", "src", "level", "tc"];
   var ctrlRe = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
   var inferenceRe = /傳聞|市場傳|外傳|據傳|據悉|預估|推論|可能|疑似|恐將|傳將/;
   var escFormulaStrict = function(s) {
@@ -3358,6 +3359,7 @@ function validateBackendAiIntelItems_(part, items, opts) {
     var cat = rawCat.trim();
     var levelVal = rawLevel.trim();
     var title = (typeof it.title === "string" ? it.title : "").trim();
+    var origTitle = (typeof it.origTitle === "string" ? it.origTitle : "").trim();
     var summary = (typeof it.summary === "string" ? it.summary : "").trim();
     var value = (typeof it.value === "string" ? it.value : "").trim();
     var rawCode = (typeof it.code === "string" ? it.code : "").trim();
@@ -3375,8 +3377,9 @@ function validateBackendAiIntelItems_(part, items, opts) {
       violations.push("item[" + i + "]: invalid_level");
     }
 
-    // C1：嚴格檢查各欄位長度上限（超過即違規，絕不截斷）
+    // C1 & s17 U6：嚴格檢查各欄位長度上限（AI 消息摘要與題材消息之 title 為 24 字以內結論句，超過即違規，絕不截斷）
     var escTitle = escFormulaStrict(title);
+    var escOrigTitle = escFormulaStrict(origTitle);
     var escSummary = escFormulaStrict(summary);
     var escValue = escFormulaStrict(value);
     var escName = escFormulaStrict(itemName);
@@ -3384,8 +3387,10 @@ function validateBackendAiIntelItems_(part, items, opts) {
     var escTc = escFormulaStrict(tc);
     var normCode = normalizeCode_(rawCode);
 
+    var titleMaxLen = part === "通知" ? 200 : 24;
     var summaryMaxLen = part === "通知" ? INTEL_SUMMARY_MAX_LEN : 600;
-    if (!title || title.length > 200 || escTitle.length > 200) violations.push("item[" + i + "]: bad_title_length");
+    if (!title || title.length > titleMaxLen || escTitle.length > (titleMaxLen + 1)) violations.push("item[" + i + "]: bad_title_length");
+    if (origTitle.length > 300 || escOrigTitle.length > 301) violations.push("item[" + i + "]: orig_title_too_long");
     if (!summary || summary.length > summaryMaxLen || escSummary.length > summaryMaxLen) violations.push("item[" + i + "]: summary_too_long");
     if (value.length > 200 || escValue.length > 200) violations.push("item[" + i + "]: value_too_long");
     if (rawCode.length > 12 || normCode.length > 12 || (rawCode && !normCode)) violations.push("item[" + i + "]: bad_code_length");
@@ -3416,6 +3421,10 @@ function validateBackendAiIntelItems_(part, items, opts) {
         }
       }
 
+      if (!origTitle) {
+        violations.push("item[" + i + "]: missing_orig_title");
+      }
+
       normUrl = typeof validateAndNormalizeHttpsUrl_ === "function"
         ? validateAndNormalizeHttpsUrl_(rawUrl)
         : (/^https:\/\/[a-z0-9.-]+\.[a-z]{2,}(\/|$)/i.test(rawUrl) ? rawUrl : "");
@@ -3431,6 +3440,11 @@ function validateBackendAiIntelItems_(part, items, opts) {
           }
           if (ref.src && src !== ref.src) {
             violations.push("item[" + i + "]: src_mismatch");
+          }
+          // s17 U6：驗證 origTitle 必須完全等於「消息原始」中同一個 url 的標題，否則整批拒絕
+          var expectedOrigTitle = String(ref.title || "").trim();
+          if (!origTitle || origTitle !== expectedOrigTitle) {
+            violations.push("item[" + i + "]: orig_title_mismatch");
           }
         }
       }
@@ -3448,6 +3462,7 @@ function validateBackendAiIntelItems_(part, items, opts) {
       code: formattedCode,
       name: escName,
       title: escTitle,
+      origTitle: escOrigTitle,
       summary: escSummary,
       value: escValue,
       url: normUrl ? escFormulaStrict(normUrl) : "",
@@ -3493,7 +3508,7 @@ function writeIntelPart_(part, date, session, items, podcastEp, opts) {
     aiCheck.normalizedItems.forEach(function(nit) {
       rows.push([
         date, session, nit.cat, nit.code, nit.name, nit.title,
-        nit.summary, nit.value, nit.url, nit.src, nit.level, nit.tc, nit.verify, now, part
+        nit.summary, nit.value, nit.url, nit.src, nit.level, nit.tc, nit.verify, now, part, nit.origTitle || ""
       ]);
     });
   } else {
@@ -3516,8 +3531,9 @@ function writeIntelPart_(part, date, session, items, podcastEp, opts) {
       var code = normalizeCode_(intelStr_(it.code, 12));
       if (/^\d+$/.test(code)) code = "'" + code;          // 強制存成文字，保留 00881 的前導 0
       var itemName = intelStr_(it.name || it.theme || "", 40);
+      var origTitle = intelStr_(it.origTitle || "", 300);
       rows.push([date, session, cat, code, itemName, title,
-        intelStr_(it.summary, INTEL_SUMMARY_MAX_LEN), intelStr_(it.value, 200), url, intelStr_(it.src, 80), level, tc, verify, now, part]);
+        intelStr_(it.summary, INTEL_SUMMARY_MAX_LEN), intelStr_(it.value, 200), url, intelStr_(it.src, 80), level, tc, verify, now, part, origTitle]);
     });
     if (rows.length === 0) return { ok: false, error: "all_items_rejected", rejected: rejected };
   }
@@ -3533,16 +3549,25 @@ function writeIntelPart_(part, date, session, items, podcastEp, opts) {
       sh = ss.insertSheet(INTEL_SHEET_NAME);
       sh.getRange(1, 1, 1, INTEL_HEADERS.length).setValues([INTEL_HEADERS]).setFontWeight("bold");
       sh.setFrozenRows(1);
+    } else if (sh.getLastRow() < 1 || (typeof sh.getLastColumn === "function" && sh.getLastColumn() < INTEL_HEADERS.length)) {
+      ensureSheetHeaders_(sh, INTEL_HEADERS);
     }
-    sh.getRange("A:O").setNumberFormat("@");   // 全部存成文字，避免 00881 變成 881、時間被轉成日期
+    sh.getRange("A:P").setNumberFormat("@");   // 全部存成文字，避免 00881 變成 881、時間被轉成日期
     var cutoff = Utilities.formatDate(new Date(Date.now() - INTEL_KEEP_DAYS * 86400000), "Asia/Taipei", "yyyy/MM/dd");
     var unqCell = function(v) {
       var s = String(v === undefined || v === null ? "" : v);
       return s.charAt(0) === "'" ? s.substring(1) : s;
     };
+    var padRowCols = function(r) {
+      var copy = Array.isArray(r) ? r.slice(0, INTEL_HEADERS.length) : [];
+      while (copy.length < INTEL_HEADERS.length) copy.push("");
+      return copy;
+    };
     var kept = [], sameDayNotices = [], seenNoticeKeys = {}, removed = 0, last = sh.getLastRow();
     if (last >= 2) {
-      sh.getRange(2, 1, last - 1, INTEL_HEADERS.length).getValues().forEach(function(r) {
+      var readColsW = Math.min(INTEL_HEADERS.length, Math.max(1, typeof sh.getLastColumn === "function" ? sh.getLastColumn() : INTEL_HEADERS.length));
+      sh.getRange(2, 1, last - 1, readColsW).getValues().forEach(function(rawR) {
+        var r = padRowCols(rawR);
         var d = r[0] instanceof Date ? Utilities.formatDate(r[0], "Asia/Taipei", "yyyy/MM/dd") : String(r[0]);
         var rPart = String(r[14] || "");
         if (d < cutoff) { removed++; return; }
@@ -3567,13 +3592,73 @@ function writeIntelPart_(part, date, session, items, podcastEp, opts) {
     }
     var partRowsToWrite = rows;
     var addedCount = rows.length;
+    var duplicateCount = 0;
+    var droppedByCapCount = 0;
     if (part === "通知") {
       var newlyAdded = 0;
       var newlyAddedRows = [];
+      var replaceOldestOnCap = Boolean(opts && opts.replaceOldestOnCap === true);
+      var normNoticeWt = function(r) {
+        if (!r) return "";
+        var rawWt = r[13];
+        if (rawWt instanceof Date) {
+          return isNaN(rawWt.getTime()) ? "" : Utilities.formatDate(rawWt, "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
+        }
+        return unqCell(rawWt).trim();
+      };
+      var findOldestNoticeIndex = function(list) {
+        if (!list || !list.length) return -1;
+        var indexed = list.map(function(rowObj, idx) {
+          return { row: rowObj, idx: idx, wt: normNoticeWt(rowObj) };
+        });
+        indexed.sort(function(a, b) {
+          // 缺時間的排在最前面；都有時間則由舊到新；相同時間依列順序
+          if (!a.wt && b.wt) return -1;
+          if (a.wt && !b.wt) return 1;
+          if (a.wt !== b.wt) return a.wt < b.wt ? -1 : 1;
+          return a.idx - b.idx;
+        });
+        return indexed[0].idx;
+      };
       rows.forEach(function(nr) {
-        if (sameDayNotices.length >= 50) return;
         var nk = unqCell(nr[5]) + "|" + unqCell(nr[6]);
-        if (seenNoticeKeys[nk]) return;
+        if (seenNoticeKeys[nk]) {
+          duplicateCount++;
+          return;
+        }
+        if (sameDayNotices.length >= 50) {
+          // s17 / s17b #4：當每日上限滿且指定 replaceOldestOnCap（如「【通知】今日通知已達上限，部分 Telegram 異常未列出」），
+          // 依 writtenAt 由舊到新排序後取最舊的一則取代（缺時間排最前，同時間依列順序；若已存在同標題上限通知則原地更新）
+          if (replaceOldestOnCap && sameDayNotices.length > 0) {
+            var nrTitle = unqCell(nr[5]);
+            var existingIdx = -1;
+            for (var ei = 0; ei < sameDayNotices.length; ei++) {
+              if (unqCell(sameDayNotices[ei][5]) === nrTitle) {
+                existingIdx = ei;
+                break;
+              }
+            }
+            if (existingIdx >= 0) {
+              var oldSameTitle = sameDayNotices.splice(existingIdx, 1)[0];
+              if (oldSameTitle) {
+                delete seenNoticeKeys[unqCell(oldSameTitle[5]) + "|" + unqCell(oldSameTitle[6])];
+              }
+            } else {
+              var oldestIdx = findOldestNoticeIndex(sameDayNotices);
+              var evicted = oldestIdx >= 0 ? sameDayNotices.splice(oldestIdx, 1)[0] : sameDayNotices.shift();
+              if (evicted) {
+                delete seenNoticeKeys[unqCell(evicted[5]) + "|" + unqCell(evicted[6])];
+              }
+            }
+            seenNoticeKeys[nk] = true;
+            sameDayNotices.push(nr);
+            newlyAddedRows.push(nr);
+            newlyAdded++;
+            return;
+          }
+          droppedByCapCount++;
+          return;
+        }
         seenNoticeKeys[nk] = true;
         sameDayNotices.push(nr);
         newlyAddedRows.push(nr);
@@ -3595,6 +3680,8 @@ function writeIntelPart_(part, date, session, items, podcastEp, opts) {
       date: date,
       session: session,
       written: addedCount,
+      duplicates: duplicateCount,
+      droppedByCap: droppedByCapCount,
       totalPartRows: partRowsToWrite.length,
       rejected: rejected,
       replacedOrPurged: removed
@@ -3753,7 +3840,14 @@ function doPost(e) {
 function readLatestIntel_(ss) {
   var sh = ss.getSheetByName(INTEL_SHEET_NAME);
   if (!sh || sh.getLastRow() < 2) return null;
-  var vals = sh.getRange(2, 1, sh.getLastRow() - 1, INTEL_HEADERS.length).getValues();
+  var lastCol = typeof sh.getLastColumn === "function" ? sh.getLastColumn() : INTEL_HEADERS.length;
+  var readCols = Math.min(INTEL_HEADERS.length, Math.max(1, lastCol || INTEL_HEADERS.length));
+  var rawVals = sh.getRange(2, 1, sh.getLastRow() - 1, readCols).getValues();
+  var vals = rawVals.map(function(row) {
+    var copy = Array.isArray(row) ? row.slice(0, INTEL_HEADERS.length) : [];
+    while (copy.length < INTEL_HEADERS.length) copy.push("");
+    return copy;
+  });
   var dk = function(v) { return v instanceof Date ? Utilities.formatDate(v, "Asia/Taipei", "yyyy/MM/dd") : String(v); };
   var unq = function(s) { s = String(s); return s.charAt(0) === "'" ? s.substring(1) : s; };
 
@@ -3783,9 +3877,10 @@ function readLatestIntel_(ss) {
     if (wt > overallWritten) overallWritten = wt;
     var cd = unq(r[3]);
     if (typeof r[3] === "number" && cd.length < 4) cd = ("0000" + cd).slice(-4);
-    items.push({ part: part, session: String(r[1]), cat: String(r[2]), code: cd, name: String(r[4]), title: unq(r[5]),
-      summary: unq(r[6]), value: unq(r[7]), url: String(r[8]), src: String(r[9]), level: String(r[10]),
-      tc: String(r[11]), verify: String(r[12]) === "是" });
+    var origTitleVal = r.length > 15 ? unq(r[15] || "") : "";
+    items.push({ part: part, date: dk(r[0]), session: String(r[1]), cat: String(r[2]), code: cd, name: String(r[4]), title: unq(r[5]),
+      origTitle: origTitleVal, summary: unq(r[6]), value: unq(r[7]), url: String(r[8]), src: String(r[9]), level: String(r[10]),
+      tc: String(r[11]), verify: String(r[12]) === "是", writtenAt: wt });
   });
   var partsOut = {}, latestDate = "";
   Object.keys(parts).forEach(function(part) {
@@ -4942,6 +5037,604 @@ function exportStandaloneHtml() {
   Logger.log("✅ 已產生獨立網頁檔：" + file.getUrl());
 }
 
+/**
+ * U6 輔助純函式：取得台北今日日期字串 yyyy/MM/dd（支援測試傳入 todayOverride）
+ */
+function getTaipeiTodayDateKey_(todayOverride) {
+  if (todayOverride !== undefined && todayOverride !== null && String(todayOverride).trim() !== "") {
+    var ov = String(todayOverride).replace(/^'/, "").trim();
+    var mOv = ov.match(/^(\d{4})[\/.-](\d{1,2})[\/.-](\d{1,2})/);
+    if (mOv) {
+      return mOv[1] + "/" + ("0" + mOv[2]).slice(-2) + "/" + ("0" + mOv[3]).slice(-2);
+    }
+    return ov;
+  }
+  try {
+    if (typeof Utilities !== "undefined" && Utilities && typeof Utilities.formatDate === "function") {
+      return Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd");
+    }
+  } catch (eU) {}
+  var now = new Date();
+  var tp = new Date(now.getTime() + 8 * 3600000);
+  var y = tp.getUTCFullYear();
+  var m = ("0" + (tp.getUTCMonth() + 1)).slice(-2);
+  var d = ("0" + tp.getUTCDate()).slice(-2);
+  return y + "/" + m + "/" + d;
+}
+
+/**
+ * U6-2 純函式：將「三大法人」情報項目解析為單行摘要（合計張數 + 標籤 + 資料日期）與可展開明細
+ */
+function parseIntelInstLine_(item) {
+  if (!item || typeof item !== "object") return null;
+  var summary = String(item.summary || "").trim();
+  var val = String(item.value || "").trim();
+  var title = String(item.title || "").trim();
+
+  var totalLotsText = "";
+  var mValLots = val.match(/^([+-]?[\d,]+\s*張)/);
+  if (mValLots) {
+    totalLotsText = mValLots[1].replace(/\s+/g, " ");
+  } else {
+    var mSumLots = summary.match(/合計\s*([+-]?[\d,]+\s*張)/);
+    if (mSumLots) totalLotsText = mSumLots[1].replace(/\s+/g, " ");
+  }
+  if (!totalLotsText) totalLotsText = val || "-";
+
+  var numMatch = totalLotsText.replace(/,/g, "").match(/([+-]?\d+(?:\.\d+)?)/);
+  var totalLots = numMatch ? parseFloat(numMatch[1]) : 0;
+  if (isNaN(totalLots)) totalLots = 0;
+
+  var tags = [];
+  var addTag = function(t) {
+    var s = String(t || "").trim();
+    if (s && tags.indexOf(s) === -1) tags.push(s);
+  };
+  var mBracket = summary.match(/【([^】]+)】/);
+  if (mBracket && mBracket[1]) {
+    mBracket[1].split(/[、,，]/).forEach(addTag);
+  }
+  var mValParen = val.match(/（([^）]+)）/);
+  if (mValParen && mValParen[1]) {
+    mValParen[1].split(/[、,，]/).forEach(addTag);
+  }
+
+  var breakdownText = summary.replace(/\s*【[^】]+】\s*$/, "").trim();
+  var mDate = title.match(/^(\d{4}\/\d{2}\/\d{2})/);
+  var dateText = mDate ? mDate[1] : String(item.date || "").trim();
+  var shortDateText = dateText.length >= 10 ? dateText.slice(5) : dateText;
+
+  return {
+    dateText: dateText,
+    shortDateText: shortDateText,
+    totalLots: totalLots,
+    totalLotsText: totalLotsText,
+    isUp: totalLots > 0,
+    isDown: totalLots < 0,
+    tags: tags,
+    breakdownText: breakdownText
+  };
+}
+
+/**
+ * U6-2 純函式：將「月營收」情報項目解析為單行摘要（月份、年增率 %、新高/連增標籤、資料日期）與可展開明細
+ */
+function parseIntelRevLine_(item) {
+  if (!item || typeof item !== "object") return null;
+  var summary = String(item.summary || "").trim();
+  var val = String(item.value || "").trim();
+  var title = String(item.title || "").trim();
+
+  var mMonth = (title + " " + summary).match(/(\d{4}\/\d{2})/);
+  var monthKey = mMonth ? mMonth[1] : "";
+  var dateText = String(item.date || "").trim();
+  var shortDateText = dateText.length >= 10 ? dateText.slice(5) : dateText;
+
+  var yoyText = "";
+  var mYoySum = summary.match(/年增\s*([+-]?\d+(?:\.\d+)?%|-)/);
+  if (mYoySum) {
+    yoyText = mYoySum[1];
+  } else {
+    var mYoyVal = val.match(/^([+-]?\d+(?:\.\d+)?%|-)/);
+    if (mYoyVal) yoyText = mYoyVal[1];
+  }
+  if (!yoyText) yoyText = "-";
+
+  var yoyNum = null;
+  var mNum = yoyText.match(/([+-]?\d+(?:\.\d+)?)/);
+  if (mNum) {
+    var parsed = parseFloat(mNum[1]);
+    if (!isNaN(parsed)) yoyNum = parsed;
+  }
+
+  var tags = [];
+  var addTag = function(t) {
+    var s = String(t || "").trim();
+    if (s && tags.indexOf(s) === -1) tags.push(s);
+  };
+  var mBracket = summary.match(/【([^】]+)】/);
+  if (mBracket && mBracket[1]) {
+    mBracket[1].split(/[、,，]/).forEach(addTag);
+  }
+  var mValParen = val.match(/（([^）]+)）/);
+  if (mValParen && mValParen[1]) {
+    mValParen[1].split(/[、,，]/).forEach(addTag);
+  }
+
+  var detailText = summary.replace(/\s*【[^】]+】\s*$/, "").trim();
+
+  return {
+    monthKey: monthKey,
+    dateText: dateText,
+    shortDateText: shortDateText,
+    yoyText: yoyText,
+    yoyNum: yoyNum,
+    isUp: yoyNum !== null && yoyNum > 0,
+    isDown: yoyNum !== null && yoyNum < 0,
+    tags: tags,
+    detailText: detailText
+  };
+}
+
+/**
+ * U6-4 純函式：新聞摘要預設限兩行，點擊展開全文
+ */
+function formatIntelSummaryTwoLines_(summary, isExpanded, maxChars) {
+  var limit = (typeof maxChars === "number" && maxChars > 10) ? maxChars : 76;
+  var full = String(summary === undefined || summary === null ? "" : summary).trim();
+  if (!full) {
+    return { fullText: "", displayText: "", isClamped: false, needsClamp: false };
+  }
+  var lines = full.split(/\r?\n/);
+  var needsClamp = full.length > limit || lines.length > 2;
+  if (!needsClamp || isExpanded) {
+    return { fullText: full, displayText: full, isClamped: false, needsClamp: Boolean(needsClamp) };
+  }
+  var base = lines.length > 2 ? lines.slice(0, 2).join(" ") : full;
+  if (base.length > limit) {
+    base = base.slice(0, limit);
+  }
+  return {
+    fullText: full,
+    displayText: base + "…",
+    isClamped: true,
+    needsClamp: true
+  };
+}
+
+/**
+ * U6-6 & s17b #1 純函式：判斷【通知】排程失敗是否已由同一天、同時段更晚寫入的「消息摘要」補跑成功
+ * - 只有標題符合 ^【通知】AI 情報排程執行失敗（(早盤|盤後|週報) 的 AI 排程失敗通知，才參與「已補跑成功」判斷
+ * - 時段一律從標題取得，絕不退回使用 it.session
+ * - Telegram、體檢、上限提醒等其他通知一律不自動收合
+ */
+function evaluateIntelNoticesResolution_(allItems) {
+  var list = Array.isArray(allItems) ? allItems : [];
+  var summaryWrites = [];
+  list.forEach(function(it) {
+    if (!it || typeof it !== "object") return;
+    var t = String(it.title || "").trim();
+    if (t.indexOf("【通知】") === 0 || it.part === "通知") return;
+    var isMsgSummary = it.part === "消息摘要" || (!it.part && it.cat === "個股");
+    var isThemeSummary = it.part === "題材消息" || (!it.part && it.cat === "題材");
+    if ((isMsgSummary || isThemeSummary) && it.writtenAt) {
+      summaryWrites.push({
+        date: String(it.date || "").trim(),
+        session: String(it.session || "").trim(),
+        writtenAt: String(it.writtenAt || "").trim(),
+        isMsgSummary: isMsgSummary,
+        isThemeSummary: isThemeSummary
+      });
+    }
+  });
+
+  var aiFailTitleRe = /^【通知】AI 情報排程執行失敗（(早盤|盤後|週報)/;
+  var notices = [];
+  list.forEach(function(it, idx) {
+    if (!it || typeof it !== "object") return;
+    var title = String(it.title || "").trim();
+    if (title.indexOf("【通知】") !== 0 && it.part !== "通知") return;
+
+    var mFail = title.match(aiFailTitleRe);
+    var isScheduleFailure = Boolean(mFail);
+    var targetSession = mFail ? mFail[1] : "";
+
+    var noticeDate = String(it.date || "").trim();
+    var noticeWrittenAt = String(it.writtenAt || "").trim();
+    var resolvedBy = "";
+
+    if (isScheduleFailure && targetSession && noticeWrittenAt) {
+      for (var i = 0; i < summaryWrites.length; i++) {
+        var sw = summaryWrites[i];
+        var sameDay = (noticeDate && sw.date) ? (noticeDate === sw.date) : (!noticeDate && !sw.date);
+        if (!sameDay || !(sw.writtenAt > noticeWrittenAt)) continue;
+        var sessionMatch = false;
+        if (targetSession === "早盤" || targetSession === "盤後") {
+          sessionMatch = sw.isMsgSummary && sw.session === targetSession;
+        } else if (targetSession === "週報") {
+          sessionMatch = (sw.isThemeSummary || sw.isMsgSummary) && (sw.session === "週報" || sw.session === "盤後");
+        }
+        if (sessionMatch) {
+          if (!resolvedBy || sw.writtenAt > resolvedBy) {
+            resolvedBy = sw.writtenAt;
+          }
+        }
+      }
+    }
+
+    var isResolved = Boolean(resolvedBy);
+    notices.push({
+      id: "notice_" + idx,
+      item: it,
+      title: title,
+      summary: String(it.summary || "").trim(),
+      value: String(it.value || "").trim(),
+      date: noticeDate,
+      session: String(it.session || "").trim(),
+      targetSession: targetSession,
+      writtenAt: noticeWrittenAt,
+      isScheduleFailure: isScheduleFailure,
+      resolved: isResolved,
+      collapsed: isResolved,
+      badgeText: isResolved ? "✓ 已補跑成功" : "",
+      resolvedByWrittenAt: resolvedBy
+    });
+  });
+
+  return notices;
+}
+
+/**
+ * U6-1 ~ U6-4 & s17b #2 純函式：將持股、觀察清單、題材對照與每日情報（三大法人、月營收、個股新聞）組合成每檔一張的個股卡資料
+ * - 今日重點與排序中的「有官方重訊」「風險新聞」只採用日期等於台北今天（todayKey）的項目
+ * - 舊日期的新聞照常放進卡片，但標記 isToday = false 與 shortDate（如「12/01」），不算進今日重點
+ */
+function buildIntelStockCards_(data, todayOverride) {
+  var d = data || {};
+  var todayKey = getTaipeiTodayDateKey_(todayOverride !== undefined ? todayOverride : d.today);
+  var stocks = Array.isArray(d.stocks) ? d.stocks : [];
+  var watchlist = Array.isArray(d.watchlist) ? d.watchlist : [];
+  var themeObj = d.themes || {};
+  var themeItems = Array.isArray(themeObj.items) ? themeObj.items : [];
+  var codeConfirmedMap = themeObj.codeThemes || {};
+  var rawIntelItems = (d.intel && Array.isArray(d.intel.items)) ? d.intel.items : [];
+  var partsMap = (d.intel && d.intel.parts) || {};
+
+  var byCode = {};
+  var order = [];
+  var normCode = function(c) {
+    return String(c === undefined || c === null ? "" : c).replace(/^'/, "").trim().toUpperCase();
+  };
+
+  var ensureCard = function(code, name, role) {
+    var c = normCode(code);
+    if (!c) return null;
+    if (!byCode[c]) {
+      byCode[c] = {
+        code: c,
+        name: String(name || "").trim(),
+        isHolding: role === "持股",
+        isWatchlist: role === "觀察",
+        role: role || "持股",
+        themes: [],
+        instItem: null,
+        instLine: null,
+        revItem: null,
+        revLine: null,
+        newsItems: [],
+        podItems: [],
+        hasOfficialNews: false,
+        hasTodayNews: false,
+        hasInstTags: false,
+        hasRevTags: false,
+        hasChipTag: false,
+        hasVerifyNews: false,
+        hasRiskKeyword: false,
+        todayKey: todayKey,
+        originalIndex: order.length
+      };
+      order.push(c);
+    } else {
+      if (name && !byCode[c].name) byCode[c].name = String(name).trim();
+      if (role === "持股") {
+        byCode[c].isHolding = true;
+        byCode[c].role = "持股";
+      } else if (role === "觀察") {
+        byCode[c].isWatchlist = true;
+        if (!byCode[c].isHolding) byCode[c].role = "觀察";
+      }
+    }
+    return byCode[c];
+  };
+
+  stocks.forEach(function(s) {
+    if (s && s.code) ensureCard(s.code, s.name, "持股");
+  });
+  watchlist.forEach(function(w) {
+    if (w && w.code) ensureCard(w.code, w.name, "觀察");
+  });
+
+  // 掛載個股題材（已確認：實線邊框；AI 建議待確認：虛線邊框 + ?）
+  var themeRowByCode = {};
+  themeItems.forEach(function(tr) {
+    var c = normCode(tr && tr.code);
+    if (c) themeRowByCode[c] = tr;
+  });
+
+  rawIntelItems.forEach(function(it) {
+    if (!it || typeof it !== "object") return;
+    var c = normCode(it.code);
+    if (!c) return;
+    var title = String(it.title || "").trim();
+    if (title.indexOf("【通知】") === 0 || it.part === "通知") return;
+    if (it.cat === "個股" || it.cat === "三大法人" || it.cat === "月營收" || it.cat === "待查證" || it.cat === "股癌" || it.cat === "交叉比對") {
+      ensureCard(c, it.name, "觀察");
+    }
+  });
+
+  order.forEach(function(c) {
+    var card = byCode[c];
+    var seenTheme = {};
+    var addCardTheme = function(thName, isConfirmed) {
+      var tn = String(thName || "").trim();
+      if (!tn || seenTheme[tn]) return;
+      seenTheme[tn] = true;
+      card.themes.push({
+        name: tn,
+        isConfirmed: Boolean(isConfirmed),
+        status: isConfirmed ? "已確認" : "待確認",
+        displayText: isConfirmed ? tn : (tn + " ?"),
+        borderStyle: isConfirmed ? "solid" : "dashed"
+      });
+    };
+
+    var tr = themeRowByCode[c];
+    if (tr && Array.isArray(tr.themes) && tr.themes.length) {
+      var isConf = tr.status === "已確認" || tr.isConfirmed === true;
+      tr.themes.forEach(function(th) { addCardTheme(th, isConf); });
+    }
+    if (Array.isArray(codeConfirmedMap[c])) {
+      codeConfirmedMap[c].forEach(function(th) { addCardTheme(th, true); });
+    }
+  });
+
+  // 將三大法人、月營收與個股新聞歸入對應個股卡
+  var riskRe = /處置|注意|停牌/;
+  rawIntelItems.forEach(function(it, idx) {
+    if (!it || typeof it !== "object") return;
+    var c = normCode(it.code);
+    if (!c || !byCode[c]) return;
+    var card = byCode[c];
+    var title = String(it.title || "").trim();
+    if (title.indexOf("【通知】") === 0 || it.part === "通知") return;
+
+    if (it.cat === "三大法人") {
+      card.instItem = it;
+      card.instLine = parseIntelInstLine_(it);
+    } else if (it.cat === "月營收") {
+      card.revItem = it;
+      card.revLine = parseIntelRevLine_(it);
+    } else if (it.cat === "個股" || it.cat === "待查證") {
+      var origTitle = String(it.origTitle || "").trim();
+      var summary = String(it.summary || "").trim();
+      var value = String(it.value || "").trim();
+      var rawUrl = String(it.url || "").trim();
+      var safeUrl = /^https:\/\//i.test(rawUrl) ? rawUrl : "";
+      var level = it.level === "官方" ? "官方" : "第三方";
+      var verify = Boolean(it.verify);
+      var badgeType = (level === "官方" && !verify) ? "official" : (verify ? "verify" : "third");
+      var badgeLabel = (level === "官方" && !verify) ? "官方" : (verify ? "需查證" : "第三方");
+      var hasRisk = riskRe.test(title + " " + origTitle + " " + summary);
+      var itemDate = String(it.date || (it.part && partsMap[it.part] && partsMap[it.part].date) || "").trim();
+      var isToday = Boolean(itemDate && itemDate === todayKey);
+      var shortDate = itemDate ? (itemDate.length >= 10 ? itemDate.slice(5) : itemDate) : "日期未知";
+
+      card.newsItems.push({
+        id: c + "_news_" + idx,
+        cat: String(it.cat || "個股"),
+        code: c,
+        name: card.name || String(it.name || ""),
+        date: itemDate,
+        shortDate: shortDate,
+        isToday: isToday,
+        title: title,
+        origTitle: origTitle,
+        summary: summary,
+        value: value,
+        url: safeUrl,
+        src: String(it.src || "").trim(),
+        level: level,
+        verify: verify,
+        badgeType: badgeType,
+        badgeLabel: badgeLabel,
+        hasRiskKeyword: hasRisk,
+        writtenAt: String(it.writtenAt || "").trim()
+      });
+    } else if (it.cat === "股癌" || it.cat === "交叉比對") {
+      card.podItems.push(it);
+    }
+  });
+
+  return order.map(function(c) {
+    var card = byCode[c];
+    // s17b #2 & s17c：排序與今日重點中的「有官方重訊」「風險新聞」只採用日期等於台北今天的項目（無日期視為 isToday=false、標示「日期未知」）
+    card.hasOfficialNews = card.newsItems.some(function(n) { return n.isToday === true && n.level === "官方"; });
+    card.hasTodayNews = card.newsItems.some(function(n) { return n.isToday === true; });
+    card.hasInstTags = Boolean(card.instLine && Array.isArray(card.instLine.tags) && card.instLine.tags.length > 0);
+    card.hasRevTags = Boolean(card.revLine && Array.isArray(card.revLine.tags) && card.revLine.tags.length > 0);
+    card.hasChipTag = card.hasInstTags;
+    card.hasVerifyNews = card.newsItems.some(function(n) { return n.verify === true; });
+    card.hasRiskKeyword = card.newsItems.some(function(n) { return n.isToday === true && n.hasRiskKeyword === true; });
+    return card;
+  });
+}
+
+/**
+ * U6-5 & s17b #2 純函式：個股卡依「今日有官方重訊 → 有法人標籤 → 只有今日一般新聞（或營收標籤）→ 僅有舊日期新聞」排序；
+ * 完全沒有新聞也沒有標籤的股票收進底部「其他 N 檔」摺疊區
+ */
+function sortAndPartitionIntelCards_(cards, todayOverride) {
+  var list = Array.isArray(cards) ? cards : [];
+  var explicitToday = (todayOverride !== undefined && todayOverride !== null && String(todayOverride).trim() !== "")
+    ? getTaipeiTodayDateKey_(todayOverride)
+    : "";
+  var activeCards = [];
+  var otherCards = [];
+
+  list.forEach(function(c, i) {
+    if (!c || typeof c !== "object") return;
+    var news = Array.isArray(c.newsItems) ? c.newsItems : [];
+    var hasAnyNews = news.length > 0;
+    var isNewsToday = function(n) {
+      if (!n) return false;
+      if (explicitToday) return Boolean(n.date && n.date === explicitToday);
+      return n.isToday === true;
+    };
+    var hasTodayOfficial = explicitToday
+      ? news.some(function(n) { return isNewsToday(n) && n.level === "官方"; })
+      : Boolean(c.hasOfficialNews !== undefined ? c.hasOfficialNews : news.some(function(n) { return isNewsToday(n) && n.level === "官方"; }));
+    var hasTodayNews = explicitToday
+      ? news.some(isNewsToday)
+      : Boolean(c.hasTodayNews !== undefined ? c.hasTodayNews : news.some(isNewsToday));
+    var hasInstTag = Boolean(c.hasInstTags || (c.instLine && Array.isArray(c.instLine.tags) && c.instLine.tags.length > 0));
+    var hasRevTag = Boolean(c.hasRevTags || (c.revLine && Array.isArray(c.revLine.tags) && c.revLine.tags.length > 0));
+
+    if (!hasTodayOfficial && !hasInstTag && !hasTodayNews && !hasRevTag && !hasAnyNews) {
+      otherCards.push(c);
+    } else {
+      var rank = hasTodayOfficial ? 1 : (hasInstTag ? 2 : ((hasTodayNews || hasRevTag) ? 3 : 4));
+      activeCards.push({ card: c, rank: rank, idx: typeof c.originalIndex === "number" ? c.originalIndex : i });
+    }
+  });
+
+  activeCards.sort(function(a, b) {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    return a.idx - b.idx;
+  });
+
+  return {
+    activeCards: activeCards.map(function(x) { return x.card; }),
+    otherCards: otherCards
+  };
+}
+
+/**
+ * U6-5 純函式：頂部篩選列過濾（全部 / 有重訊 / 籌碼標籤 / 需查證）
+ */
+function filterIntelStockCards_(cards, filterKey) {
+  var list = Array.isArray(cards) ? cards : [];
+  var fk = String(filterKey || "ALL").trim().toUpperCase();
+  if (!fk || fk === "ALL" || fk === "全部") return list.slice();
+
+  return list.filter(function(c) {
+    if (!c || typeof c !== "object") return false;
+    var news = Array.isArray(c.newsItems) ? c.newsItems : [];
+    if (fk === "OFFICIAL" || fk === "有重訊") {
+      return Boolean(c.hasOfficialNews !== undefined ? c.hasOfficialNews : news.some(function(n) { return n.isToday === true && n.level === "官方"; }));
+    }
+    if (fk === "CHIP_TAG" || fk === "籌碼標籤") {
+      return Boolean(c.hasInstTags || c.hasChipTag || (c.instLine && Array.isArray(c.instLine.tags) && c.instLine.tags.length > 0));
+    }
+    if (fk === "VERIFY" || fk === "需查證") {
+      return Boolean(c.hasVerifyNews || news.some(function(n) { return n.verify === true; }));
+    }
+    return true;
+  });
+}
+
+/**
+ * U6-5 & s17b #2 純函式：產生頁面最上方「今日焦點」（最多 3 條：今日官方重訊、今日含處置/注意/停牌的新聞、投信連買 ≥ 3 日、土洋同買/同賣）
+ * - 官方重訊與風險新聞只採用日期等於台北今天的項目；舊日期與無日期新聞絕不列入今日焦點
+ */
+function buildIntelHighlights_(cards, todayOverride) {
+  var list = Array.isArray(cards) ? cards : [];
+  var explicitToday = (todayOverride !== undefined && todayOverride !== null && String(todayOverride).trim() !== "")
+    ? getTaipeiTodayDateKey_(todayOverride)
+    : "";
+  var candidates = [];
+  var seen = {};
+  var riskRe = /處置|注意|停牌/;
+
+  list.forEach(function(c, cIdx) {
+    if (!c || typeof c !== "object") return;
+    var code = String(c.code || "").trim();
+    var name = String(c.name || code).trim();
+    var news = Array.isArray(c.newsItems) ? c.newsItems : [];
+
+    // 1. 今日官方重訊與今日含「處置／注意／停牌」風險新聞（s17b #2 & s17c：舊日期與無日期新聞不計入今日焦點）
+    news.forEach(function(n) {
+      if (!n) return;
+      var isItemToday = explicitToday ? Boolean(n.date && n.date === explicitToday) : (n.isToday === true);
+      if (!isItemToday) return;
+      var title = String(n.title || "").trim();
+      var origTitle = String(n.origTitle || "").trim();
+      var summary = String(n.summary || "").trim();
+      var isOff = n.level === "官方";
+      var isRisk = Boolean(n.hasRiskKeyword || riskRe.test(title + " " + origTitle + " " + summary));
+      if (isOff) {
+        var keyOff = code + "|off|" + title;
+        if (!seen[keyOff]) {
+          seen[keyOff] = true;
+          candidates.push({
+            type: "official",
+            priority: isRisk ? 1 : 2,
+            order: cIdx,
+            code: code,
+            name: name,
+            badge: "重訊",
+            text: name + "(" + code + ")：" + title
+          });
+        }
+      } else if (isRisk) {
+        var keyRisk = code + "|risk|" + title;
+        if (!seen[keyRisk]) {
+          seen[keyRisk] = true;
+          candidates.push({
+            type: "risk",
+            priority: 1,
+            order: cIdx,
+            code: code,
+            name: name,
+            badge: "風險",
+            text: name + "(" + code + ")：" + title
+          });
+        }
+      }
+    });
+
+    // 2. 法人標籤（投信連買 ≥ 3 日、土洋同買／同賣）
+    var instTags = (c.instLine && Array.isArray(c.instLine.tags)) ? c.instLine.tags : [];
+    var matchedTags = instTags.filter(function(t) {
+      var s = String(t || "");
+      return s.indexOf("投信連買") !== -1 || s.indexOf("土洋同買") !== -1 || s.indexOf("土洋同賣") !== -1;
+    });
+    if (matchedTags.length > 0) {
+      var tagStr = matchedTags.join("、");
+      var lotsStr = (c.instLine && c.instLine.totalLotsText) ? ("（法人合計 " + c.instLine.totalLotsText + "）") : "";
+      var keyChip = code + "|chip|" + tagStr;
+      if (!seen[keyChip]) {
+        seen[keyChip] = true;
+        candidates.push({
+          type: "chip_tag",
+          priority: 3,
+          order: cIdx,
+          code: code,
+          name: name,
+          badge: "籌碼",
+          text: name + "(" + code + ")：" + tagStr + lotsStr
+        });
+      }
+    }
+  });
+
+  candidates.sort(function(a, b) {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    return a.order - b.order;
+  });
+
+  return candidates.slice(0, 3);
+}
+
 function buildMobileAppHtml(data, standalone) {
   // 嵌入 <script> 前跳脫 < > & 與行分隔字元，避免內容含 "</script>" 時破壞頁面或被注入
   var fixedApiUrlJson = JSON.stringify(standalone ? (CONFIG.STANDALONE_API_URL || "") : "").replace(/</g, "\\u003c");
@@ -5284,6 +5977,40 @@ function buildMobileAppHtml(data, standalone) {
     .chip-verify { color: #fca5a5; border-color: #7f1d1d; }
     .chip-tc { color: #c4b5fd; border-color: #4c1d95; }
     .chip-notc { color: #718096; border-style: dashed; }
+    /* ★ U6 情報頁改版樣式 ★ */
+    .u6-highlights-card { background: linear-gradient(135deg, #1b2234 0%, #141721 100%); border: 1px solid #2e384d; border-radius: 10px; padding: 8px 10px; margin-bottom: 8px; }
+    .u6-highlights-title { font-size: 12px; font-weight: 800; color: #fbbf24; margin-bottom: 5px; display: flex; align-items: center; gap: 5px; }
+    .u6-hl-row { font-size: 12px; color: #f1f5f9; padding: 3px 0; line-height: 1.4; display: flex; align-items: baseline; gap: 6px; }
+    .u6-hl-badge { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 6px; flex-shrink: 0; }
+    .u6-hl-badge.official { color: #4ade80; border: 1px solid #166534; background: rgba(22,101,52,0.2); }
+    .u6-hl-badge.risk { color: #fca5a5; border: 1px solid #991b1b; background: rgba(153,27,27,0.25); }
+    .u6-hl-badge.chip_tag { color: #93c5fd; border: 1px solid #1e40af; background: rgba(30,64,175,0.2); }
+    .u6-filter-bar { display: flex; gap: 5px; margin: 6px 0 8px; overflow-x: auto; padding-bottom: 2px; }
+    .u6-stock-card { background: #141721; border: 1px solid #1e2433; border-radius: 10px; padding: 9px 11px; margin-bottom: 7px; }
+    .u6-stock-head { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 7px; margin-bottom: 6px; }
+    .u6-stock-name { font-size: 15px; font-weight: 800; color: #ffffff; }
+    .u6-stock-code { font-size: 11px; font-weight: 600; color: #64748b; background: #0d1017; padding: 1px 5px; border-radius: 4px; }
+    .u6-role-chip { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 6px; }
+    .u6-role-hold { color: #93c5fd; background: rgba(37,99,235,0.18); border: 1px solid rgba(59,130,246,0.4); }
+    .u6-role-watch { color: #fcd34d; background: rgba(217,119,6,0.16); border: 1px solid rgba(245,158,11,0.4); }
+    .u6-theme-chip { font-size: 10px; padding: 1px 6px; border-radius: 8px; color: #cbd5e1; border: 1px solid #334155; background: rgba(30,41,59,0.5); }
+    .u6-theme-chip.pending { border-style: dashed; color: #94a3b8; border-color: #475569; }
+    .u6-metric-line { font-size: 12px; color: #cbd5e1; padding: 3px 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+    .u6-metric-label { font-size: 11px; color: #8e94a5; font-weight: 600; min-width: 52px; }
+    .u6-metric-detail { font-size: 11px; color: #94a3b8; background: rgba(15,23,42,0.55); border-radius: 6px; padding: 5px 8px; margin: 2px 0 4px; line-height: 1.45; }
+    .u6-news-list { margin-top: 5px; border-top: 1px dashed #1e293b; padding-top: 5px; display: flex; flex-direction: column; gap: 6px; }
+    .u6-news-item { padding: 4px 6px; border-radius: 6px; background: rgba(15,23,42,0.35); }
+    .u6-news-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px; line-height: 1.35; }
+    .u6-news-title { font-size: 13px; font-weight: 700; color: #f1f5f9; }
+    .u6-news-val { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 6px; background: rgba(59,130,246,0.16); color: #93c5fd; border: 1px solid rgba(59,130,246,0.35); }
+    .u6-news-orig { font-size: 11px; color: #64748b; margin-top: 2px; line-height: 1.3; }
+    .u6-news-sum { font-size: 12px; color: #a0aec0; margin-top: 3px; line-height: 1.45; cursor: pointer; }
+    .u6-news-sum.clamped { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .u6-badge-off { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 6px; color: #4ade80; border: 1px solid #166534; background: rgba(22,101,52,0.18); }
+    .u6-badge-verify { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 6px; color: #fbbf24; border: 1px solid #92400e; background: rgba(146,64,14,0.2); }
+    .u6-notice-resolved { background: #11151f; border: 1px dashed #2e384d; border-radius: 8px; padding: 6px 9px; margin-bottom: 5px; font-size: 12px; color: #94a3b8; cursor: pointer; }
+    .u6-notice-unresolved { background: rgba(127,29,29,0.22); border: 1px solid rgba(239,68,68,0.45); border-left: 3px solid #ef4444; border-radius: 8px; padding: 7px 9px; margin-bottom: 6px; }
+    .u6-other-box { background: #141721; border: 1px dashed #2e384d; border-radius: 9px; padding: 7px 10px; margin-bottom: 10px; }
     .rk-chip { display: inline-block; margin-left: 5px; padding: 1px 6px; border-radius: 8px; font-size: 10px; font-weight: 700; border: 1px solid; white-space: nowrap; vertical-align: middle; }
     .rk-c-disposed { background: #c2410c; border-color: #fb923c; color: #fff; }
     .rk-c-high { background: rgba(217,119,6,0.18); border-color: #d97706; color: #fbbf24; }
@@ -5653,6 +6380,15 @@ function buildMobileAppHtml(data, standalone) {
     ${estimateLotTradeCost_.toString()}
     ${computeTradeStats_.toString()}
     ${computeMaxDrawdown_.toString()}
+    ${getTaipeiTodayDateKey_.toString()}
+    ${parseIntelInstLine_.toString()}
+    ${parseIntelRevLine_.toString()}
+    ${formatIntelSummaryTwoLines_.toString()}
+    ${evaluateIntelNoticesResolution_.toString()}
+    ${buildIntelStockCards_.toString()}
+    ${sortAndPartitionIntelCards_.toString()}
+    ${filterIntelStockCards_.toString()}
+    ${buildIntelHighlights_.toString()}
 
     /* HTML 跳脫：所有來自試算表的文字插入 innerHTML 前都經過此函式 */
     function esc(v) {
@@ -5789,15 +6525,12 @@ function buildMobileAppHtml(data, standalone) {
     }
     applyActiveTabDom_(currentTab);
 
-    /* ★ 每日情報 ★ */
-    /* 順序需與 stock-widget.jsx 的 INTEL_SECTIONS 保持一致 */
+    /* ★ 每日情報 (U6 情報頁改版：今日焦點、個股卡化、法人/營收一行化、結論句+原標題、兩行摘要展開、通知補跑自動摺疊) ★ */
+    /* 外部研究與主題區塊（排在個股卡之後） */
     var INTEL_SECTIONS = [
       { cat: "摘要",     title: "今日重點" },
-      { cat: "大盤",     title: "大盤" },
       { cat: "題材",     title: "題材消息", note: "依已確認題材聚合；旁列同題材持股與觀察股" },
-      { cat: "個股",     title: "持股新聞" },
-      { cat: "三大法人", title: "三大法人買賣超", note: "資料來源：FinMind" },
-      { cat: "月營收",   title: "月營收", note: "資料來源：FinMind" },
+      { cat: "大盤",     title: "大盤" },
       { cat: "美股",     title: "美股" },
       { cat: "ADR",      title: "ADR 與溢價", note: "溢價＝ADR 換算台幣 ÷ 台股收盤 − 1" },
       { cat: "股癌",     title: "股癌重點", note: "第三方筆記皆需查證；時間碼只顯示來源原文" },
@@ -5806,9 +6539,44 @@ function buildMobileAppHtml(data, standalone) {
     ];
     var openIntelCodes = {};
     var selectedIntelTheme = "ALL";
+    var selectedIntelU6Filter = lsGet("APP_INTEL_U6_FILTER", "ALL");
+    var expandedIntelInstCodes = {};
+    var expandedIntelRevCodes = {};
+    var expandedIntelNewsIds = {};
+    var expandedIntelNoticeIds = {};
+    var intelOtherStocksOpen = false;
 
     function setIntelThemeFilter(th) {
       selectedIntelTheme = th || "ALL";
+      renderIntel(currentData);
+    }
+    function setIntelU6Filter(fk) {
+      selectedIntelU6Filter = fk || "ALL";
+      lsSet("APP_INTEL_U6_FILTER", selectedIntelU6Filter);
+      renderIntel(currentData);
+    }
+    function toggleIntelInstDetail(code) {
+      if (!code) return;
+      expandedIntelInstCodes[code] = !expandedIntelInstCodes[code];
+      renderIntel(currentData);
+    }
+    function toggleIntelRevDetail(code) {
+      if (!code) return;
+      expandedIntelRevCodes[code] = !expandedIntelRevCodes[code];
+      renderIntel(currentData);
+    }
+    function toggleIntelNewsSummary(newsId) {
+      if (!newsId) return;
+      expandedIntelNewsIds[newsId] = !expandedIntelNewsIds[newsId];
+      renderIntel(currentData);
+    }
+    function toggleIntelNoticeDetail(noticeId) {
+      if (!noticeId) return;
+      expandedIntelNoticeIds[noticeId] = !expandedIntelNoticeIds[noticeId];
+      renderIntel(currentData);
+    }
+    function toggleIntelOtherStocks() {
+      intelOtherStocksOpen = !intelOtherStocksOpen;
       renderIntel(currentData);
     }
 
@@ -5833,10 +6601,102 @@ function buildMobileAppHtml(data, standalone) {
       else if (it.level === "第三方") h += '<span class="chip chip-third">第三方</span>';
       if (it.verify) h += '<span class="chip chip-verify">需查證</span>';
       if (it.tc) h += '<span class="chip ' + (it.tc === "無時間碼" ? "chip-notc" : "chip-tc") + '">' + (it.tc === "無時間碼" ? "無時間碼" : "⏱ " + esc(it.tc)) + '</span>';
-      if (it.url) h += '<a href="' + esc(it.url) + '" target="_blank" rel="noopener noreferrer">' + esc(it.src || "來源") + ' ↗</a>';
+      if (it.url && String(it.url).toLowerCase().indexOf("https://") === 0) h += '<a href="' + esc(it.url) + '" target="_blank" rel="noopener noreferrer">' + esc(it.src || "來源") + ' ↗</a>';
       else if (it.src) h += '<span class="chip">' + esc(it.src) + '</span>';
       return h;
     }
+
+    function renderIntelStockCardHtml_(c) {
+      var roleCls = c.role === "持股" ? "u6-role-hold" : "u6-role-watch";
+      var themeChipsHtml = (c.themes || []).map(function(th) {
+        var pCls = th.isConfirmed ? "" : " pending";
+        return '<span class="u6-theme-chip' + pCls + '">🏷 ' + esc(th.displayText) + '</span>';
+      }).join("");
+
+      var codeArg = esc(JSON.stringify(String(c.code)));
+      // 第一行：三大法人（合計張數紅買綠賣 + 資料日期 + 標籤，點擊展開外資/投信/自營商明細）
+      var instHtml = "";
+      if (c.instLine) {
+        var il = c.instLine;
+        var lotsCls = colorClass(il.isUp, il.isDown);
+        var instExp = Boolean(expandedIntelInstCodes[c.code]);
+        var instDateLabel = il.shortDateText ? (' (' + esc(il.shortDateText) + ')') : '';
+        var instTagsHtml = (il.tags || []).map(function(t) {
+          return '<span class="chip chip-off" style="font-size:10px">' + esc(t) + '</span>';
+        }).join("");
+        instHtml = '<div class="u6-metric-line" onclick="toggleIntelInstDetail(' + codeArg + ')">' +
+          '<span class="u6-metric-label">三大法人' + instDateLabel + '</span>' +
+          '<b class="' + lotsCls + '">' + esc(il.totalLotsText) + '</b>' +
+          instTagsHtml +
+          '<span style="font-size:10px;color:#64748b;margin-left:auto">' + (instExp ? '▾ 收合明細' : '▸ 展開明細') + '</span>' +
+        '</div>' +
+        (instExp && il.breakdownText ? '<div class="u6-metric-detail">' + esc(il.breakdownText) + '</div>' : '');
+      } else {
+        instHtml = '<div class="u6-metric-line" style="cursor:default"><span class="u6-metric-label">三大法人</span><span style="color:#64748b;font-size:11px">尚無今日法人資料</span></div>';
+      }
+
+      // 第二行：月營收（只顯示月份、年增率 %、近 12 月新高或連 N 月年增標籤，點擊展開明細）
+      var revHtml = "";
+      if (c.revLine) {
+        var rl = c.revLine;
+        var yoyCls = colorClass(rl.isUp, rl.isDown);
+        var revExp = Boolean(expandedIntelRevCodes[c.code]);
+        var revTagsHtml = (rl.tags || []).map(function(t) {
+          return '<span class="chip chip-third" style="font-size:10px">' + esc(t) + '</span>';
+        }).join("");
+        revHtml = '<div class="u6-metric-line" onclick="toggleIntelRevDetail(' + codeArg + ')">' +
+          '<span class="u6-metric-label">' + esc(rl.monthKey ? (rl.monthKey + " 營收") : "月營收") + '</span>' +
+          '<span>年增 <b class="' + yoyCls + '">' + esc(rl.yoyText) + '</b></span>' +
+          revTagsHtml +
+          '<span style="font-size:10px;color:#64748b;margin-left:auto">' + (revExp ? '▾ 收合' : '▸ 明細') + '</span>' +
+        '</div>' +
+        (revExp && rl.detailText ? '<div class="u6-metric-detail">' + esc(rl.detailText) + '</div>' : '');
+      }
+
+      // 下方：這檔股票的新聞列表（舊日期新聞標示日期如 12/01；結論粗體 + value 標籤 + 原標題小字淡色 + 兩行摘要點擊展開）
+      var newsListHtml = "";
+      if (c.newsItems && c.newsItems.length > 0) {
+        newsListHtml = '<div class="u6-news-list">' + c.newsItems.map(function(n) {
+          var nIdArg = esc(JSON.stringify(String(n.id)));
+          var isExp = Boolean(expandedIntelNewsIds[n.id]);
+          var sumFmt = formatIntelSummaryTwoLines_(n.summary, isExp, 76);
+          var badgeHtml = n.badgeType === "official"
+            ? '<span class="u6-badge-off">官方</span>'
+            : '<span class="u6-badge-verify">' + esc(n.badgeLabel || "需查證") + '</span>';
+          var oldDateBadge = (n.isToday === false && n.shortDate)
+            ? '<span class="chip" style="font-size:10px">' + esc(n.shortDate) + '</span>'
+            : '';
+          var valBadge = n.value ? '<span class="u6-news-val">' + esc(n.value) + '</span>' : '';
+          var origHtml = n.origTitle ? '<div class="u6-news-orig">原題：' + esc(n.origTitle) + '</div>' : '';
+          var sumHtml = sumFmt.displayText
+            ? '<div class="u6-news-sum' + (sumFmt.isClamped ? ' clamped' : '') + '" onclick="toggleIntelNewsSummary(' + nIdArg + ')">' +
+                esc(sumFmt.displayText) +
+                (sumFmt.needsClamp ? ' <span style="color:#60a5fa;font-size:11px">' + (isExp ? '收合' : '展開') + '</span>' : '') +
+              '</div>'
+            : '';
+          var linkHtml = (n.url && String(n.url).toLowerCase().indexOf("https://") === 0)
+            ? '<div class="intel-meta"><a href="' + esc(n.url) + '" target="_blank" rel="noopener noreferrer">' + esc(n.src || "來源") + ' ↗</a></div>'
+            : (n.src ? '<div class="intel-meta"><span class="chip">' + esc(n.src) + '</span></div>' : '');
+          return '<div class="u6-news-item">' +
+            '<div class="u6-news-head">' + oldDateBadge + badgeHtml + '<span class="u6-news-title">' + esc(n.title) + '</span>' + valBadge + '</div>' +
+            origHtml + sumHtml + linkHtml +
+          '</div>';
+        }).join("") + '</div>';
+      }
+
+      return '<div class="u6-stock-card" data-code="' + esc(c.code) + '">' +
+        '<div class="u6-stock-head">' +
+          '<span class="u6-stock-name">' + esc(c.name || c.code) + '</span>' +
+          '<span class="u6-stock-code">' + esc(c.code) + '</span>' +
+          '<span class="u6-role-chip ' + roleCls + '">' + esc(c.role) + '</span>' +
+          themeChipsHtml +
+        '</div>' +
+        instHtml +
+        revHtml +
+        newsListHtml +
+      '</div>';
+    }
+
     function renderIntel(data) {
       var box = document.getElementById("intel-list");
       var head = document.getElementById("intel-head");
@@ -5870,9 +6730,23 @@ function buildMobileAppHtml(data, standalone) {
         selectedIntelTheme = "ALL";
       }
 
-      var filterBarHtml = "";
+      // U6-5 頂部篩選列：全部、有重訊、籌碼標籤、需查證（寫入 localStorage）
+      var U6_FILTERS = [
+        { key: "ALL",      label: "全部" },
+        { key: "OFFICIAL", label: "有重訊" },
+        { key: "CHIP_TAG", label: "籌碼標籤" },
+        { key: "VERIFY",   label: "需查證" }
+      ];
+      var u6FilterBarHtml = '<div id="intel-u6-filter" class="u6-filter-bar">' +
+        U6_FILTERS.map(function(f) {
+          var active = selectedIntelU6Filter === f.key;
+          return '<div class="sort-chip' + (active ? ' active' : '') + '" onclick="setIntelU6Filter(' + esc(JSON.stringify(f.key)) + ')">' + esc(f.label) + '</div>';
+        }).join("") +
+      '</div>';
+
+      var themeFilterBarHtml = "";
       if (themeList.length > 0) {
-        filterBarHtml = '<div id="intel-theme-filter" style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 10px;">' +
+        themeFilterBarHtml = '<div id="intel-theme-filter" style="display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 8px;">' +
           '<div class="range-chip' + (selectedIntelTheme === "ALL" ? ' active' : '') + '" onclick="setIntelThemeFilter(&quot;ALL&quot;)">全部題材</div>' +
           themeList.map(function(th) {
             var active = selectedIntelTheme === th;
@@ -5880,14 +6754,6 @@ function buildMobileAppHtml(data, standalone) {
           }).join("") +
         '</div>';
       }
-
-      var matchItemTheme = function(it, targetTheme) {
-        if (!targetTheme || targetTheme === "ALL") return true;
-        if (it.cat === "題材" && String(it.name || it.theme || "").trim() === targetTheme) return true;
-        if (it.code && Array.isArray(codeThemesMap[it.code]) && codeThemesMap[it.code].indexOf(targetTheme) !== -1) return true;
-        return false;
-      };
-      var items = allItems.filter(function(it) { return matchItemTheme(it, selectedIntelTheme); });
 
       var buildSameThemePeersHtml = function(themeName) {
         if (!themeName) return "";
@@ -5905,11 +6771,98 @@ function buildMobileAppHtml(data, standalone) {
         return '<div class="intel-theme-peers" style="font-size:11px;color:#93c5fd;margin-top:4px;">🏷 同題材（' + esc(themeName) + '）｜' + esc(segs.join("　")) + '</div>';
       };
 
-      var html = filterBarHtml;
+      // U6-6：評估【通知】項目是否已由同日同時段更晚寫入的消息摘要補跑解決
+      var noticesList = evaluateIntelNoticesResolution_(allItems);
+      var noticesHtml = "";
+      if (noticesList.length > 0) {
+        noticesHtml = '<div class="intel-sec">' + noticesList.map(function(nt) {
+          var ntIdArg = esc(JSON.stringify(String(nt.id)));
+          var userOpen = Boolean(expandedIntelNoticeIds[nt.id]);
+          if (nt.resolved && !userOpen) {
+            return '<div class="u6-notice-resolved" onclick="toggleIntelNoticeDetail(' + ntIdArg + ')">' +
+              '<span style="color:#4ade80;font-weight:700;margin-right:6px">' + esc(nt.badgeText) + '</span>' +
+              '<span>' + esc(nt.title) + '</span>' +
+              '<span style="float:right;font-size:11px;color:#64748b">▸ 展開</span>' +
+            '</div>';
+          }
+          var clsName = nt.resolved ? "u6-notice-resolved" : "u6-notice-unresolved";
+          return '<div class="' + clsName + '"' + (nt.resolved ? (' onclick="toggleIntelNoticeDetail(' + ntIdArg + ')"') : '') + '>' +
+            '<div class="intel-title">' +
+              (nt.resolved ? '<span style="color:#4ade80;font-weight:700;margin-right:6px">' + esc(nt.badgeText) + '</span>' : '<span class="u6-badge-verify" style="margin-right:5px">系統通知</span>') +
+              esc(nt.title) +
+              (nt.resolved ? '<span style="float:right;font-size:11px;color:#64748b">▾ 收合</span>' : '') +
+            '</div>' +
+            (nt.value ? '<div class="intel-value">' + esc(nt.value) + '</div>' : '') +
+            (nt.summary ? '<div class="intel-sum">' + esc(nt.summary) + '</div>' : '') +
+          '</div>';
+        }).join("") + '</div>';
+      }
+
+      // U6-1 ~ U6-5 & s17b #2：建立個股卡、產生今日焦點（只看台北今天）、套用題材與頂部篩選並排序分組
+      var renderTodayKey = getTaipeiTodayDateKey_(data && data.today);
+      var allStockCards = buildIntelStockCards_(data, renderTodayKey);
+      var highlights = buildIntelHighlights_(allStockCards, renderTodayKey);
+      var highlightsHtml = "";
+      if (highlights.length > 0) {
+        highlightsHtml = '<div class="u6-highlights-card">' +
+          '<div class="u6-highlights-title">⚡ 今日焦點（最多 3 則）</div>' +
+          highlights.map(function(hl) {
+            return '<div class="u6-hl-row">' +
+              '<span class="u6-hl-badge ' + esc(hl.type) + '">' + esc(hl.badge) + '</span>' +
+              '<span>' + esc(hl.text) + '</span>' +
+            '</div>';
+          }).join("") +
+        '</div>';
+      }
+
+      var themeFilteredCards = allStockCards.filter(function(c) {
+        if (!selectedIntelTheme || selectedIntelTheme === "ALL") return true;
+        if (Array.isArray(codeThemesMap[c.code]) && codeThemesMap[c.code].indexOf(selectedIntelTheme) !== -1) return true;
+        return (c.themes || []).some(function(th) { return th.isConfirmed && th.name === selectedIntelTheme; });
+      });
+      var u6FilteredCards = filterIntelStockCards_(themeFilteredCards, selectedIntelU6Filter);
+      var partitioned = sortAndPartitionIntelCards_(u6FilteredCards, renderTodayKey);
+
+      var stockSecHtml = "";
+      if (partitioned.activeCards.length > 0 || partitioned.otherCards.length > 0) {
+        stockSecHtml += '<div class="intel-sec"><div class="intel-sec-title">個股情報卡<span class="intel-sec-note">合併三大法人、月營收與個股消息</span></div>';
+        partitioned.activeCards.forEach(function(c) {
+          stockSecHtml += renderIntelStockCardHtml_(c);
+        });
+        if (partitioned.otherCards.length > 0 && (selectedIntelU6Filter === "ALL" || !selectedIntelU6Filter)) {
+          stockSecHtml += '<div class="u6-other-box">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;cursor:pointer;font-size:12px;font-weight:700;color:#94a3b8" onclick="toggleIntelOtherStocks()">' +
+              '<span>📁 其他 ' + partitioned.otherCards.length + ' 檔（今日無新聞與標籤）</span>' +
+              '<span>' + (intelOtherStocksOpen ? '▾ 收合' : '▸ 展開') + '</span>' +
+            '</div>' +
+            (intelOtherStocksOpen
+              ? '<div style="margin-top:8px">' + partitioned.otherCards.map(renderIntelStockCardHtml_).join("") + '</div>'
+              : '') +
+          '</div>';
+        }
+        stockSecHtml += '</div>';
+      }
+
+      // 外部研究與主題區塊（排在個股卡之後；s17b #2：「今日重點」只採用日期等於台北今天的項目，舊日期卡片標上日期）
+      var matchItemTheme = function(it, targetTheme) {
+        if (!targetTheme || targetTheme === "ALL") return true;
+        if (it.cat === "題材" && String(it.name || it.theme || "").trim() === targetTheme) return true;
+        if (it.code && Array.isArray(codeThemesMap[it.code]) && codeThemesMap[it.code].indexOf(targetTheme) !== -1) return true;
+        return false;
+      };
+      var items = allItems.filter(function(it) { return matchItemTheme(it, selectedIntelTheme); });
+
+      var extSecHtml = "";
       INTEL_SECTIONS.forEach(function(sec) {
         var list = [], seen = {};
-        items.forEach(function(it) {          /* 同分類、同標題與摘要的多檔個股合併成一張卡 */
+        items.forEach(function(it) {
           if (it.cat !== sec.cat) return;
+          var itDate = String(it.date || (it.part && parts[it.part] && parts[it.part].date) || "").trim();
+          // s17b #2 & s17c：「今日重點」（摘要）只採用日期等於台北今天的項目（無日期或舊日期皆不採用）
+          if (sec.cat === "摘要" && itDate !== renderTodayKey) return;
+          var tStr = String(it.title || "").trim();
+          // 【通知】與已有代號之待查證個股新聞已在上方顯示，不重複列入底部待查證區塊
+          if (sec.cat === "待查證" && (tStr.indexOf("【通知】") === 0 || it.part === "通知" || it.code)) return;
           var k = it.title + "|" + it.summary + "|" + it.url;
           if (it.code && seen[k]) { seen[k].codes.push(it.code + " " + it.name); return; }
           var c = { it: it, codes: it.code ? [it.code + (it.name && it.cat !== "題材" ? " " + it.name : "")] : [] };
@@ -5917,28 +6870,43 @@ function buildMobileAppHtml(data, standalone) {
           list.push(c);
         });
         if (!list.length) return;
-        html += '<div class="intel-sec"><div class="intel-sec-title">' + esc(sec.title) + (sec.note ? '<span class="intel-sec-note">' + esc(sec.note) + '</span>' : '') + '</div>';
-        list.forEach(function(c) {
+        extSecHtml += '<div class="intel-sec"><div class="intel-sec-title">' + esc(sec.title) + (sec.note ? '<span class="intel-sec-note">' + esc(sec.note) + '</span>' : '') + '</div>';
+        list.forEach(function(c, idx) {
           var it = c.it;
+          var itDate = String(it.date || (it.part && parts[it.part] && parts[it.part].date) || "").trim();
+          var extDateLabel = itDate ? (itDate.length >= 10 ? itDate.slice(5) : itDate) : "日期未知";
+          var oldExtDateBadge = (itDate !== renderTodayKey)
+            ? '<span class="chip" style="font-size:10px;margin-right:4px">' + esc(extDateLabel) + '</span>'
+            : '';
           var cls = it.level === "第三方" ? " third" : (it.level === "官方" ? " official" : "");
           var themeTag = it.cat === "題材" ? String(it.name || it.theme || "").trim() : "";
           var peersHtml = themeTag ? buildSameThemePeersHtml(themeTag) : "";
-          html += '<div class="intel-card' + cls + '">' +
+          var origHtml = it.origTitle ? '<div class="u6-news-orig">原題：' + esc(it.origTitle) + '</div>' : '';
+          var extId = "ext_" + sec.cat + "_" + idx;
+          var extIdArg = esc(JSON.stringify(extId));
+          var isExp = Boolean(expandedIntelNewsIds[extId]);
+          var sumFmt = formatIntelSummaryTwoLines_(it.summary || "", isExp, 76);
+          extSecHtml += '<div class="intel-card' + cls + '">' +
             '<div class="intel-title">' +
+              oldExtDateBadge +
               (themeTag ? '<span class="ic-code">🏷 ' + esc(themeTag) + '</span>' : '') +
               (c.codes.length === 1 ? '<span class="ic-code">' + esc(c.codes[0]) + '</span>' : '') +
               esc(it.title) +
               (c.codes.length > 1 ? '<div class="ic-codes">' + esc(c.codes.join("、")) + '</div>' : '') +
             '</div>' +
+            origHtml +
             peersHtml +
             (it.value ? '<div class="intel-value">' + esc(it.value) + '</div>' : '') +
-            (it.summary ? '<div class="intel-sum">' + esc(it.summary) + '</div>' : '') +
+            (sumFmt.displayText ? '<div class="u6-news-sum' + (sumFmt.isClamped ? ' clamped' : '') + '" onclick="toggleIntelNewsSummary(' + extIdArg + ')">' + esc(sumFmt.displayText) + (sumFmt.needsClamp ? ' <span style="color:#60a5fa;font-size:11px">' + (isExp ? '收合' : '展開') + '</span>' : '') + '</div>' : '') +
             '<div class="intel-meta">' + intelMetaHtml(it) + '</div>' +
           '</div>';
         });
-        html += '</div>';
+        extSecHtml += '</div>';
       });
-      box.innerHTML = html || (filterBarHtml + '<div class="intel-empty">此題材尚無情報資料</div>');
+
+      var topControlsHtml = highlightsHtml + u6FilterBarHtml + themeFilterBarHtml + noticesHtml;
+      var bodyContentHtml = stockSecHtml + extSecHtml;
+      box.innerHTML = topControlsHtml + (bodyContentHtml || '<div class="intel-empty">目前篩選條件下尚無情報資料</div>');
     }
 
     /* ★ 持股排序 (記住上次選擇) ★ */
@@ -15513,11 +16481,14 @@ function processTelegramQueue_(opts) {
     try { lock.releaseLock(); } catch (eRel) {}
   }
 
-  // 6. D-T10 (s16c #3)：釋放鎖後，把 unknown 且未通知的列依序分組（每組摘要長度 <= INTEL_SUMMARY_MAX_LEN = 1,500 字），每組寫一則通知；
-  //    每組寫入成功後重新取鎖，只標記該組的列為 Y；若某組寫入失敗就立即停止，剩下的留給下一輪
+  // 6. D-T10 (s16c #3 & s17 追加)：釋放鎖後，把 unknown 且未通知的列依序分組（每組摘要長度 <= INTEL_SUMMARY_MAX_LEN = 1,500 字），每組寫一則通知；
+  //    只有在 written > 0 或該批通知已以相同內容存在 (duplicates > 0) 時，才把對應的列標成 Y；
+  //    若是 droppedByCap（因每日 50 筆上限而略過），則不標記 Y，改寫入一則固定標題「【通知】今日通知已達上限，部分 Telegram 異常未列出」（取代當天最舊的一則通知），並在 TG_QUEUE_PENDING 留下待處理狀態
   var noticesFlushed = false;
   var notifiedRowCount = 0;
   var noticeBatchesCount = 0;
+  var noticeDroppedByCap = false;
+  var capNoticeWriteError = "";
   if (unnotifiedUnknownRows.length > 0 && opts.simulateInterruptBeforeNotice !== true) {
     if (typeof opts.onBeforeNoticeWrite === "function") {
       try { opts.onBeforeNoticeWrite(unnotifiedUnknownRows.slice()); } catch (eHook) {}
@@ -15539,6 +16510,42 @@ function processTelegramQueue_(opts) {
       if (!writeNoticeRes || writeNoticeRes.ok !== true) {
         allBatchesOk = false;
         break; // 失敗就立即停止，該組與後續組別留給下一輪
+      }
+
+      var wasWrittenOrDuplicate = (Number(writeNoticeRes.written) > 0 || Number(writeNoticeRes.duplicates) > 0) &&
+        !(Number(writeNoticeRes.droppedByCap) > 0);
+      if (!wasWrittenOrDuplicate) {
+        allBatchesOk = false;
+        if (Number(writeNoticeRes.droppedByCap) > 0) {
+          noticeDroppedByCap = true;
+          var remainingUnnotified = Math.max(1, unnotifiedUnknownRows.length - notifiedRowCount);
+          var capOverflowNotice = {
+            cat: "待查證",
+            code: "",
+            name: "",
+            title: "【通知】今日通知已達上限，部分 Telegram 異常未列出",
+            summary: "今日（" + todayKey + "）每日情報之【通知】已達 50 筆上限，尚有 " + remainingUnnotified + " 筆 Telegram 狀態不明（unknown）紀錄未能寫入，請查看『TG佇列』工作表與 Telegram 群組確認。",
+            value: "通知達 50 筆上限",
+            url: "",
+            src: "Telegram佇列監控",
+            level: "官方",
+            tc: "",
+            verify: true
+          };
+          var capRes = null;
+          try {
+            capRes = writeIntelPart_("通知", todayKey, "盤後", [capOverflowNotice], null, {
+              skipTelegramEnqueue: true,
+              replaceOldestOnCap: true
+            });
+          } catch (eCapNot) {
+            capRes = { ok: false, error: String((eCapNot && eCapNot.message) || eCapNot) };
+          }
+          if (!capRes || capRes.ok !== true || (!(Number(capRes.written) > 0) && !(Number(capRes.duplicates) > 0))) {
+            capNoticeWriteError = (capRes && capRes.error) ? String(capRes.error) : "cap_notice_write_failed";
+          }
+        }
+        break; // 因每日 50 筆上限略過：不標記 Y，立即停止並留給下一輪
       }
 
       var lockAfter = null;
@@ -15609,6 +16616,32 @@ function processTelegramQueue_(opts) {
 
   var remainingNoticeRowsCount = Math.max(0, unnotifiedUnknownRows.length - notifiedRowCount);
   var hasMorePending = stillPendingRows || remainingNoticeRowsCount > 0;
+  if (capNoticeWriteError) {
+    try { props.setProperty(TG_QUEUE_PENDING_PROP, "1"); } catch (eCapFlag) {}
+    return {
+      ok: false,
+      error: capNoticeWriteError,
+      skipped: false,
+      processed: processedCount,
+      sent: sentCount,
+      unknown: unknownCount,
+      staleSendingRecovered: staleSendingRecoveredCount,
+      superseded: supersededCount,
+      failed: failedCount,
+      deferred429: deferred429Count,
+      rateLimited: deferred429Count,
+      stoppedByBudget: stoppedByBudget,
+      selfHealedFlag: selfHealedFlag,
+      isPeriodicScan: isPeriodicScan,
+      isTradingHours: isTradingHours,
+      maxItemsUsed: maxItems,
+      noticeBatchesCount: noticeBatchesCount,
+      notifiedRowCount: notifiedRowCount,
+      noticeDroppedByCap: noticeDroppedByCap,
+      noticesPendingCount: remainingNoticeRowsCount,
+      hasMorePending: true
+    };
+  }
   return {
     ok: true,
     skipped: false,
@@ -15627,6 +16660,7 @@ function processTelegramQueue_(opts) {
     maxItemsUsed: maxItems,
     noticeBatchesCount: noticeBatchesCount,
     notifiedRowCount: notifiedRowCount,
+    noticeDroppedByCap: noticeDroppedByCap,
     noticesPendingCount: remainingNoticeRowsCount,
     hasMorePending: Boolean(hasMorePending)
   };

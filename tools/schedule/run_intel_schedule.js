@@ -813,6 +813,7 @@ function validateAiSummaryOutput(parsed, safeContext) {
       allowedUrlMap.set(normU, {
         level: r.level === "官方" ? "官方" : "第三方",
         src: String(r.src || "").trim(),
+        title: String(r.title || "").trim(),
       });
     }
   }
@@ -855,10 +856,10 @@ function validateAiSummaryOutput(parsed, safeContext) {
   }
 
   const allowedStockItemKeys = new Set([
-    "cat", "code", "name", "title", "summary", "value", "url", "src", "level", "tc", "verify",
+    "cat", "code", "name", "title", "origTitle", "summary", "value", "url", "src", "level", "tc", "verify",
   ]);
   const allowedThemeItemKeys = new Set([
-    "cat", "theme", "name", "code", "title", "summary", "value", "url", "src", "level", "tc", "verify",
+    "cat", "theme", "name", "code", "title", "origTitle", "summary", "value", "url", "src", "level", "tc", "verify",
   ]);
   const inferenceRe = /傳聞|市場傳|外傳|據傳|據悉|預估|推論|可能|疑似|恐將|傳將/;
 
@@ -873,7 +874,7 @@ function validateAiSummaryOutput(parsed, safeContext) {
     for (const k of Object.keys(it)) {
       if (!allowedStockItemKeys.has(k)) {
         violations.push(`stockItems[${idx}]:unexpected_key:${k}`);
-      } else if (k !== "verify" && it[k] !== undefined && it[k] !== null && typeof it[k] !== "string") {
+      } else if (k !== "verify" && k !== "origTitle" && it[k] !== undefined && it[k] !== null && typeof it[k] !== "string") {
         violations.push(`stockItems[${idx}]:non_string_field:${k}`);
       }
     }
@@ -894,7 +895,6 @@ function validateAiSummaryOutput(parsed, safeContext) {
     const src = String(it.src || "").trim();
     const level = rawLevel.trim();
 
-    if (!title || title.length > 200) violations.push(`stockItems[${idx}]:bad_title`);
     if (!summary || summary.length > 500) violations.push(`stockItems[${idx}]:bad_summary`);
     if (name.length > 40) violations.push(`stockItems[${idx}]:name_too_long`);
     if (value.length > 200) violations.push(`stockItems[${idx}]:value_too_long`);
@@ -902,6 +902,7 @@ function validateAiSummaryOutput(parsed, safeContext) {
 
     // 若為【通知】項目（如週報提醒），分流至通知清單
     if (cat === "待查證" && title.startsWith("【通知】") && !it.url) {
+      if (!title || title.length > 200) violations.push(`stockItems[${idx}]:bad_title`);
       if (it.verify !== true) {
         violations.push(`stockItems[${idx}]:notice_verify_must_be_true`);
       }
@@ -921,6 +922,8 @@ function validateAiSummaryOutput(parsed, safeContext) {
       return;
     }
 
+    if (!title || title.length > 24) violations.push(`stockItems[${idx}]:bad_title`);
+
     if (cat !== "個股" && cat !== "待查證") {
       violations.push(`stockItems[${idx}]:invalid_cat:${cat}`);
     }
@@ -928,6 +931,8 @@ function validateAiSummaryOutput(parsed, safeContext) {
       violations.push(`stockItems[${idx}]:unknown_target_code:${code}`);
     }
 
+    // origTitle 一律由程式依 url 從 allowedUrlMap 取原始 title 覆寫（AI 輸出的 origTitle 可省略、即使有也忽略）
+    let origTitle = "";
     const normUrl = validateAndNormalizeHttpsUrl(it.url);
     if (!normUrl) {
       violations.push(`stockItems[${idx}]:invalid_or_missing_url`);
@@ -935,6 +940,7 @@ function validateAiSummaryOutput(parsed, safeContext) {
       violations.push(`stockItems[${idx}]:url_not_in_input_raw_news:${normUrl}`);
     } else {
       const ref = allowedUrlMap.get(normUrl);
+      origTitle = String(ref.title || "").trim();
       if (level !== ref.level) {
         violations.push(`stockItems[${idx}]:level_mismatch:expected_${ref.level}_got_${level}`);
       }
@@ -953,6 +959,7 @@ function validateAiSummaryOutput(parsed, safeContext) {
       code,
       name,
       title,
+      origTitle,
       summary,
       value,
       url: normUrl,
@@ -972,7 +979,7 @@ function validateAiSummaryOutput(parsed, safeContext) {
     for (const k of Object.keys(it)) {
       if (!allowedThemeItemKeys.has(k)) {
         violations.push(`themeItems[${idx}]:unexpected_key:${k}`);
-      } else if (k !== "verify" && it[k] !== undefined && it[k] !== null && typeof it[k] !== "string") {
+      } else if (k !== "verify" && k !== "origTitle" && it[k] !== undefined && it[k] !== null && typeof it[k] !== "string") {
         violations.push(`themeItems[${idx}]:non_string_field:${k}`);
       }
     }
@@ -994,11 +1001,13 @@ function validateAiSummaryOutput(parsed, safeContext) {
     if (!themeName || !confirmedThemeSet.has(themeName) || themeName.length > 40) {
       violations.push(`themeItems[${idx}]:unconfirmed_or_missing_theme:${themeName}`);
     }
-    if (!title || title.length > 200) violations.push(`themeItems[${idx}]:bad_title`);
+    if (!title || title.length > 24) violations.push(`themeItems[${idx}]:bad_title`);
     if (!summary || summary.length > 500) violations.push(`themeItems[${idx}]:bad_summary`);
     if (value.length > 200) violations.push(`themeItems[${idx}]:value_too_long`);
     if (src.length > 80) violations.push(`themeItems[${idx}]:src_too_long`);
 
+    // origTitle 一律由程式依 url 從 allowedUrlMap 取原始 title 覆寫（AI 輸出的 origTitle 可省略、即使有也忽略）
+    let origTitle = "";
     const normUrl = validateAndNormalizeHttpsUrl(it.url);
     if (!normUrl) {
       violations.push(`themeItems[${idx}]:invalid_or_missing_url`);
@@ -1006,6 +1015,7 @@ function validateAiSummaryOutput(parsed, safeContext) {
       violations.push(`themeItems[${idx}]:url_not_in_input_raw_news:${normUrl}`);
     } else {
       const ref = allowedUrlMap.get(normUrl);
+      origTitle = String(ref.title || "").trim();
       if (level !== ref.level) {
         violations.push(`themeItems[${idx}]:level_mismatch:expected_${ref.level}_got_${level}`);
       }
@@ -1025,6 +1035,7 @@ function validateAiSummaryOutput(parsed, safeContext) {
       name: themeName,
       code: "",
       title,
+      origTitle,
       summary,
       value,
       url: normUrl,

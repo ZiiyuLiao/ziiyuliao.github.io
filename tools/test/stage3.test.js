@@ -499,6 +499,7 @@ test("D1, D2, R1-4 & R1-7 (s4 #1,#2,#3) 完整權限矩陣、doGet Fail-Closed�
     code: "2330",
     name: "台積電",
     title: "台積電重訊摘要",
+    origTitle: "台積電重訊",
     summary: "自行撰寫之重訊摘要",
     url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
     src: "公開資訊觀測站(上市重訊)",
@@ -510,6 +511,7 @@ test("D1, D2, R1-4 & R1-7 (s4 #1,#2,#3) 完整權限矩陣、doGet Fail-Closed�
     theme: "CoWoS",
     name: "CoWoS",
     title: "CoWoS 擴產摘要",
+    origTitle: "台積電重訊",
     summary: "自行撰寫之題材摘要",
     url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
     src: "公開資訊觀測站(上市重訊)",
@@ -1125,6 +1127,7 @@ test("R1-1, R1-2, R1-3, R1-6 & D3 排程腳本驗證：AI_SUMMARY_TOKEN 強制�
               code: "2330",
               name: "台積電",
               title: "台積電公告資本預算",
+              origTitle: "台積電重訊",
               summary: "台積電董事會核准資本預算。",
               value: "重訊",
               url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
@@ -1139,6 +1142,7 @@ test("R1-1, R1-2, R1-3, R1-6 & D3 排程腳本驗證：AI_SUMMARY_TOKEN 強制�
               theme: "CoWoS",
               name: "CoWoS",
               title: "CoWoS 產能持續擴充",
+              origTitle: "台積電重訊",
               summary: "先進封裝需求強勁。",
               value: "",
               url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
@@ -1688,6 +1692,7 @@ test("R1-1, R1-2, R1-3, R1-6 & D3 排程腳本驗證：AI_SUMMARY_TOKEN 強制�
                 code: "2330",
                 name: "台積電",
                 title: "台積電重訊",
+                origTitle: "台積電重訊",
                 summary: "摘要",
                 value: "重訊",
                 url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
@@ -1702,6 +1707,7 @@ test("R1-1, R1-2, R1-3, R1-6 & D3 排程腳本驗證：AI_SUMMARY_TOKEN 強制�
                 theme: "CoWoS",
                 name: "CoWoS",
                 title: "CoWoS 摘要",
+                origTitle: "台積電重訊",
                 summary: "摘要",
                 value: "",
                 url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
@@ -1935,6 +1941,7 @@ test("R1-1, R1-2, R1-3, R1-6 & D3 排程腳本驗證：AI_SUMMARY_TOKEN 強制�
                   code: "2330",
                   name: "台積電",
                   title: "台積電重訊",
+                  origTitle: "台積電重訊",
                   summary: "摘要",
                   value: "重訊",
                   url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
@@ -2028,6 +2035,7 @@ test("R1-1, R1-2, R1-3, R1-6 & D3 排程腳本驗證：AI_SUMMARY_TOKEN 強制�
                 code: "2330",
                 name: "台積電",
                 title: "台積電重訊",
+                origTitle: "台積電重訊",
                 summary: "摘要",
                 value: "重訊",
                 url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
@@ -2105,4 +2113,641 @@ test("3-4 靜態安全掃描：驗證 tools/schedule/ 與 realstock.html 無明�
   }
   const installer = fs.readFileSync(path.join(scheduleDir, "install_schedule.sh"), "utf8");
   assert.ok(!/token/i.test(installer), "安裝器不得包含 token");
+});
+
+test("s17 U6 情報頁改版：origTitle 與 24 字結論驗證、今日焦點、個股卡排序與分組、篩選、兩行摘要、通知補跑已解決判斷與 HTML 跳脫", () => {
+  const vm = require("node:vm");
+  const { ctx, sheetMap } = loadBackend({
+    sheets: {
+      持股: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+        ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+        ["2382", "廣達", 300000, 1000, 300, 310, 10000, 0.033],
+        ["2412", "中華電", 120000, 1000, 120, 122, 2000, 0.016],
+      ],
+      觀察清單: [
+        ["代號", "名稱", "加入日", "加入理由", "所屬題材", "預計進場價", "備註", "啟用"],
+        ["3167", "大量", "2026/11/10", "設備出貨", "PCB設備", 120, "", "Y"],
+      ],
+      題材對照: [
+        ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日"],
+        ["2330", "台積電", "上市", "半導體業", "CoWoS、先進封裝", "使用者", "已確認", "2026/12/01"],
+        ["2382", "廣達", "上市", "電腦及週邊設備業", "GB200、液冷伺服器", "AI 建議", "待確認", "2026/12/01"],
+      ],
+      消息原始: [
+        ["日期", "代號", "題材", "標題", "連結", "來源名稱", "來源等級", "擷取時間"],
+        [
+          "2026/12/02",
+          "'2330",
+          "CoWoS",
+          "【台積電(2330) 重訊】公告董事會核准資本預算案",
+          "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+          "公開資訊觀測站(上市重訊)",
+          "官方",
+          "2026/12/02 07:05:00",
+        ],
+        [
+          "2026/12/02",
+          "'3167",
+          "",
+          "大量列注意股後遭處置交易 <script>alert(1)</script>",
+          "https://news.google.com/rss/articles/RISK_3167",
+          "經濟日報",
+          "第三方",
+          "2026/12/02 07:06:00",
+        ],
+      ],
+    },
+  });
+
+  // 1. 原標題 (origTitle) 與 24 字結論句驗證：相符、不相符、缺漏、超過 24 字（後端與本地排程雙重驗證）
+  const sampleCtx = {
+    today: "2026/12/02",
+    session: "早盤",
+    mode: "morning",
+    holdingsCodes: [
+      { code: "2330", name: "台積電", market: "上市" },
+      { code: "2382", name: "廣達", market: "上市" },
+    ],
+    watchlist: [{ code: "3167", name: "大量", theme: "PCB設備" }],
+    confirmedThemes: ["CoWoS"],
+    rawNews: [
+      {
+        date: "2026/12/02",
+        code: "2330",
+        theme: "CoWoS",
+        title: "【台積電(2330) 重訊】公告董事會核准資本預算案",
+        url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+        src: "公開資訊觀測站(上市重訊)",
+        level: "官方",
+      },
+    ],
+  };
+
+  const baseValidItem = {
+    cat: "個股",
+    code: "2330",
+    name: "台積電",
+    title: "董事會核准資本預算擴充先進製程", // 15 字 <= 24 字
+    origTitle: "【台積電(2330) 重訊】公告董事會核准資本預算案",
+    summary: "台積電公告核准資本預算案，用於擴充先進製程與先進封裝產能。",
+    value: "資本預算",
+    url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+    src: "公開資訊觀測站(上市重訊)",
+    level: "官方",
+    verify: false,
+  };
+
+  // (1a) 完全相符 -> 後端與排程皆通過，且寫入第 16 欄「原標題」並由 readLatestIntel_ 讀回 origTitle 與 writtenAt
+  assert.equal(scheduleRunner.validateAiSummaryOutput({ stockItems: [baseValidItem] }, sampleCtx).ok, true);
+  const wOk = ctx.writeIntelPart_("消息摘要", "2026/12/02", "早盤", [baseValidItem]);
+  assert.equal(wOk.ok, true);
+  assert.equal(sheetMap["每日情報"]._data[0][15], "原標題", "INTEL_HEADERS 第 16 欄應為『原標題』");
+  assert.equal(sheetMap["每日情報"]._data[1][15], "【台積電(2330) 重訊】公告董事會核准資本預算案");
+  const latestIntel = ctx.readLatestIntel_(ctx.SpreadsheetApp.getActiveSpreadsheet());
+  assert.equal(latestIntel.items[0].origTitle, "【台積電(2330) 重訊】公告董事會核准資本預算案");
+  assert.ok(latestIntel.items[0].writtenAt, "readLatestIntel_ 每筆 item 必須包含 writtenAt");
+
+  // (1b) 本地排程 validateAiSummaryOutput：AI 給了錯的 origTitle 時，由程式依 url 從 allowedUrlMap 自動覆寫為正確原始標題並通過；但若直接送錯的 origTitle 給後端 writeIntelPart_ 則仍整批拒絕
+  const mismatchItem = Object.assign({}, baseValidItem, { origTitle: "AI抄錯的原始標題" });
+  const rMismatchLocal = scheduleRunner.validateAiSummaryOutput({ stockItems: [mismatchItem] }, sampleCtx);
+  assert.equal(rMismatchLocal.ok, true, "本地排程應忽略 AI 錯填的 origTitle 並自動由 allowedUrlMap 覆寫通過");
+  assert.equal(rMismatchLocal.stockItems[0].origTitle, "【台積電(2330) 重訊】公告董事會核准資本預算案");
+  assert.equal(ctx.writeIntelPart_("消息摘要", "2026/12/02", "早盤", rMismatchLocal.stockItems).ok, true);
+
+  const rMismatchBackend = ctx.writeIntelPart_("消息摘要", "2026/12/02", "早盤", [mismatchItem]);
+  assert.equal(rMismatchBackend.ok, false, "後端直接收到與消息原始不符的 origTitle 仍必須整批拒絕");
+  assert.ok(rMismatchBackend.violations.some((v) => v.includes("orig_title_mismatch")));
+
+  // (1c) 本地排程 validateAiSummaryOutput：AI 省略 origTitle 時，由程式依 url 自動補上原始標題並通過；但若直接送缺 origTitle 給後端 writeIntelPart_ 則仍整批拒絕
+  const missingOrigItem = Object.assign({}, baseValidItem);
+  delete missingOrigItem.origTitle;
+  const rMissingLocal = scheduleRunner.validateAiSummaryOutput(
+    {
+      stockItems: [missingOrigItem],
+      themeItems: [
+        {
+          cat: "題材",
+          theme: "CoWoS",
+          name: "CoWoS",
+          title: "先進封裝產能持續擴充",
+          summary: "CoWoS 題材摘要。",
+          url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+          src: "公開資訊觀測站(上市重訊)",
+          level: "官方",
+          verify: false,
+        },
+      ],
+    },
+    sampleCtx
+  );
+  assert.equal(rMissingLocal.ok, true, "AI 省略 origTitle 時本地排程應自動補上並通過");
+  assert.equal(rMissingLocal.stockItems[0].origTitle, "【台積電(2330) 重訊】公告董事會核准資本預算案");
+  assert.equal(rMissingLocal.themeItems[0].origTitle, "【台積電(2330) 重訊】公告董事會核准資本預算案");
+
+  const rMissingBackend = ctx.writeIntelPart_("消息摘要", "2026/12/02", "早盤", [missingOrigItem]);
+  assert.equal(rMissingBackend.ok, false, "後端直接收到缺漏 origTitle 的項目仍必須整批拒絕");
+  assert.ok(rMissingBackend.violations.some((v) => v.includes("missing_orig_title")));
+
+  // (1d) url 不在輸入集合內時，本地排程仍然整批拒絕
+  const unknownUrlItem = Object.assign({}, missingOrigItem, { url: "https://mops.twse.com.tw/mops/web/t05st01?code=9999" });
+  const rUnknownUrlLocal = scheduleRunner.validateAiSummaryOutput({ stockItems: [unknownUrlItem] }, sampleCtx);
+  assert.equal(rUnknownUrlLocal.ok, false);
+  assert.ok(rUnknownUrlLocal.violations.some((v) => v.includes("url_not_in_input_raw_news")));
+
+  // (1e) 結論句 title 超過 24 字 -> 整批拒絕 (bad_title)
+  const longTitleItem = Object.assign({}, baseValidItem, {
+    title: "這是一句超過二十四個字元的結論句標題測試應該被拒絕12345",
+  });
+  assert.equal(scheduleRunner.validateAiSummaryOutput({ stockItems: [longTitleItem] }, sampleCtx).ok, false);
+  assert.equal(ctx.writeIntelPart_("消息摘要", "2026/12/02", "早盤", [longTitleItem]).ok, false);
+
+  // 2. U6-1 ~ U6-5：準備多檔資料測試「今日焦點（最多 3 條）」「個股卡排序與其他 N 檔」「頂部篩選列」「兩行摘要展開」
+  const mockDashboardData = {
+    today: "2026/12/02",
+    stocks: [
+      { code: "2412", name: "中華電" }, // 無新聞、無標籤 -> 應收進底部「其他 1 檔」
+      { code: "3167", name: "大量" },   // 只有第三方風險新聞（處置）-> 排第 3（一般新聞）
+      { code: "2382", name: "廣達" },   // 有法人標籤（投信連買 ≥ 3 日、土洋同買），無重訊 -> 排第 2
+      { code: "2330", name: "台積電" }, // 有官方重訊 -> 排第 1
+    ],
+    watchlist: [{ code: "3167", name: "大量", theme: "PCB設備" }],
+    themes: ctx.buildThemesForApi_(null, [{ code: "2330", name: "台積電" }, { code: "2382", name: "廣達" }], [{ code: "3167", name: "大量" }]),
+    intel: {
+      date: "2026/12/02",
+      writtenAt: "2026/12/02 20:35:00",
+      parts: {
+        消息摘要: { date: "2026/12/02", sessions: ["早盤", "盤後"], writtenAt: "2026/12/02 20:35:00" },
+        籌碼財報: { date: "2026/12/02", sessions: ["盤後"], writtenAt: "2026/12/02 16:00:00" },
+        通知: { date: "2026/12/02", sessions: ["早盤", "盤後"], writtenAt: "2026/12/02 20:10:00" },
+      },
+      items: [
+        // 2412：僅一般無標籤法人數據與月營收，無今日新聞
+        {
+          part: "籌碼財報",
+          date: "2026/12/02",
+          session: "盤後",
+          cat: "三大法人",
+          code: "2412",
+          name: "中華電",
+          title: "2026/12/02 三大法人買賣超",
+          summary: "外資 +10 張（5日 +20 張｜連1買）　投信 0 張（5日 0 張｜持平）　自營商 -5 張　合計 +5 張（5日 +15 張）",
+          value: "+5 張",
+          level: "官方",
+          verify: false,
+          writtenAt: "2026/12/02 16:00:00",
+        },
+        // 2382：有法人標籤（投信連買 ≥ 3 日、土洋同買）與月營收標籤（近12月新高）
+        {
+          part: "籌碼財報",
+          date: "2026/12/02",
+          session: "盤後",
+          cat: "三大法人",
+          code: "2382",
+          name: "廣達",
+          title: "2026/12/02 三大法人買賣超",
+          summary: "外資 +1,200 張（5日 +3,500 張｜連3買）　投信 +450 張（5日 +1,800 張｜連4買）　合計 +1,650 張　【投信連買 ≥ 3 日、土洋同買】",
+          value: "+1,650 張（投信連買 ≥ 3 日、土洋同買）",
+          level: "官方",
+          verify: false,
+          writtenAt: "2026/12/02 16:00:00",
+        },
+        {
+          part: "籌碼財報",
+          date: "2026/12/02",
+          session: "盤後",
+          cat: "月營收",
+          code: "2382",
+          name: "廣達",
+          title: "2026/11 月營收",
+          summary: "2026/11 營收 1450.20 億元　年增 +28.4%　月增 +5.1%　累計年增 +22.0%　【近12月新高、連 6 月年增】",
+          value: "+28.4%（近12月新高）",
+          level: "官方",
+          verify: false,
+          writtenAt: "2026/12/02 16:00:00",
+        },
+        // 2330：有官方重訊 + 土洋同賣標籤
+        {
+          part: "消息摘要",
+          date: "2026/12/02",
+          session: "早盤",
+          cat: "個股",
+          code: "2330",
+          name: "台積電",
+          title: "董事會核准資本預算擴充先進製程",
+          origTitle: "【台積電(2330) 重訊】公告董事會核准資本預算案",
+          summary: "台積電公告核准資本預算案，用於建置先進製程產能與擴充先進封裝設施，強化長期競爭力並因應客戶強勁需求，預計於明年起陸續投入資本支出。",
+          value: "資本預算",
+          url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+          src: "公開資訊觀測站(上市重訊)",
+          level: "官方",
+          verify: false,
+          writtenAt: "2026/12/02 07:45:00",
+        },
+        {
+          part: "籌碼財報",
+          date: "2026/12/02",
+          session: "盤後",
+          cat: "三大法人",
+          code: "2330",
+          name: "台積電",
+          title: "2026/12/02 三大法人買賣超",
+          summary: "外資 -500 張　投信 -100 張　合計 -600 張　【土洋同賣】",
+          value: "-600 張（土洋同賣）",
+          level: "官方",
+          verify: false,
+          writtenAt: "2026/12/02 16:00:00",
+        },
+        // 3167：含「處置 / 注意」風險關鍵字之需查證第三方新聞（含惡意 HTML 測試跳脫）
+        {
+          part: "消息摘要",
+          date: "2026/12/02",
+          session: "早盤",
+          cat: "個股",
+          code: "3167",
+          name: "大量",
+          title: "列注意股後遭處置分盤交易",
+          origTitle: "大量列注意股後遭處置交易 <script>alert(1)</script>",
+          summary: "因連續多日達公布注意交易資訊標準，自明日起改採人工撮合處置。",
+          value: "處置股",
+          url: "https://news.google.com/rss/articles/RISK_3167",
+          src: "經濟日報",
+          level: "第三方",
+          verify: true,
+          writtenAt: "2026/12/02 07:45:00",
+        },
+      ],
+    },
+  };
+
+  const stockCards = ctx.buildIntelStockCards_(mockDashboardData);
+  assert.equal(stockCards.length, 4);
+
+  // 檢查 2330 已確認題材（solid）vs 2382 AI 建議待確認題材（dashed + ?）
+  const card2330 = stockCards.find((c) => c.code === "2330");
+  const card2382 = stockCards.find((c) => c.code === "2382");
+  assert.equal(card2330.themes[0].isConfirmed, true);
+  assert.equal(card2330.themes[0].borderStyle, "solid");
+  assert.equal(card2330.themes[0].displayText, "CoWoS");
+  assert.equal(card2382.themes[0].isConfirmed, false);
+  assert.equal(card2382.themes[0].borderStyle, "dashed");
+  assert.equal(card2382.themes[0].displayText, "GB200 ?");
+
+  // 檢查 U6-2 法人與營收單行解析
+  assert.equal(card2382.instLine.totalLots, 1650);
+  assert.equal(card2382.instLine.isUp, true);
+  assert.deepEqual(Array.from(card2382.instLine.tags), ["投信連買 ≥ 3 日", "土洋同買"]);
+  assert.equal(card2382.revLine.monthKey, "2026/11");
+  assert.equal(card2382.revLine.yoyText, "+28.4%");
+  assert.deepEqual(Array.from(card2382.revLine.tags), ["近12月新高", "連 6 月年增"]);
+
+  // 檢查 U6-5 今日焦點（最多 3 條：風險/官方重訊/法人標籤）
+  const highlights = ctx.buildIntelHighlights_(stockCards);
+  assert.equal(highlights.length, 3, "今日焦點最多輸出 3 條");
+  assert.ok(highlights.some((h) => h.code === "3167" && h.type === "risk"));
+  assert.ok(highlights.some((h) => h.code === "2330" && h.type === "official"));
+  assert.ok(highlights.some((h) => h.code === "2382" && h.type === "chip_tag"));
+
+  // 檢查 U6-5 個股卡排序（有官方重訊 2330 -> 有法人標籤 2382 -> 只有一般新聞 3167）與底部「其他 N 檔」（2412）
+  const partitioned = ctx.sortAndPartitionIntelCards_(stockCards);
+  assert.deepEqual(
+    Array.from(partitioned.activeCards, (c) => c.code),
+    ["2330", "2382", "3167"],
+    "排序必須為：有官方重訊(2330) -> 有法人標籤(2382) -> 只有一般新聞(3167)"
+  );
+  assert.deepEqual(
+    Array.from(partitioned.otherCards, (c) => c.code),
+    ["2412"],
+    "無今日新聞且無標籤的 2412 必須收進底部『其他 N 檔』"
+  );
+
+  // 檢查 U6-5 頂部篩選列純函式（全部 / 有重訊 / 籌碼標籤 / 需查證）
+  assert.equal(ctx.filterIntelStockCards_(stockCards, "ALL").length, 4);
+  assert.deepEqual(Array.from(ctx.filterIntelStockCards_(stockCards, "OFFICIAL"), (c) => c.code), ["2330"]);
+  assert.deepEqual(Array.from(ctx.filterIntelStockCards_(stockCards, "CHIP_TAG"), (c) => c.code).sort(), ["2330", "2382"]);
+  assert.deepEqual(Array.from(ctx.filterIntelStockCards_(stockCards, "VERIFY"), (c) => c.code), ["3167"]);
+
+  // 檢查 U6-4 兩行摘要截斷與展開
+  const longSum = card2330.newsItems[0].summary;
+  const clampedSum = ctx.formatIntelSummaryTwoLines_(longSum, false, 40);
+  assert.equal(clampedSum.isClamped, true);
+  assert.ok(clampedSum.displayText.endsWith("…"));
+  const expandedSum = ctx.formatIntelSummaryTwoLines_(longSum, true, 40);
+  assert.equal(expandedSum.isClamped, false);
+  assert.equal(expandedSum.displayText, longSum);
+
+  // 3. U6-6 & s17b #1：通知已解決判斷精準化（僅標題符合 ^【通知】AI 情報排程執行失敗（(早盤|盤後|週報) 才參與判斷，時段一律從標題取得，不退回 session；Telegram、體檢等其他通知一律不收合）
+  const noticeTestItems = [
+    // (a) Telegram 結果不明通知 (session="盤後", 20:30) + 同時段盤後消息摘要 (20:31) -> 絕不收合
+    {
+      part: "通知",
+      date: "2026/12/02",
+      session: "盤後",
+      cat: "待查證",
+      title: "【通知】Telegram 訊息發送結果不明，請自行查看群組",
+      summary: "發送時發生網路中斷、逾時或執行中斷，遠端是否已收到結果不明。",
+      writtenAt: "2026/12/02 20:30:00",
+    },
+    // (b) AI 盤後失敗 (20:30) + 同日更晚的盤後消息摘要 (20:35) -> 收合 (resolved: true)
+    {
+      part: "通知",
+      date: "2026/12/02",
+      session: "盤後",
+      cat: "待查證",
+      title: "【通知】AI 情報排程執行失敗（盤後・evening）",
+      summary: "排程執行發生異常（error_code=deadline_exceeded）",
+      writtenAt: "2026/12/02 20:30:00",
+    },
+    // (c) AI 早盤失敗 (07:35) + 只有同日盤後消息摘要 (20:35，無早盤摘要) -> 不收合 (resolved: false)
+    {
+      part: "通知",
+      date: "2026/12/02",
+      session: "盤後", // 即使列上的 session 被設為盤後，也必須只看標題中的「早盤」，不可退回使用 session
+      cat: "待查證",
+      title: "【通知】AI 情報排程執行失敗（早盤・morning）",
+      summary: "早盤擷取未完成",
+      writtenAt: "2026/12/02 07:35:00",
+    },
+    // (d) 技術體檢通知 (session="盤後") + 同時段盤後消息摘要 -> 不收合
+    {
+      part: "通知",
+      date: "2026/12/02",
+      session: "盤後",
+      cat: "待查證",
+      title: "【通知】技術體檢重跑 2 次仍有資料未更新",
+      summary: "未更新代號：2330",
+      writtenAt: "2026/12/02 15:50:00",
+    },
+    // 同日盤後更晚寫入的消息摘要 (20:35)
+    {
+      part: "消息摘要",
+      date: "2026/12/02",
+      session: "盤後",
+      cat: "個股",
+      code: "2330",
+      title: "董事會核准資本預算",
+      summary: "摘要",
+      writtenAt: "2026/12/02 20:35:00",
+    },
+    // 隔天早盤寫入的消息摘要 (2026/12/03 07:40) -> 不得跨日誤把前一天 12/02 的早盤失敗標為已解決
+    {
+      part: "消息摘要",
+      date: "2026/12/03",
+      session: "早盤",
+      cat: "個股",
+      code: "2330",
+      title: "隔日早盤結論句",
+      summary: "摘要",
+      writtenAt: "2026/12/03 07:40:00",
+    },
+  ];
+  const resolvedEval = ctx.evaluateIntelNoticesResolution_(noticeTestItems);
+  assert.equal(resolvedEval.length, 4);
+  assert.equal(resolvedEval[0].isScheduleFailure, false, "Telegram 結果不明通知不屬於 AI 排程失敗通知");
+  assert.equal(resolvedEval[0].resolved, false, "Telegram 結果不明 + 同時段消息摘要 -> 不收合");
+  assert.equal(resolvedEval[0].collapsed, false);
+  assert.equal(resolvedEval[1].isScheduleFailure, true);
+  assert.equal(resolvedEval[1].targetSession, "盤後");
+  assert.equal(resolvedEval[1].resolved, true, "AI 盤後失敗 + 同日更晚盤後消息摘要 -> 收合");
+  assert.equal(resolvedEval[1].collapsed, true);
+  assert.equal(resolvedEval[1].badgeText, "✓ 已補跑成功");
+  assert.equal(resolvedEval[2].isScheduleFailure, true);
+  assert.equal(resolvedEval[2].targetSession, "早盤", "時段一律從標題取得，不退回使用 session");
+  assert.equal(resolvedEval[2].resolved, false, "AI 早盤失敗 + 只有盤後摘要（或隔日早盤摘要） -> 不收合");
+  assert.equal(resolvedEval[2].collapsed, false);
+  assert.equal(resolvedEval[3].isScheduleFailure, false, "體檢通知不屬於 AI 排程失敗通知");
+  assert.equal(resolvedEval[3].resolved, false);
+
+  // 3b. s17b #2：今日重點只看台北今天（跨日，以及只有部分 part 有更新：舊日期的卡片照常顯示但標上日期如 12/02，不能算進今日重點或有官方重訊排序；法人與營收顯示資料日期）
+  {
+    const crossDayData = Object.assign({}, mockDashboardData, {
+      today: "2026/12/03", // 台北今天為 12/03，但消息摘要仍為 12/02 舊資料，僅籌碼財報（或大盤）存在
+    });
+    const crossCards = ctx.buildIntelStockCards_(crossDayData, "2026/12/03");
+    const c2330Old = crossCards.find((c) => c.code === "2330");
+    const c3167Old = crossCards.find((c) => c.code === "3167");
+    const c2382Chip = crossCards.find((c) => c.code === "2382");
+
+    assert.equal(c2330Old.newsItems[0].isToday, false, "12/02 的重訊在 12/03 應標記 isToday=false");
+    assert.equal(c2330Old.newsItems[0].shortDate, "12/02", "舊日期應帶有 MM/dd 標記 12/02");
+    assert.equal(c2330Old.hasOfficialNews, false, "舊日期的官方重訊不得算進今日『有官方重訊』");
+    assert.equal(c3167Old.hasRiskKeyword, false, "舊日期的風險新聞不得算進今日『風險新聞』");
+
+    // 今日焦點：舊日期 (12/02) 的 2330 重訊與 3167 處置新聞均不得列入，只保留法人標籤（2382、2330）
+    const crossHighlights = ctx.buildIntelHighlights_(crossCards, "2026/12/03");
+    assert.ok(!crossHighlights.some((h) => h.type === "official"), "舊日期的官方重訊不得列入今日焦點");
+    assert.ok(!crossHighlights.some((h) => h.type === "risk"), "舊日期的風險新聞不得列入今日焦點");
+    assert.ok(crossHighlights.some((h) => h.type === "chip_tag" && h.code === "2382"), "法人標籤本來就是前一交易日資料，維持列入");
+    assert.equal(c2382Chip.instLine.shortDateText, "12/02", "法人單行資料應帶有資料日期 12/02");
+
+    // 跨日排序：3167 只有舊新聞（無法人標籤），應排在有法人標籤的 2382 與 2330 之後，但仍留在 activeCards 照常顯示
+    const crossPart = ctx.sortAndPartitionIntelCards_(crossCards, "2026/12/03");
+    assert.deepEqual(
+      Array.from(crossPart.activeCards, (c) => c.code),
+      ["2382", "2330", "3167"],
+      "舊新聞卡片照常顯示，但不享有今日重訊第一優先排序"
+    );
+
+    // s17c：取不到 item date 也取不到 part date 的無日期新聞（例如無日期的官方停牌重訊），必須設為 isToday=false、標示「日期未知」，不得算進今日重點與今日重訊排序
+    const datelessData = {
+      today: "2026/12/02",
+      stocks: [
+        { code: "2454", name: "聯發科" }, // 無日期的官方「停牌」新聞
+        { code: "2382", name: "廣達" },   // 有法人標籤（投信連買 ≥ 3 日）
+      ],
+      watchlist: [],
+      themes: { items: [], confirmedThemes: [], themeStocks: {}, codeThemes: {} },
+      intel: {
+        date: "2026/12/02",
+        writtenAt: "2026/12/02 20:35:00",
+        parts: {}, // 無 part date
+        items: [
+          {
+            // 無 item.date 且無 part.date 的官方「停牌」重訊
+            cat: "個股",
+            code: "2454",
+            name: "聯發科",
+            title: "本公司因重大訊息待公布申請停牌",
+            origTitle: "【聯發科(2454) 重訊】本公司因重大訊息待公布申請停牌",
+            summary: "因有重大訊息待公布，自明日起暫停交易。",
+            value: "停牌",
+            url: "https://mops.twse.com.tw/mops/web/t05st01?code=2454",
+            src: "公開資訊觀測站(上市重訊)",
+            level: "官方",
+            verify: false,
+          },
+          {
+            part: "籌碼財報",
+            date: "2026/12/02",
+            session: "盤後",
+            cat: "三大法人",
+            code: "2382",
+            name: "廣達",
+            title: "2026/12/02 三大法人買賣超",
+            summary: "外資 +1,200 張　投信 +450 張　合計 +1,650 張　【投信連買 ≥ 3 日、土洋同買】",
+            value: "+1,650 張（投信連買 ≥ 3 日、土洋同買）",
+            level: "官方",
+            verify: false,
+          },
+        ],
+      },
+    };
+    const datelessCards = ctx.buildIntelStockCards_(datelessData, "2026/12/02");
+    const c2454NoDate = datelessCards.find((c) => c.code === "2454");
+    assert.equal(c2454NoDate.newsItems[0].isToday, false, "無日期的新聞必須設為 isToday=false");
+    assert.equal(c2454NoDate.newsItems[0].shortDate, "日期未知", "無日期的新聞必須標示『日期未知』");
+    assert.equal(c2454NoDate.hasOfficialNews, false, "無日期的官方重訊不得算進今日重訊");
+    assert.equal(c2454NoDate.hasRiskKeyword, false, "無日期的停牌新聞不得算進今日風險新聞");
+
+    const datelessHighlights = ctx.buildIntelHighlights_(datelessCards, "2026/12/02");
+    assert.ok(!datelessHighlights.some((h) => h.code === "2454"), "無日期的官方停牌新聞絕不可進入今日焦點");
+    assert.equal(datelessHighlights.length, 1);
+    assert.equal(datelessHighlights[0].code, "2382");
+
+    const datelessSorted = ctx.sortAndPartitionIntelCards_(datelessCards, "2026/12/02");
+    assert.deepEqual(
+      Array.from(datelessSorted.activeCards, (c) => c.code),
+      ["2382", "2454"],
+      "無日期的官方停牌新聞不得算入今日重訊排序（應排在有法人標籤的 2382 之後）"
+    );
+  }
+
+  // 3c. s17b #3：舊表只有 15 欄時，readLatestIntel_ 依 min(INTEL_HEADERS.length, sh.getLastColumn()) 讀取，不足的欄補空字串
+  {
+    const { ctx: ctx15, createMockSheet } = require("./helpers/load_backend");
+    const env15 = loadBackend({});
+    const rows15 = [
+      ["日期", "時段", "分類", "代號", "名稱", "標題", "摘要", "數值", "來源連結", "來源名稱", "來源等級", "時間碼", "需查證", "寫入時間", "部分"],
+      ["2026/12/02", "早盤", "個股", "'2330", "台積電", "舊表15欄標題", "舊表15欄摘要", "重訊", "https://mops.twse.com.tw/mops/web/t05st01?code=2330", "公開資訊觀測站", "官方", "", "否", "2026/12/02 07:30:00", "消息摘要"],
+    ];
+    const baseSheet15 = createMockSheet("每日情報", rows15);
+    const origGetRange15 = baseSheet15.getRange.bind(baseSheet15);
+    baseSheet15.getRange = (row, col, numRows = 1, numCols = 1) => {
+      if (typeof row === "number" && col + numCols - 1 > 15) {
+        throw new Error(`模擬舊工作表只有 15 欄，不可讀取第 ${col + numCols - 1} 欄`);
+      }
+      return origGetRange15(row, col, numRows, numCols);
+    };
+    env15.sheetMap["每日情報"] = baseSheet15;
+
+    assert.equal(baseSheet15.getLastColumn(), 15);
+    const res15 = env15.ctx.readLatestIntel_(env15.ctx.SpreadsheetApp.getActiveSpreadsheet());
+    assert.ok(res15);
+    assert.equal(res15.items.length, 1);
+    assert.equal(res15.items[0].title, "舊表15欄標題");
+    assert.equal(res15.items[0].origTitle, "", "15 欄舊表不足的第 16 欄應自動補空字串");
+  }
+
+  // 4. 前端 DOM 渲染與 HTML 跳脫驗證（驗證 origTitle 內的 <script> 被跳脫、localStorage 篩選持久化）
+  const html = ctx.buildMobileAppHtml(null, true);
+  const inlineMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(inlineMatch);
+  const els = {
+    "intel-list": { innerHTML: "", style: {} },
+    "intel-head": { innerHTML: "", style: {} },
+    "intel-badge": { innerText: "", style: {} },
+  };
+  const lsStore = {};
+  const domCtx = {
+    console,
+    Math,
+    Date,
+    JSON,
+    Object,
+    Array,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    parseInt,
+    parseFloat,
+    isNaN,
+    isFinite,
+    encodeURIComponent,
+    decodeURIComponent,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    location: { hash: "", pathname: "/", search: "" },
+    history: { replaceState: () => {} },
+    window: { addEventListener: () => {}, innerHeight: 800 },
+    localStorage: {
+      getItem: (k) => (Object.prototype.hasOwnProperty.call(lsStore, k) ? lsStore[k] : null),
+      setItem: (k, v) => {
+        lsStore[k] = String(v);
+      },
+    },
+    document: {
+      visibilityState: "hidden",
+      body: { classList: { toggle: () => {} } },
+      addEventListener: () => {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getElementById: (id) => els[id] || { innerHTML: "", innerText: "", style: {}, value: "" },
+    },
+  };
+  vm.runInNewContext(inlineMatch[1], domCtx);
+  domCtx.currentData = mockDashboardData;
+  domCtx.renderIntel(mockDashboardData);
+
+  const renderedHtml = els["intel-list"].innerHTML;
+  assert.ok(renderedHtml.includes("今日焦點"), "應渲染今日焦點區塊");
+  assert.ok(renderedHtml.includes("三大法人 (12/02)"), "卡片上應顯示法人資料日期 (12/02)");
+  assert.ok(renderedHtml.includes("2026/11 營收"), "卡片上應顯示月營收資料月份 (2026/11)");
+  assert.ok(renderedHtml.includes("其他 1 檔"), "應將無新聞且無標籤的 2412 收進『其他 1 檔』摺疊區");
+  assert.ok(
+    renderedHtml.includes("原題：大量列注意股後遭處置交易 &lt;script&gt;alert(1)&lt;/script&gt;"),
+    "origTitle 寫入 innerHTML 前必須經過 esc() 跳脫"
+  );
+  assert.ok(!renderedHtml.includes("<script>alert(1)</script>"), "絕不可出現未跳脫的 <script>");
+
+  // 切換頂部篩選並確認寫入 localStorage
+  domCtx.setIntelU6Filter("OFFICIAL");
+  assert.equal(lsStore["APP_INTEL_U6_FILTER"], "OFFICIAL");
+  assert.ok(els["intel-list"].innerHTML.includes("台積電"));
+  assert.ok(!els["intel-list"].innerHTML.includes("大量列注意股"));
+
+  // 切回 ALL 並模擬跨日（today="2026/12/03"）：舊日期 (12/02) 卡片應渲染出日期標籤 "12/02"，且今日焦點不含舊重訊
+  domCtx.setIntelU6Filter("ALL");
+  const crossDayRenderData = Object.assign({}, mockDashboardData, { today: "2026/12/03" });
+  domCtx.currentData = crossDayRenderData;
+  domCtx.renderIntel(crossDayRenderData);
+  const crossHtml = els["intel-list"].innerHTML;
+  assert.ok(crossHtml.includes(">12/02</span>"), "跨日時舊日期新聞卡片必須標示日期『12/02』");
+  assert.ok(!crossHtml.includes("董事會核准資本預算擴充先進製程</span></div><div class=\"u6-hl-row\""), "舊重訊不應出現在今日焦點");
+
+  // 模擬無日期官方停牌新聞在 DOM 渲染時顯示「日期未知」且不進入今日焦點
+  const noDateDomData = {
+    today: "2026/12/02",
+    stocks: [{ code: "2454", name: "聯發科" }],
+    watchlist: [],
+    themes: { items: [], confirmedThemes: [], themeStocks: {}, codeThemes: {} },
+    intel: {
+      date: "2026/12/02",
+      writtenAt: "2026/12/02 20:35:00",
+      parts: {},
+      items: [
+        {
+          cat: "個股",
+          code: "2454",
+          name: "聯發科",
+          title: "本公司因重大訊息待公布申請停牌",
+          origTitle: "【聯發科(2454) 重訊】本公司因重大訊息待公布申請停牌",
+          summary: "因有重大訊息待公布，自明日起暫停交易。",
+          value: "停牌",
+          url: "https://mops.twse.com.tw/mops/web/t05st01?code=2454",
+          src: "公開資訊觀測站(上市重訊)",
+          level: "官方",
+          verify: false,
+        },
+      ],
+    },
+  };
+  domCtx.currentData = noDateDomData;
+  domCtx.renderIntel(noDateDomData);
+  const noDateHtml = els["intel-list"].innerHTML;
+  assert.ok(noDateHtml.includes(">日期未知</span>"), "無日期新聞在卡片上必須標示『日期未知』");
+  assert.ok(!noDateHtml.includes("今日焦點"), "僅有無日期的官方停牌新聞時，今日焦點不得顯示該筆新聞");
 });

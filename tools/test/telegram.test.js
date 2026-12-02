@@ -1354,6 +1354,7 @@ test("階段 T-5 (D-T7)：技術體檢前一交易日比對（跨週末/休市�
       code: "2330",
       name: "台積電",
       title: "台積電傳擴大 CoWoS 產能",
+      origTitle: "台積電重訊",
       summary: "市場傳出明年產能將倍增。",
       value: "產能倍增",
       url: rawNewsUrl,
@@ -1390,4 +1391,250 @@ test("階段 T-5 (D-T7)：技術體檢前一交易日比對（跨週末/休市�
   assert.ok(sentMessages[1].text.includes("【需查證】"));
   assert.ok(sentMessages[2].text.includes("第一則排程異常通知"));
   assert.ok(sentMessages[3].text.includes("第二則參數調整建議") && !sentMessages[3].text.includes("第一則排程異常通知"));
+});
+
+test("階段 T (#12 / s17 追加)：每日 50 則通知上限已滿與跨批中途達上限時，unknown 列不標 Y、保留 TG_QUEUE_PENDING=1，並以固定上限通知取代最舊通知", () => {
+  // 情境 A：當日「每日情報」的通知已滿 50 則時，unknown 列不得標記為 Y，且寫入「【通知】今日通知已達上限，部分 Telegram 異常未列出」取代當日最舊一則通知
+  {
+    const existing50Notices = [
+      ["日期", "時段", "分類", "代號", "名稱", "標題", "摘要", "數值", "來源連結", "來源名稱", "來源等級", "時間碼", "需查證", "寫入時間", "部分", "原標題"],
+    ];
+    for (let i = 1; i <= 50; i++) {
+      existing50Notices.push([
+        "2026/12/02",
+        "盤後",
+        "待查證",
+        "",
+        "",
+        `【通知】既有通知 #${i}`,
+        `既有摘要 #${i}`,
+        "系統提醒",
+        "",
+        "系統監控",
+        "官方",
+        "",
+        "是",
+        `2026/12/02 10:00:${String(i).padStart(2, "0")}`,
+        "通知",
+        "",
+      ]);
+    }
+
+    const { ctx, sheetMap } = loadBackend({
+      properties: {
+        TELEGRAM_ENABLED: "Y",
+        TELEGRAM_BOT_TOKEN: FAKE_BOT_TOKEN,
+        TELEGRAM_CHAT_ID: FAKE_CHAT_ID,
+        TG_QUEUE_PENDING: "1",
+      },
+      sheets: {
+        每日情報: existing50Notices,
+        TG佇列: [
+          ["id", "日期", "事件鍵", "序號", "內容", "內容雜湊", "狀態", "notBefore", "嘗試次數", "message_id", "更新時間", "已通知"],
+          ["id_cap_full_1", "2026/12/02", "籌碼財報", "1", "<b>籌碼1</b>", "h_cap_1", "unknown", "", "1", "", "2026/12/02 15:01:00", ""],
+        ],
+      },
+    });
+
+    const res = ctx.processTelegramQueue_({ nowMs: new Date("2026-12-02T15:05:00+08:00").getTime() });
+    assert.equal(res.ok, true);
+    assert.equal(
+      sheetMap["TG佇列"]._data[1][11],
+      "",
+      "當日 50 則通知上限已滿被擋下 (droppedByCap > 0) 時，絕不可將該列標記為 Y"
+    );
+    assert.equal(
+      ctx.PropertiesService.getScriptProperties().getProperty("TG_QUEUE_PENDING"),
+      "1",
+      "尚有未成功寫入通知的 unknown 列時，TG_QUEUE_PENDING 必須維持為 '1'"
+    );
+
+    const intelRows = sheetMap["每日情報"]._data.slice(1);
+    assert.equal(intelRows.length, 50, "每日情報通知總數仍維持 50 則上限");
+    assert.ok(
+      !intelRows.some((r) => String(r[5]) === "【通知】既有通知 #1"),
+      "最舊的第 1 則通知應被取代"
+    );
+    const capOverflowRow = intelRows.find((r) => String(r[5]) === "【通知】今日通知已達上限，部分 Telegram 異常未列出");
+    assert.ok(capOverflowRow, "必須寫入固定標題『【通知】今日通知已達上限，部分 Telegram 異常未列出』");
+  }
+
+  // 情境 B：跨多批處理時中途達到 50 則上限（既有 49 則通知 + 分成 2 批的 unknown 列：第 1 批成功寫入第 50 則並標 Y，第 2 批被上限擋下不標 Y 並寫入上限警告）
+  {
+    const existing49Notices = [
+      ["日期", "時段", "分類", "代號", "名稱", "標題", "摘要", "數值", "來源連結", "來源名稱", "來源等級", "時間碼", "需查證", "寫入時間", "部分", "原標題"],
+    ];
+    for (let i = 1; i <= 49; i++) {
+      existing49Notices.push([
+        "2026/12/02",
+        "盤後",
+        "待查證",
+        "",
+        "",
+        `【通知】既有通知 #${i}`,
+        `既有摘要 #${i}`,
+        "系統提醒",
+        "",
+        "系統監控",
+        "官方",
+        "",
+        "是",
+        `2026/12/02 10:00:${String(i).padStart(2, "0")}`,
+        "通知",
+        "",
+      ]);
+    }
+
+    const queueRows = [
+      ["id", "日期", "事件鍵", "序號", "內容", "內容雜湊", "狀態", "notBefore", "嘗試次數", "message_id", "更新時間", "已通知"],
+    ];
+    const longEventSuffix = "長事件鍵名稱_" + "A".repeat(380);
+    for (let i = 1; i <= 5; i++) {
+      queueRows.push([
+        `id_mid_${i}`,
+        "2026/12/02",
+        `ev_${i}_${longEventSuffix}`,
+        "1",
+        `<b>通知${i}</b>`,
+        `h_mid_${i}`,
+        "unknown",
+        "",
+        "1",
+        "",
+        "2026/12/02 16:01:00",
+        "",
+      ]);
+    }
+
+    const { ctx, sheetMap } = loadBackend({
+      properties: {
+        TELEGRAM_ENABLED: "Y",
+        TELEGRAM_BOT_TOKEN: FAKE_BOT_TOKEN,
+        TELEGRAM_CHAT_ID: FAKE_CHAT_ID,
+        TG_QUEUE_PENDING: "1",
+      },
+      sheets: {
+        每日情報: existing49Notices,
+        TG佇列: queueRows,
+      },
+    });
+
+    const resMid = ctx.processTelegramQueue_({ nowMs: new Date("2026-12-02T16:05:00+08:00").getTime() });
+    assert.equal(resMid.ok, true);
+
+    const qData = sheetMap["TG佇列"]._data;
+    // 第 1 批（前 3 筆）摘要 <= 1500 字，成功寫入第 50 則通知並標為 Y；第 2 批（後 2 筆）遇到 50 則上限 droppedByCap > 0，不標為 Y
+    assert.equal(qData[1][11], "Y", "第 1 批成功寫入第 50 則通知，應標為 Y");
+    assert.equal(qData[2][11], "Y", "第 1 批成功寫入第 50 則通知，應標為 Y");
+    assert.equal(qData[3][11], "Y", "第 1 批成功寫入第 50 則通知，應標為 Y");
+    assert.equal(qData[4][11], "", "第 2 批因達 50 則上限被擋下，不得標為 Y");
+    assert.equal(qData[5][11], "", "第 2 批因達 50 則上限被擋下，不得標為 Y");
+    assert.equal(ctx.PropertiesService.getScriptProperties().getProperty("TG_QUEUE_PENDING"), "1", "第 2 批尚未標 Y，TG_QUEUE_PENDING 必須保持為 '1'");
+
+    const intelRowsMid = sheetMap["每日情報"]._data.slice(1);
+    assert.equal(intelRowsMid.length, 50);
+    assert.ok(
+      intelRowsMid.some((r) => String(r[5]) === "【通知】今日通知已達上限，部分 Telegram 異常未列出"),
+      "中途達上限時亦應寫入上限提醒通知取代最舊一則"
+    );
+  }
+
+  // 情境 C (s17b #4)：資料逆序、缺時間與同時間，以及上限提醒寫入失敗時回傳錯誤並保留待處理狀態
+  {
+    // 建立 50 則「時間逆序」（#1 為最新 10:50，#50 為較舊 10:01），且將 #20 與 #35 設為「缺時間 ""」
+    const reverse50Notices = [
+      ["日期", "時段", "分類", "代號", "名稱", "標題", "摘要", "數值", "來源連結", "來源名稱", "來源等級", "時間碼", "需查證", "寫入時間", "部分", "原標題"],
+    ];
+    for (let i = 1; i <= 50; i++) {
+      const revSec = 51 - i; // #1 -> 10:00:50 (最新), #50 -> 10:00:01 (有時間中最舊)
+      const wt = i === 20 || i === 35 ? "" : `2026/12/02 10:00:${String(revSec).padStart(2, "0")}`;
+      reverse50Notices.push([
+        "2026/12/02",
+        "盤後",
+        "待查證",
+        "",
+        "",
+        `【通知】逆序通知 #${i}`,
+        `逆序摘要 #${i}`,
+        "系統提醒",
+        "",
+        "系統監控",
+        "官方",
+        "",
+        "是",
+        wt,
+        "通知",
+        "",
+      ]);
+    }
+
+    const { ctx: ctxRev, sheetMap: smRev } = loadBackend({
+      properties: {
+        TELEGRAM_ENABLED: "Y",
+        TELEGRAM_BOT_TOKEN: FAKE_BOT_TOKEN,
+        TELEGRAM_CHAT_ID: FAKE_CHAT_ID,
+        TG_QUEUE_PENDING: "1",
+      },
+      sheets: {
+        每日情報: reverse50Notices,
+        TG佇列: [
+          ["id", "日期", "事件鍵", "序號", "內容", "內容雜湊", "狀態", "notBefore", "嘗試次數", "message_id", "更新時間", "已通知"],
+          ["id_rev_1", "2026/12/02", "籌碼財報", "1", "<b>籌碼1</b>", "h_rev_1", "unknown", "", "1", "", "2026/12/02 15:01:00", ""],
+        ],
+      },
+    });
+
+    // 第 1 次觸發 replaceOldestOnCap：缺時間的 #20 與 #35 排最前，且相同（皆缺時間）時依列順序應先取代 #20（不得誤刪第 1 列 #1）
+    const res1 = ctxRev.processTelegramQueue_({ nowMs: new Date("2026-12-02T15:05:00+08:00").getTime() });
+    assert.equal(res1.ok, true);
+    let rowsNow = smRev["每日情報"]._data.slice(1);
+    assert.ok(rowsNow.some((r) => String(r[5]) === "【通知】逆序通知 #1"), "時間較新的第 1 列 (#1) 絕不可被誤刪");
+    assert.ok(!rowsNow.some((r) => String(r[5]) === "【通知】逆序通知 #20"), "缺時間且列順序最前的 #20 應最先被取代");
+    assert.ok(rowsNow.some((r) => String(r[5]) === "【通知】逆序通知 #35"), "同為缺時間但列順序在後的 #35 尚未被取代");
+
+    // 測試再寫入另一則不同標題的 replaceOldestOnCap 通知：此時應取代剩餘唯一缺時間的 #35；再下一則應取代有時間中最舊的 #50 (10:00:01)
+    ctxRev.writeIntelPart_(
+      "通知",
+      "2026/12/02",
+      "盤後",
+      [{ cat: "待查證", title: "【通知】上限測試替換A", summary: "替換 #35", src: "系統", level: "官方", verify: true }],
+      null,
+      { skipTelegramEnqueue: true, replaceOldestOnCap: true }
+    );
+    rowsNow = smRev["每日情報"]._data.slice(1);
+    assert.ok(!rowsNow.some((r) => String(r[5]) === "【通知】逆序通知 #35"), "第 2 次應取代缺時間的 #35");
+    assert.ok(rowsNow.some((r) => String(r[5]) === "【通知】逆序通知 #50"), "#50 尚未被取代");
+
+    ctxRev.writeIntelPart_(
+      "通知",
+      "2026/12/02",
+      "盤後",
+      [{ cat: "待查證", title: "【通知】上限測試替換B", summary: "替換最舊時間 #50", src: "系統", level: "官方", verify: true }],
+      null,
+      { skipTelegramEnqueue: true, replaceOldestOnCap: true }
+    );
+    rowsNow = smRev["每日情報"]._data.slice(1);
+    assert.ok(!rowsNow.some((r) => String(r[5]) === "【通知】逆序通知 #50"), "全部皆有時間時，應依 writtenAt 由舊到新取代最舊的 #50 (10:00:01)");
+    assert.ok(rowsNow.some((r) => String(r[5]) === "【通知】逆序通知 #1"), "最新的 #1 (10:00:50) 仍保留");
+
+    // 驗證當上限提醒本身寫入失敗（如寫入鎖忙碌 busy）時，processTelegramQueue_ 回傳 ok: false 與錯誤原因，並保留 TG_QUEUE_PENDING="1" 與待處理狀態供下一輪重試
+    const origWriteIntelPart = ctxRev.writeIntelPart_;
+    ctxRev.writeIntelPart_ = function (part, date, session, items, podcastEp, opts) {
+      if (opts && opts.replaceOldestOnCap) {
+        return { ok: false, error: "busy" };
+      }
+      return origWriteIntelPart(part, date, session, items, podcastEp, opts);
+    };
+    const resCapFail = ctxRev.processTelegramQueue_({ nowMs: new Date("2026-12-02T15:10:00+08:00").getTime() });
+    assert.equal(resCapFail.ok, false, "上限提醒寫入失敗時必須回傳 ok: false");
+    assert.equal(resCapFail.error, "busy");
+    assert.equal(resCapFail.hasMorePending, true);
+    assert.equal(smRev["TG佇列"]._data[1][11], "", "佇列列仍未標 Y");
+    assert.equal(
+      ctxRev.PropertiesService.getScriptProperties().getProperty("TG_QUEUE_PENDING"),
+      "1",
+      "必須保留 TG_QUEUE_PENDING='1' 待下一輪重試"
+    );
+    ctxRev.writeIntelPart_ = origWriteIntelPart;
+  }
 });
