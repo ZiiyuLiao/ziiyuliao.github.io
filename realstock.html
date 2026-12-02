@@ -575,6 +575,9 @@
 
   <div class="nav-tabs">
     <div id="btn-tab-holdings" class="tab-btn active" onclick="switchTab('holdings')">我的持股</div>
+    <div id="btn-tab-watch" class="tab-btn" onclick="switchTab('watch')">
+      <span>觀察清單</span> <span id="watch-badge" class="tab-badge" style="display:none">0</span>
+    </div>
     <div id="btn-tab-news" class="tab-btn" onclick="switchTab('news')">
       <span>財報動態</span> <span id="news-badge" class="tab-badge">0</span>
     </div>
@@ -637,6 +640,12 @@
         <div class="modal-hint" style="font-size:11px;margin-top:8px">規則儲存在這台裝置的瀏覽器裡 (不會同步到試算表)，觸發時會顯示在持股頁上方的警示區塊。</div>
       </div>
     </div>
+  </div>
+
+  <!-- 觀察清單頁籤 (階段 2) -->
+  <div id="tab-watch" class="tab-content">
+    <div id="watch-head" class="intel-head"></div>
+    <div id="watch-list"></div>
   </div>
 
   <!-- 每日情報頁籤 -->
@@ -1025,11 +1034,14 @@
     var currentTab = "holdings";
     function switchTab(name) {
       currentTab = name;
-      ["holdings", "news", "perf", "intel"].forEach(function(t) {
-        document.getElementById("btn-tab-" + t).className = name === t ? "tab-btn active" : "tab-btn";
-        document.getElementById("tab-" + t).className = name === t ? "tab-content active" : "tab-content";
+      ["holdings", "watch", "news", "perf", "intel"].forEach(function(t) {
+        var bEl = document.getElementById("btn-tab-" + t);
+        var tEl = document.getElementById("tab-" + t);
+        if (bEl) bEl.className = name === t ? "tab-btn active" : "tab-btn";
+        if (tEl) tEl.className = name === t ? "tab-content active" : "tab-content";
       });
       if (name === "perf") renderPerf(currentData);
+      if (name === "watch") renderWatchlist(currentData);
       if (name === "holdings") renderTreemap_(currentData); // 切回持股頁籤時重新量測高度 (剛才隱藏時量不到)
     }
 
@@ -1270,6 +1282,9 @@
         var intradayHtml = intradayParts.length
           ? '<span class="d-intraday-meta" style="display:inline-flex;align-items:center;gap:5px">' + intradayParts.join('<span class="d-dot">•</span>') + '</span>'
           : '';
+        var diagMap = (data && data.diagnosis && data.diagnosis.holdings) || {};
+        var dg = diagMap[s.code] || null;
+        var diagHtml = buildHoldingDiagHtml_(dg);
         sHtml += '<div class="dense-stock-card">' +
           '<div class="d-row-main">' +
             '<div class="d-info-left">' +
@@ -1300,7 +1315,7 @@
             '<span class="d-today">今日損益 <b class="' + tClass + '">' + esc(s.todayPnlText || "-") + '</b></span>' +
             intradayHtml +
             '<span class="d-weight">權重 <span class="d-weight-bar"><span class="d-weight-fill" style="display:block;width:' + wPct.toFixed(0) + '%"></span></span><b>' + esc(s.weightText || "-") + '</b></span>' +
-          '</div>' + iList +
+          '</div>' + diagHtml + iList +
         '</div>';
       });
       sl.innerHTML = sHtml || '<div class="empty-box">試算表「持股」目前沒有資料</div>';
@@ -1308,6 +1323,90 @@
       renderTreemap_(data);
       renderAlerts_(data);
       renderRisk_(data);
+    }
+
+    /* ★ 階段 2：持股卡體檢摘要與觀察清單頁籤渲染 ★ */
+    function buildHoldingDiagHtml_(dg) {
+      if (!dg) return "";
+      var badges = [];
+      if (dg.standStatus && dg.standStatus !== "無") {
+        badges.push('<span class="chip chip-off" style="color:#ef4444;border-color:rgba(239,68,68,0.4)">🟢 ' + esc(dg.standStatus) + '</span>');
+      }
+      if (dg.breakStatus && dg.breakStatus !== "無") {
+        badges.push('<span class="chip chip-verify" style="color:#22c55e;border-color:rgba(34,197,94,0.4)">🔴 ' + esc(dg.breakStatus) + '</span>');
+      }
+      if (!badges.length) {
+        badges.push('<span class="chip">⚪ 無立破訊號</span>');
+      }
+      if (dg.defensePriceText && dg.defensePriceText !== "-") {
+        badges.push('<span class="d-sub-item">防守 <b>' + esc(dg.defensePriceText) + '</b>（距 <b>' + esc(dg.defenseDistText || "-") + '</b>）</span>');
+      }
+      if (dg.rsText && dg.rsText !== "-") {
+        var isStrong = dg.rsText.indexOf("★") !== -1;
+        badges.push('<span class="d-sub-item">RS <b class="' + (isStrong ? "text-up" : "") + '">' + esc(dg.rsText) + '</b></span>');
+      }
+      var reasonLine = dg.signalReasons
+        ? '<div style="font-size:10px;color:#94a3b8;margin-top:2px">' + esc(dg.signalReasons) + '</div>'
+        : '';
+      return '<div class="d-diag-row" style="margin-top:4px;padding-top:4px;border-top:1px dashed rgba(148,163,184,0.16);font-size:11px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">' +
+        badges.join("") + '</div>' + reasonLine;
+    }
+
+    function renderWatchlist(data) {
+      var box = document.getElementById("watch-list");
+      var head = document.getElementById("watch-head");
+      var badge = document.getElementById("watch-badge");
+      if (!box) return;
+      var list = (data && data.watchlist) || [];
+      var diagMap = (data && data.diagnosis && data.diagnosis.watchlist) || {};
+      var updatedAt = (data && data.diagnosis && data.diagnosis.updatedAt) || "";
+      if (badge) {
+        badge.innerText = list.length;
+        badge.style.display = list.length ? "" : "none";
+      }
+      if (head) {
+        head.innerHTML = list.length
+          ? '<span>啟用觀察股共 ' + list.length + ' 檔</span><span>' + (updatedAt ? '體檢更新 ' + esc(updatedAt) : '尚無體檢快取') + '</span>'
+          : '';
+      }
+      if (!list.length) {
+        box.innerHTML = '<div class="empty-box">👀 試算表「觀察清單」目前尚無啟用（Y）的觀察股</div>';
+        return;
+      }
+      var html = "";
+      list.forEach(function(w) {
+        var dg = diagMap[w.code] || null;
+        var closeTxt = dg && dg.close ? dg.close : "-";
+        var chgTxt = dg && dg.chgPct ? dg.chgPct : "-";
+        var entryTxt = w.entryPrice !== null && w.entryPrice !== undefined ? w.entryPrice : "-";
+        var diagSummary = buildHoldingDiagHtml_(dg);
+        var extraMeta = [];
+        if (dg && dg.maAlignment) extraMeta.push("均線 " + dg.maAlignment);
+        if (dg && dg.pvPatterns && dg.pvPatterns !== "-") extraMeta.push("型態 " + dg.pvPatterns);
+        if (dg && dg.divergence && dg.divergence !== "-") extraMeta.push(dg.divergence);
+        html += '<div class="dense-stock-card">' +
+          '<div class="d-row-main">' +
+            '<div class="d-info-left">' +
+              '<span class="d-stock-name">' + esc(w.name || w.code) + '</span>' +
+              '<span class="d-stock-code">' + esc(w.code) + '</span>' +
+              (w.theme ? '<span class="chip">' + esc(w.theme) + '</span>' : '') +
+            '</div>' +
+            '<div class="d-pnl-right">' +
+              '<span style="font-size:12px;font-weight:700">收盤 ' + esc(closeTxt) + ' (' + esc(chgTxt) + ')</span>' +
+            '</div>' +
+          '</div>' +
+          '<div class="d-row-sub">' +
+            '<div class="d-sub-left">' +
+              '<span class="d-sub-item">預計進場價 <b>' + esc(entryTxt) + '</b></span>' +
+              (w.addedDate ? '<span class="d-dot">•</span><span class="d-sub-item">加入 ' + esc(w.addedDate) + '</span>' : '') +
+            '</div>' +
+          '</div>' +
+          (w.reason ? '<div style="font-size:11px;color:#cbd5e1;margin-top:3px">📌 理由：' + esc(w.reason) + (w.note ? '（' + esc(w.note) + '）' : '') + '</div>' : '') +
+          (extraMeta.length ? '<div style="font-size:11px;color:#94a3b8;margin-top:3px">' + esc(extraMeta.join(" ｜ ")) + '</div>' : '') +
+          diagSummary +
+        '</div>';
+      });
+      box.innerHTML = html;
     }
 
     /* ★ 注意/處置風險提示：後端 (注意處置狀態) 已算好，網頁只負責顯示。data.alerts 為 null 代表功能尚未啟用，什麼都不顯示 ★ */
@@ -2532,6 +2631,7 @@
 
       /* ★ 持股清單 (可切換排序) ★ */
       renderStocks(data);
+      renderWatchlist(data);
       if (holdingsOnly) return; // 自動更新只刷新「我的持股」，不動財報動態與績效 (保留搜尋與展開狀態)
       if (currentTab === "perf") renderPerf(data);
       renderIntel(data);

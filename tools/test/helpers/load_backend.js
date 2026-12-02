@@ -49,7 +49,7 @@ function createMockSheet(name, rows = [], formulas = null) {
         }
         return out;
       };
-      return {
+      const rangeObj = {
         getValues: sliceValues,
         getDisplayValues: () =>
           sliceValues().map((r) => r.map((cell) => (cell === null || cell === undefined ? "" : String(cell)))),
@@ -64,6 +64,7 @@ function createMockSheet(name, rows = [], formulas = null) {
         setValue: (val) => {
           while (data.length <= r0) data.push([]);
           data[r0][c0] = val;
+          return rangeObj;
         },
         setValues: (vals) => {
           for (let r = 0; r < vals.length; r++) {
@@ -72,12 +73,24 @@ function createMockSheet(name, rows = [], formulas = null) {
               data[r0 + r][c0 + c] = vals[r][c];
             }
           }
+          return rangeObj;
         },
-        setNumberFormat: function () {
-          return this;
+        setNumberFormat: () => rangeObj,
+        setFontWeight: () => rangeObj,
+        clearContent: () => {
+          for (let r = 0; r < numRows; r++) {
+            if (data[r0 + r]) {
+              for (let c = 0; c < numCols; c++) {
+                data[r0 + r][c0 + c] = "";
+              }
+            }
+          }
+          return rangeObj;
         },
       };
+      return rangeObj;
     },
+    setFrozenRows() {},
     clearContents() {
       data.length = 0;
     },
