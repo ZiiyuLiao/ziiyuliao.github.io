@@ -1,0 +1,108 @@
+{
+  "institutional_2330": [
+    { "date": "2026-11-24", "stock_id": "2330", "name": "Foreign_Investor", "buy": 8000000, "sell": 10000000 },
+    { "date": "2026-11-24", "stock_id": "2330", "name": "Investment_Trust", "buy": 500000, "sell": 500000 },
+    { "date": "2026-11-24", "stock_id": "2330", "name": "Dealer_self", "buy": 200000, "sell": 100000 },
+
+    { "date": "2026-11-25", "stock_id": "2330", "name": "Foreign_Investor", "buy": 5000000, "sell": 5000000 },
+    { "date": "2026-11-25", "stock_id": "2330", "name": "Investment_Trust", "buy": 1200000, "sell": 200000 },
+    { "date": "2026-11-25", "stock_id": "2330", "name": "Dealer_self", "buy": 100000, "sell": 400000 },
+
+    { "date": "2026-11-26", "stock_id": "2330", "name": "Foreign_Investor", "buy": 6000000, "sell": 3000000 },
+    { "date": "2026-11-26", "stock_id": "2330", "name": "Investment_Trust", "buy": 1500000, "sell": 500000 },
+    { "date": "2026-11-26", "stock_id": "2330", "name": "Dealer_self", "buy": 100000, "sell": 300000 },
+
+    { "date": "2026-11-27", "stock_id": "2330", "name": "Foreign_Investor", "buy": 7000000, "sell": 2000000 },
+    { "date": "2026-11-27", "stock_id": "2330", "name": "Investment_Trust", "buy": 2500000, "sell": 500000 },
+    { "date": "2026-11-27", "stock_id": "2330", "name": "Dealer_self", "buy": 200000, "sell": 600000 },
+
+    { "date": "2026-11-28", "stock_id": "2330", "name": "Foreign_Investor", "buy": 9000000, "sell": 5000000 },
+    { "date": "2026-11-28", "stock_id": "2330", "name": "Investment_Trust", "buy": 3500000, "sell": 500000 },
+    { "date": "2026-11-28", "stock_id": "2330", "name": "Dealer_self", "buy": 100000, "sell": 500000 },
+    { "date": "2026-11-28", "stock_id": "2330", "name": "Dealer_Hedging", "buy": 0, "sell": 100000 }
+  ],
+  "revenue_15m": [
+    { "revenue_year": 2025, "revenue_month": 1, "revenue": 1000000000 },
+    { "revenue_year": 2025, "revenue_month": 2, "revenue": 1100000000 },
+    { "revenue_year": 2025, "revenue_month": 3, "revenue": 1200000000 },
+    { "revenue_year": 2025, "revenue_month": 4, "revenue": 1250000000 },
+    { "revenue_year": 2025, "revenue_month": 5, "revenue": 1300000000 },
+    { "revenue_year": 2025, "revenue_month": 6, "revenue": 1280000000 },
+    { "revenue_year": 2025, "revenue_month": 7, "revenue": 1350000000 },
+    { "revenue_year": 2025, "revenue_month": 8, "revenue": 1400000000 },
+    { "revenue_year": 2025, "revenue_month": 9, "revenue": 1450000000 },
+    { "revenue_year": 2025, "revenue_month": 10, "revenue": 1500000000 },
+    { "revenue_year": 2025, "revenue_month": 11, "revenue": 1550000000 },
+    { "revenue_year": 2025, "revenue_month": 12, "revenue": 1600000000 },
+    { "revenue_year": 2026, "revenue_month": 1, "revenue": 1200000000 },
+    { "revenue_year": 2026, "revenue_month": 2, "revenue": 1320000000 },
+    { "revenue_year": 2026, "revenue_month": 3, "revenue": 1800000000 }
+  ],
+  "trades_sample": [
+    {
+      "code": "2330",
+      "buy": "2026/10/01",
+      "sell": "2026/10/11",
+      "shares": 1000,
+      "cost": 100000,
+      "settleCost": 100000,
+      "proceeds": 120000,
+      "pnl": 20000,
+      "tradeCost": 500
+    },
+    {
+      "code": "2317",
+      "buy": "2026/10/05",
+      "sell": "2026/10/25",
+      "shares": 1000,
+      "cost": 200000,
+      "settleCost": 200000,
+      "proceeds": 210000,
+      "pnl": 10000,
+      "tradeCost": 1000
+    },
+    {
+      "code": "2454",
+      "buy": "2026/10/10",
+      "sell": "2026/11/09",
+      "shares": 1000,
+      "cost": 100000,
+      "settleCost": 100000,
+      "proceeds": 90000,
+      "pnl": -10000,
+      "tradeCost": 500
+    },
+    {
+      "code": "3037",
+      "buy": "2026/11/01",
+      "sell": "2026/11/06",
+      "shares": 1000,
+      "cost": 100000,
+      "settleCost": 100000,
+      "proceeds": 100000,
+      "pnl": 0,
+      "tradeCost": 400
+    },
+    {
+      "code": "2603",
+      "buy": "2026/11/12",
+      "sell": "2026/11/12",
+      "shares": 1000,
+      "cost": 100000,
+      "settleCost": 100000,
+      "proceeds": 105000,
+      "pnl": 5000,
+      "tradeCost": 300
+    },
+    {
+      "code": "2382",
+      "buy": "2026/11/20",
+      "sell": "",
+      "shares": 1000,
+      "cost": 150000,
+      "settleCost": 0,
+      "proceeds": 0,
+      "pnl": 0
+    }
+  ]
+}
