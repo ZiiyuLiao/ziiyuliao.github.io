@@ -166,6 +166,7 @@ function loadBackend(overrides = {}) {
     isFinite,
     encodeURIComponent,
     decodeURIComponent,
+    URLSearchParams,
     setTimeout,
     clearTimeout,
     Logger: {

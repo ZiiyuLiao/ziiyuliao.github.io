@@ -545,3 +545,679 @@ test("前端整合測試：realstock.html 內嵌 buildPerfOverlay_、renderTrade
   assert.ok(reviewHtml.includes("錢袋2"));
 });
 
+test("s19 網頁版本號、觀察清單同步可見化、持股依最近買進日排序完整驗證（涵蓋 1~8 項）", async () => {
+  const os = require("os");
+  const vm = require("vm");
+  const genStandalone = require("../gen_standalone");
+  const { createMockSheet } = require("./helpers/load_backend");
+  const { ctx, sheetMap } = loadBackend();
+
+  // 1. 版號純函式：雜湊相同不升版；同日升序號；跨日序號回到 1；舊版號格式錯誤時從今天 -1 開始
+  {
+    const rSame = genStandalone.computeNextAppVersion("2026.12.02-3", "52f9be7bb5dbe120", "52f9be7bb5dbe120", "2026.12.03");
+    assert.deepEqual(rSame, { version: "2026.12.02-3", hash: "52f9be7bb5dbe120", changed: false });
+
+    const rSameDayBump = genStandalone.computeNextAppVersion("2026.12.03-1", "aaaa111122223333", "bbbb444455556666", "2026.12.03");
+    assert.deepEqual(rSameDayBump, { version: "2026.12.03-2", hash: "bbbb444455556666", changed: true });
+
+    const rNewDayReset = genStandalone.computeNextAppVersion("2026.12.02-5", "aaaa111122223333", "bbbb444455556666", "2026.12.03");
+    assert.deepEqual(rNewDayReset, { version: "2026.12.03-1", hash: "bbbb444455556666", changed: true });
+
+    const rBadOldVer = genStandalone.computeNextAppVersion("invalid-version", "aaaa111122223333", "aaaa111122223333", "2026.12.03");
+    assert.deepEqual(rBadOldVer, { version: "2026.12.03-1", hash: "aaaa111122223333", changed: true });
+  }
+
+  // 2 & 3. gen_standalone.js 與硬連結驗證（使用暫存目錄複本測試，絕不改動 repo 內正式檔案）
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "stock-s19-gen-"));
+  try {
+    const repoSrcPath = path.resolve(__dirname, "../../StockWatchlist_Full.js");
+    const tmpSrcPath = path.join(tmpDir, "StockWatchlist_Full.js");
+    const tmpClaspDir = path.join(tmpDir, ".clasp");
+    fs.mkdirSync(tmpClaspDir, { recursive: true });
+    const tmpHardlinkPath = path.join(tmpClaspDir, "程式碼.js");
+    const tmpOutHtml1 = path.join(tmpDir, "realstock1.html");
+    const tmpOutHtml2 = path.join(tmpDir, "realstock2.html");
+    const tmpVersionJson = path.join(tmpDir, "version.json");
+
+    fs.copyFileSync(repoSrcPath, tmpSrcPath);
+    // 建立硬連結
+    fs.linkSync(tmpSrcPath, tmpHardlinkPath);
+    const initialInode = fs.statSync(tmpSrcPath).ino;
+    assert.equal(fs.statSync(tmpHardlinkPath).ino, initialInode, "初始硬連結 inode 應相同");
+
+    // 先跑一次確保 tmpSrcPath 處於最新 hash 同步狀態
+    const rInit = genStandalone.generateStandalone({
+      srcPath: tmpSrcPath,
+      outPath: tmpOutHtml1,
+      versionJsonPath: tmpVersionJson,
+      todayDotDate: "2026.12.03",
+    });
+    const srcContentAfterInit = fs.readFileSync(tmpSrcPath, "utf8");
+
+    // (2a) 前端沒改時連續執行兩次：輸出逐位元相同、StockWatchlist_Full.js 不被改寫
+    const rRun1 = genStandalone.generateStandalone({
+      srcPath: tmpSrcPath,
+      outPath: tmpOutHtml1,
+      versionJsonPath: tmpVersionJson,
+      todayDotDate: "2026.12.03",
+    });
+    const rRun2 = genStandalone.generateStandalone({
+      srcPath: tmpSrcPath,
+      outPath: tmpOutHtml2,
+      versionJsonPath: tmpVersionJson,
+      todayDotDate: "2026.12.03",
+    });
+    assert.equal(rRun1.changed, false, "前端未改動時 changed 應為 false");
+    assert.equal(rRun2.changed, false, "前端未改動時第 2 次執行 changed 應為 false");
+    assert.equal(
+      Buffer.compare(fs.readFileSync(tmpOutHtml1), fs.readFileSync(tmpOutHtml2)),
+      0,
+      "前端未改動時連續執行兩次產生的 HTML 必須逐位元相同"
+    );
+    assert.equal(fs.readFileSync(tmpSrcPath, "utf8"), srcContentAfterInit, "前端未改動時不得改寫原始碼檔案");
+
+    // --check 不寫檔（無變更時回報不需要升版）
+    const rCheckUnchanged = genStandalone.generateStandalone({
+      checkOnly: true,
+      srcPath: tmpSrcPath,
+      outPath: tmpOutHtml1,
+      versionJsonPath: tmpVersionJson,
+      todayDotDate: "2026.12.03",
+    });
+    assert.equal(rCheckUnchanged.changed, false);
+    assert.ok(rCheckUnchanged.statusText.includes("不需要"));
+
+    // (2b & 3) 修改暫存複本的前端內容：先測 --check 不寫檔，再正式升版並驗證 version.json 與硬連結 inode 不斷
+    const modifiedSrc = srcContentAfterInit.replace(
+      "<title>即時持股看盤</title>",
+      "<title>即時持股看盤 (測試升版)</title>"
+    );
+    fs.writeFileSync(tmpSrcPath, modifiedSrc, "utf8");
+    const htmlBeforeBump = fs.readFileSync(tmpOutHtml1, "utf8");
+    const verJsonBeforeBump = fs.readFileSync(tmpVersionJson, "utf8");
+
+    const rCheckChanged = genStandalone.generateStandalone({
+      checkOnly: true,
+      srcPath: tmpSrcPath,
+      outPath: tmpOutHtml1,
+      versionJsonPath: tmpVersionJson,
+      todayDotDate: "2026.12.03",
+    });
+    assert.equal(rCheckChanged.changed, true);
+    assert.ok(rCheckChanged.statusText.includes("需要升版"));
+    assert.equal(fs.readFileSync(tmpSrcPath, "utf8"), modifiedSrc, "--check 不得改寫 StockWatchlist_Full.js");
+    assert.equal(fs.readFileSync(tmpOutHtml1, "utf8"), htmlBeforeBump, "--check 不得改寫 realstock.html");
+    assert.equal(fs.readFileSync(tmpVersionJson, "utf8"), verJsonBeforeBump, "--check 不得改寫 version.json");
+
+    // 正式執行升版（s19c：驗證輸出印出備份路徑，且成功後備份檔已刪除）
+    const genLogs = [];
+    const rBumped = genStandalone.generateStandalone({
+      srcPath: tmpSrcPath,
+      outPath: tmpOutHtml1,
+      versionJsonPath: tmpVersionJson,
+      backupDir: tmpDir,
+      todayDotDate: "2026.12.03",
+      logFn: (msg) => genLogs.push(msg),
+    });
+    assert.equal(rBumped.changed, true);
+    const parsedPrev = genStandalone.parseAppVersion_(rInit.version);
+    const expectedNextVer = `2026.12.03-${parsedPrev.seq + 1}`;
+    assert.equal(rBumped.version, expectedNextVer);
+    assert.deepEqual(JSON.parse(fs.readFileSync(tmpVersionJson, "utf8")), { version: expectedNextVer });
+    assert.ok(rBumped.backupPath && genLogs.some((l) => l.includes(rBumped.backupPath)), "應印出備份路徑");
+    assert.ok(!fs.existsSync(rBumped.backupPath), "成功後應刪除備份檔");
+
+    // (3) 驗證硬連結 inode 相同且內容一致
+    const statSrcAfter = fs.statSync(tmpSrcPath);
+    const statLinkAfter = fs.statSync(tmpHardlinkPath);
+    assert.equal(statSrcAfter.ino, initialInode, "原地寫入後 inode 必須保持不變");
+    assert.equal(statLinkAfter.ino, initialInode, ".clasp/程式碼.js 硬連結 inode 必須相同");
+    assert.equal(
+      fs.readFileSync(tmpSrcPath, "utf8"),
+      fs.readFileSync(tmpHardlinkPath, "utf8"),
+      "兩個硬連結路徑內容必須完全一致"
+    );
+    assert.ok(fs.readFileSync(tmpHardlinkPath, "utf8").includes(`var APP_VERSION = "${expectedNextVer}";`));
+
+    // (s19c §1.5) 故障注入與寫入順序驗證：
+    const baselineSrc = fs.readFileSync(tmpSrcPath, "utf8");
+    const baselineHtml = fs.readFileSync(tmpOutHtml1, "utf8");
+    const baselineVerJson = fs.readFileSync(tmpVersionJson, "utf8");
+
+    // Case A：內嵌 JS 驗證失敗 -> 三個檔案都不變
+    const badInlineJsSrc = baselineSrc.replace(
+      "var currentData = ${dataJson};",
+      "var currentData = ${dataJson}; var BAD_SYNTAX = ;;; (",
+    );
+    fs.writeFileSync(tmpSrcPath, badInlineJsSrc, "utf8");
+    assert.throws(
+      () =>
+        genStandalone.generateStandalone({
+          srcPath: tmpSrcPath,
+          outPath: tmpOutHtml1,
+          versionJsonPath: tmpVersionJson,
+          backupDir: tmpDir,
+          todayDotDate: "2026.12.03",
+          logFn: () => {},
+        }),
+      /SyntaxError/,
+      "內嵌 JS 語法錯誤應在寫入任何檔案前拋錯中止"
+    );
+    assert.equal(fs.readFileSync(tmpSrcPath, "utf8"), badInlineJsSrc, "內嵌 JS 驗證失敗時原始碼檔案不得被改寫");
+    assert.equal(fs.readFileSync(tmpOutHtml1, "utf8"), baselineHtml, "內嵌 JS 驗證失敗時 realstock.html 不得被改寫");
+    assert.equal(fs.readFileSync(tmpVersionJson, "utf8"), baselineVerJson, "內嵌 JS 驗證失敗時 version.json 不得被改寫");
+
+    // 準備一份合法的前端小改動供後續寫入故障注入測試
+    const validChangedSrc = baselineSrc.replace(
+      "<title>即時持股看盤 (測試升版)</title>",
+      "<title>即時持股看盤 (測試寫入保護)</title>"
+    );
+    fs.writeFileSync(tmpSrcPath, validChangedSrc, "utf8");
+
+    // Case B：原始碼原地寫入中途拋錯（模擬半寫損毀後拋出 EIO） -> 原始碼內容由備份還原、HTML 與 version.json 不變、提示 git checkout
+    let shouldFailFirstSrcWrite = true;
+    const writeErrFs = Object.assign({}, fs, {
+      writeFileSync: (targetPath, data, enc) => {
+        if (path.resolve(String(targetPath)) === path.resolve(tmpSrcPath) && shouldFailFirstSrcWrite) {
+          shouldFailFirstSrcWrite = false;
+          // 模擬截斷並寫入不完整內容後發生磁碟錯誤
+          fs.writeFileSync(targetPath, "// CORRUPTED PARTIAL WRITE", enc);
+          const e = new Error("EIO: i/o error writing source");
+          e.code = "EIO";
+          throw e;
+        }
+        return fs.writeFileSync(targetPath, data, enc);
+      },
+    });
+    assert.throws(
+      () =>
+        genStandalone.generateStandalone({
+          fsImpl: writeErrFs,
+          srcPath: tmpSrcPath,
+          outPath: tmpOutHtml1,
+          versionJsonPath: tmpVersionJson,
+          backupDir: tmpDir,
+          todayDotDate: "2026.12.03",
+          logFn: () => {},
+        }),
+      /git checkout -- StockWatchlist_Full\.js/,
+      "原始碼寫入失敗應提示可用 git checkout 復原"
+    );
+    assert.equal(fs.readFileSync(tmpSrcPath, "utf8"), validChangedSrc, "原始碼寫入拋錯時必須由備份還原為寫入前內容");
+    assert.equal(fs.statSync(tmpSrcPath).ino, initialInode, "還原後硬連結 inode 仍不變");
+    assert.equal(fs.readFileSync(tmpOutHtml1, "utf8"), baselineHtml, "原始碼寫入失敗時 HTML 不變");
+    assert.equal(fs.readFileSync(tmpVersionJson, "utf8"), baselineVerJson, "原始碼寫入失敗時 version.json 不變");
+
+    // Case C：原始碼寫入後讀回比對不一致 -> 原始碼內容由備份還原、HTML 與 version.json 不變
+    let srcReadCount = 0;
+    const readMismatchFs = Object.assign({}, fs, {
+      readFileSync: (targetPath, enc) => {
+        if (path.resolve(String(targetPath)) === path.resolve(tmpSrcPath)) {
+          srcReadCount++;
+          // 第 1 次讀取是初始載入，第 2 次是寫入後的讀回驗證
+          if (srcReadCount === 2) {
+            return "// TAMPERED OR TRUNCATED READBACK";
+          }
+        }
+        return fs.readFileSync(targetPath, enc);
+      },
+    });
+    assert.throws(
+      () =>
+        genStandalone.generateStandalone({
+          fsImpl: readMismatchFs,
+          srcPath: tmpSrcPath,
+          outPath: tmpOutHtml1,
+          versionJsonPath: tmpVersionJson,
+          backupDir: tmpDir,
+          todayDotDate: "2026.12.03",
+          logFn: () => {},
+        }),
+      /讀回比對不一致/,
+      "讀回不一致應拋錯並還原"
+    );
+    assert.equal(fs.readFileSync(tmpSrcPath, "utf8"), validChangedSrc, "讀回不一致時必須由備份還原原始碼");
+    assert.equal(fs.readFileSync(tmpOutHtml1, "utf8"), baselineHtml, "讀回不一致時 HTML 不變");
+    assert.equal(fs.readFileSync(tmpVersionJson, "utf8"), baselineVerJson, "讀回不一致時 version.json 不變");
+
+    // Case D：HTML rename 失敗 -> version.json 絕不更新（確保 version.json 宣告的版號不會指向不存在/舊的網頁）
+    const htmlRenameFailFs = Object.assign({}, fs, {
+      renameSync: (oldP, newP) => {
+        if (path.resolve(String(newP)) === path.resolve(tmpOutHtml1)) {
+          const e = new Error("EXDEV: simulated rename failure on realstock.html");
+          e.code = "EXDEV";
+          throw e;
+        }
+        return fs.renameSync(oldP, newP);
+      },
+    });
+    assert.throws(
+      () =>
+        genStandalone.generateStandalone({
+          fsImpl: htmlRenameFailFs,
+          srcPath: tmpSrcPath,
+          outPath: tmpOutHtml1,
+          versionJsonPath: tmpVersionJson,
+          backupDir: tmpDir,
+          todayDotDate: "2026.12.03",
+          logFn: () => {},
+        }),
+      /simulated rename failure on realstock\.html/
+    );
+    assert.equal(fs.readFileSync(tmpOutHtml1, "utf8"), baselineHtml, "HTML rename 失敗時原 HTML 不變");
+    assert.equal(
+      fs.readFileSync(tmpVersionJson, "utf8"),
+      baselineVerJson,
+      "HTML rename 失敗時 version.json 絕不可更新"
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 4. 新版提示與版號數值比較（2026.12.10-1 > 2026.12.9-3）及 s19c 日曆驗證（2026.02.31 不合法；閏年 2028.02.29 合法）
+  {
+    assert.equal(ctx.compareAppVersions_("2026.12.10-1", "2026.12.9-3"), 1, "數值比較 12/10 必須大於 12/9");
+    assert.equal(ctx.compareAppVersions_("2026.12.03-10", "2026.12.03-2"), 1, "同日序號 10 必須大於 2");
+    assert.equal(ctx.compareAppVersions_("2026.12.03-1", "2026.12.03-1"), 0);
+    assert.equal(ctx.compareAppVersions_("2026.12.02-9", "2026.12.03-1"), -1);
+    assert.equal(ctx.compareAppVersions_("bad", "2026.12.03-1"), null);
+
+    // s19c §2：parseAppVersion_ 日曆驗證
+    assert.equal(ctx.parseAppVersion_("2026.02.31-1"), null, "2026.02.31 不存在，必須判定不合法");
+    assert.equal(ctx.parseAppVersion_("2026.02.29-1"), null, "2026 非閏年，02.29 必須判定不合法");
+    assert.equal(ctx.parseAppVersion_("2026.04.31-1"), null, "4 月無 31 日，必須判定不合法");
+    assert.equal(genStandalone.parseAppVersion_("2026.02.31-1"), null, "gen_standalone 端 2026.02.31 亦須判定不合法");
+    const leapParsed = ctx.parseAppVersion_("2028.02.29-1");
+    assert.ok(leapParsed, "2028 為閏年，2028.02.29-1 必須合法");
+    assert.equal(leapParsed.normalized, "2028.02.29-1");
+  }
+
+  // 5. 後端 lastBuyDate：多筆未賣取最晚；已賣出的不算；部分賣出；無紀錄給空字串；scope=holdings 與 combined 也有此欄位
+  {
+    // 測試純函式 computeLastBuyDateByCode_
+    const sampleLots = [
+      // 2330：兩筆未賣（2026/10/10、2026/12/01）+ 一筆更晚但已賣出（2026/12/02 買、2026/12/03 賣） -> 應取 2026/12/01
+      { code: "2330", buy: "2026/10/10", shares: 1000, cost: 1000000, sell: "" },
+      { code: "2330", buy: "2026/12/01", shares: 500, cost: 520000, sell: "" },
+      { code: "2330", buy: "2026/12/02", shares: 500, cost: 530000, sell: "2026/12/03" },
+      // 2317：部分賣出拆列（2026/11/05 買進拆成兩列：一列 2026/11/20 已賣出、一列無賣日仍持有 1000 股） -> 應取 2026/11/05
+      { code: "2317", buy: "2026/11/05", shares: 1000, cost: 200000, sell: "2026/11/20" },
+      { code: "2317", buy: "2026/11/05", shares: 1000, cost: 200000, sell: "" },
+      // 2454：全部已賣出 -> 不在未賣出 map 中（給空字串）
+      { code: "2454", buy: "2026/11/18", shares: 1000, cost: 1300000, sell: "2026/11/25" },
+    ];
+    const lastBuyMap = ctx.computeLastBuyDateByCode_(sampleLots);
+    assert.equal(lastBuyMap["2330"], "2026/12/01");
+    assert.equal(lastBuyMap["2317"], "2026/11/05");
+    assert.equal(lastBuyMap["2454"], undefined);
+
+    // 測試 getMobileWatchlistData（含 scope="holdings" 與 pocket="combined"）
+    const makeTradeRow = (code, buy, shares, cost, sell) => [
+      code, "股名", buy, shares, 100, 142, 0, cost, "", "", "", sell || "", sell ? cost : "", "", "", "", "", sell ? cost + 1000 : "", sell ? 1000 : "",
+    ];
+    sheetMap["持股"] = createMockSheet("持股", [
+      ["標題"],
+      ["股號", "股名", "成本", "庫存", "均價", "市價", "未結損益", "損益率"],
+      ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+      ["2317", "鴻海", 400000, 2000, 200, 210, 20000, 0.05],
+    ]);
+    sheetMap["入出清單"] = createMockSheet("入出清單", [
+      ["股號", "股名", "買日", "股數", "買價", "手續費", "", "成本", "", "", "", "賣日", "結算成本", "", "", "", "", "應收付", "損益"],
+      makeTradeRow("2330", "2026/10/10", 500, 500000, ""),
+      makeTradeRow("2330", "2026/12/01", 500, 500000, ""),
+      makeTradeRow("2330", "2026/12/02", 500, 500000, "2026/12/03"),
+      makeTradeRow("2317", "2026/11/15", 2000, 400000, "2026/11/25"), // 已全數賣出（無未賣紀錄）
+    ]);
+    sheetMap["持股2"] = createMockSheet("持股2", [
+      ["標題"],
+      ["股號", "股名", "成本", "庫存", "均價", "市價", "未結損益", "損益率"],
+      ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+    ]);
+    sheetMap["入出清單2"] = createMockSheet("入出清單2", [
+      ["股號", "股名", "買日", "股數", "買價", "手續費", "", "成本", "", "", "", "賣日", "結算成本", "", "", "", "", "應收付", "損益"],
+      makeTradeRow("2330", "2026/11/20", 1000, 1000000, ""),
+    ]);
+
+    const fullData1 = ctx.getMobileWatchlistData(true, "", "1");
+    const s2330Full = fullData1.stocks.find((s) => s.code === "2330");
+    const s2317Full = fullData1.stocks.find((s) => s.code === "2317");
+    assert.equal(s2330Full.lastBuyDate, "2026/12/01");
+    assert.equal(s2317Full.lastBuyDate, "", "無未賣出買進紀錄時應給空字串");
+
+    const holdingsOnlyData1 = ctx.getMobileWatchlistData(true, "holdings", "1");
+    assert.equal(holdingsOnlyData1.scope, "holdings");
+    assert.equal(holdingsOnlyData1.stocks.find((s) => s.code === "2330").lastBuyDate, "2026/12/01", "scope=holdings 也必須包含 lastBuyDate");
+    assert.equal(holdingsOnlyData1.stocks.find((s) => s.code === "2317").lastBuyDate, "");
+
+    const combinedData = ctx.getMobileWatchlistData(true, "", "combined");
+    const combined2330 = combinedData.stocks.filter((s) => s.code === "2330");
+    assert.equal(combined2330.length, 2);
+    assert.equal(combined2330.find((s) => s.pocket === "1").lastBuyDate, "2026/12/01");
+    assert.equal(combined2330.find((s) => s.pocket === "2").lastBuyDate, "2026/11/20");
+  }
+
+  // 4b, 6, 7 & 8. 前端 DOM 測試：新版提示、購入日排序与混合排序、觀察清單同步時間與尚未體檢、esc 跳脫
+  {
+    const html = ctx.buildMobileAppHtml(null, true);
+    assert.ok(
+      html.includes('title="全部更新：持股、觀察清單、大盤、財報動態、績效"'),
+      "全部更新按鈕 title 必須包含『觀察清單』"
+    );
+    assert.ok(html.includes('id="app-version-label"'), "標題列應包含版本號標籤");
+
+    const m = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(m);
+
+    const els = {};
+    const getEl = (id) => {
+      if (!els[id]) {
+        els[id] = {
+          id,
+          innerHTML: "",
+          innerText: "",
+          textContent: "",
+          value: "",
+          className: "",
+          style: {},
+          clientWidth: 360,
+          clientHeight: 200,
+          offsetParent: null,
+          addEventListener: () => {},
+          querySelector: () => null,
+          querySelectorAll: () => [],
+        };
+      }
+      return els[id];
+    };
+
+    let fetchMockHandler = async () => ({ ok: false });
+    let fetchCallUrls = [];
+    let replacedUrls = [];
+    const domSandbox = {
+      console,
+      Date,
+      Math,
+      JSON,
+      String,
+      Number,
+      Boolean,
+      Array,
+      Object,
+      RegExp,
+      Error,
+      Intl,
+      URLSearchParams,
+      parseInt,
+      parseFloat,
+      isNaN,
+      isFinite,
+      encodeURIComponent,
+      decodeURIComponent,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => 1,
+      clearInterval: () => {},
+      fetch: (u, opts) => {
+        fetchCallUrls.push({ u, opts });
+        return Promise.resolve(fetchMockHandler(u, opts));
+      },
+      localStorage: {
+        getItem: () => null,
+        setItem: () => {},
+      },
+      location: {
+        hash: "",
+        pathname: "/realstock.html",
+        search: "",
+        reload: () => {},
+        replace: (u) => {
+          replacedUrls.push(u);
+        },
+      },
+      history: {
+        replaceState: () => {},
+      },
+      window: {
+        innerHeight: 800,
+        addEventListener: () => {},
+      },
+      document: {
+        visibilityState: "hidden",
+        body: { classList: { toggle: () => {} } },
+        addEventListener: () => {},
+        getElementById: getEl,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        createDocumentFragment: () => ({ appendChild: () => {} }),
+        createElement: () => ({ style: {}, appendChild: () => {} }),
+      },
+    };
+    domSandbox.window.document = domSandbox.document;
+    vm.createContext(domSandbox);
+    vm.runInContext(m[1], domSandbox, { filename: "realstock.inline.js" });
+
+    // (4b) 測試新版提示 checkRemoteVersion_
+    domSandbox.PAGE_APP_VERSION = "2026.12.09-3";
+    domSandbox.IS_GAS = false;
+
+    // 遠端較新（2026.12.10-1 > 2026.12.09-3） -> 顯示提示，且點擊導向 ?v=<normalized>（保留既有參數與 hash、覆寫舊 v）
+    fetchMockHandler = async () => ({
+      ok: true,
+      json: async () => ({ version: "v2026.12.10-1" }),
+    });
+    domSandbox.checkRemoteVersion_();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(getEl("version-update-banner").style.display, "block");
+    assert.ok(getEl("version-update-banner").innerHTML.includes("有新版 v2026.12.10-1，請重新整理"));
+
+    // s19b：驗證點擊新版提示時保留既有查詢參數、覆寫 v 為 normalized 版號、並保留 location.hash
+    domSandbox.location.pathname = "/realstock.html";
+    domSandbox.location.search = "?pocket=2&v=2026.12.01-1&foo=bar";
+    domSandbox.location.hash = "#token=my_hash_token";
+    replacedUrls = [];
+    const didNav = domSandbox.reloadToLatestVersion_();
+    assert.equal(didNav, true);
+    assert.equal(replacedUrls.length, 1);
+    assert.equal(
+      replacedUrls[0],
+      "/realstock.html?pocket=2&v=2026.12.10-1&foo=bar#token=my_hash_token",
+      "s19b：必須保留既有參數、覆寫 v 為 normalized 值、並保留 location.hash"
+    );
+
+    // s19b：非法版號不導向
+    replacedUrls = [];
+    assert.equal(domSandbox.reloadToLatestVersion_("invalid_version"), false, "非法版號應回傳 false 且不導向");
+    assert.equal(domSandbox.reloadToLatestVersion_(""), false, "空版號應回傳 false 且不導向");
+    assert.equal(replacedUrls.length, 0, "非法版號時絕不可呼叫 location.replace");
+    domSandbox.location.search = "";
+    domSandbox.location.hash = "";
+
+    // 遠端相同 -> 不顯示
+    fetchMockHandler = async () => ({
+      ok: true,
+      json: async () => ({ version: "2026.12.09-3" }),
+    });
+    domSandbox.checkRemoteVersion_();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(getEl("version-update-banner").style.display, "none");
+
+    // 遠端較舊 -> 不顯示
+    fetchMockHandler = async () => ({
+      ok: true,
+      json: async () => ({ version: "2026.12.08-9" }),
+    });
+    domSandbox.checkRemoteVersion_();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(getEl("version-update-banner").style.display, "none");
+
+    // 遠端格式錯誤 -> 不顯示
+    fetchMockHandler = async () => ({
+      ok: true,
+      json: async () => ({ version: "<script>bad</script>" }),
+    });
+    domSandbox.checkRemoteVersion_();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(getEl("version-update-banner").style.display, "none");
+
+    // 遠端讀取失敗（s19c §2：先成功顯示提示，下一次讀取失敗（.catch 或 r.ok === false）-> 提示消失並清空）
+    fetchMockHandler = async () => ({
+      ok: true,
+      json: async () => ({ version: "2026.12.10-1" }),
+    });
+    domSandbox.checkRemoteVersion_();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(getEl("version-update-banner").style.display, "block", "先確認新版提示已顯示");
+
+    fetchMockHandler = async () => {
+      throw new Error("network error");
+    };
+    domSandbox.checkRemoteVersion_();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(getEl("version-update-banner").style.display, "none", "讀取失敗 (.catch) 時必須隱藏先前已顯示的橫幅");
+    assert.equal(getEl("version-update-banner").innerHTML, "", "讀取失敗 (.catch) 時必須清空橫幅內容");
+    assert.equal(domSandbox.latestRemoteVersion_, "", "讀取失敗時必須清空 latestRemoteVersion_");
+
+    // 再次成功顯示提示，接著測試 r.ok === false (HTTP 500) -> 提示消失並清空
+    fetchMockHandler = async () => ({
+      ok: true,
+      json: async () => ({ version: "2026.12.10-1" }),
+    });
+    domSandbox.checkRemoteVersion_();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(getEl("version-update-banner").style.display, "block");
+
+    fetchMockHandler = async () => ({ ok: false, status: 500 });
+    domSandbox.checkRemoteVersion_();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(getEl("version-update-banner").style.display, "none", "r.ok 為 false 時必須隱藏橫幅");
+    assert.equal(getEl("version-update-banner").innerHTML, "", "r.ok 為 false 時必須清空橫幅內容");
+
+    // IS_GAS = true -> 不檢查（不發送 fetch）
+    fetchCallUrls = [];
+    domSandbox.IS_GAS = true;
+    domSandbox.checkRemoteVersion_();
+    assert.equal(fetchCallUrls.length, 0, "IS_GAS 為 true 時不得檢查 version.json");
+    domSandbox.IS_GAS = false;
+
+    // (6) 購入日排序：降冪、升冪、空日期永遠在最後、合計混合排序取較晚日期、同年/跨年顯示
+    const sortOpts = Array.from(domSandbox.SORT_OPTIONS);
+    assert.deepEqual(
+      { key: sortOpts[sortOpts.length - 1].key, label: sortOpts[sortOpts.length - 1].label },
+      { key: "buyDate", label: "購入日" }
+    );
+
+    const testCombinedStocks = [
+      // 2330 在錢袋1 (2026/11/05) 與錢袋2 (2026/12/01) -> 合併後應取較晚的 2026/12/01
+      {
+        code: "2330",
+        name: "台積電",
+        pocket: "1",
+        pocketLabel: "錢袋1",
+        sharesNum: 1000,
+        costNum: 1000000,
+        marketValueNum: 1050000,
+        lastBuyDate: "2026/11/05",
+      },
+      {
+        code: "2330",
+        name: "台積電",
+        pocket: "2",
+        pocketLabel: "錢袋2",
+        sharesNum: 500,
+        costNum: 500000,
+        marketValueNum: 525000,
+        lastBuyDate: "2026/12/01",
+      },
+      // 2454 跨年買進 (2025/11/20)
+      {
+        code: "2454",
+        name: "聯發科",
+        pocket: "1",
+        pocketLabel: "錢袋1",
+        sharesNum: 1000,
+        costNum: 1200000,
+        marketValueNum: 1300000,
+        lastBuyDate: "2025/11/20",
+      },
+      // 2317 空日期 ("") -> 無論升降冪永遠排最後
+      {
+        code: "2317",
+        name: "鴻海 <script>alert(1)</script>",
+        pocket: "1",
+        pocketLabel: "錢袋1",
+        sharesNum: 2000,
+        costNum: 400000,
+        marketValueNum: 420000,
+        lastBuyDate: "",
+      },
+    ];
+
+    const merged = Array.from(domSandbox.mergeStocksByCode_(testCombinedStocks));
+    const m2330 = merged.find((s) => s.code === "2330");
+    assert.equal(m2330.lastBuyDate, "2026/12/01", "合計混合排序合併時應取兩個錢袋中較晚的 lastBuyDate");
+
+    domSandbox.currentData = {
+      today: "2026/12/03",
+      pocket: "combined",
+      stocks: testCombinedStocks,
+    };
+    domSandbox.groupMode = "mixed";
+
+    // 點選「購入日」排序（預設降冪：2330 (2026/12/01) -> 2454 (2025/11/20) -> 2317 (空日期最後)）
+    domSandbox.setSort("buyDate");
+    assert.equal(domSandbox.sortKey, "buyDate");
+    assert.equal(domSandbox.sortDesc, true);
+    const htmlDesc = getEl("stock-list").innerHTML;
+    const idx2330Desc = htmlDesc.indexOf("2330");
+    const idx2454Desc = htmlDesc.indexOf("2454");
+    const idx2317Desc = htmlDesc.indexOf("2317");
+    assert.ok(idx2330Desc < idx2454Desc && idx2454Desc < idx2317Desc, "降冪時應為 2330 -> 2454 -> 2317(空日期最後)");
+    assert.ok(htmlDesc.includes("最近買進 12/01"), "同年買進應顯示『最近買進 12/01』");
+    assert.ok(htmlDesc.includes("最近買進 2025/11/20"), "跨年買進應顯示『最近買進 2025/11/20』");
+    assert.ok(!htmlDesc.includes("<script>alert(1)</script>"), "持股名稱必須經 esc 跳脫");
+
+    // 再點一次「購入日」切換升冪：2454 (2025/11/20) -> 2330 (2026/12/01) -> 2317 (空日期永遠在最後)
+    domSandbox.setSort("buyDate");
+    assert.equal(domSandbox.sortDesc, false);
+    const htmlAsc = getEl("stock-list").innerHTML;
+    const idx2454Asc = htmlAsc.indexOf("2454");
+    const idx2330Asc = htmlAsc.indexOf("2330");
+    const idx2317Asc = htmlAsc.indexOf("2317");
+    assert.ok(idx2454Asc < idx2330Asc && idx2330Asc < idx2317Asc, "升冪時應為 2454 -> 2330 -> 2317(空日期永遠在最後)");
+
+    // (7 & 8) 觀察清單：標頭顯示清單同步時間、無體檢資料顯示「尚未體檢（14:45 後更新）」、所有字串經 esc 處理
+    domSandbox.renderWatchlist({
+      updateTime: "08:52",
+      watchlist: [
+        { code: "3017", name: "奇鋐 <img src=x onerror=alert(1)>", entryPrice: 600, addedDate: "2026/12/01" },
+        { code: "3231", name: "緯創", entryPrice: 110, addedDate: "2026/12/02" },
+      ],
+      diagnosis: {
+        updatedAt: "2026/12/02 14:46",
+        watchlist: {
+          "3231": {
+            code: "3231",
+            close: 115,
+            chgPct: "+1.77%",
+            standStatus: "立2(試單)",
+            breakStatus: "無",
+          },
+        },
+      },
+    });
+    const watchHeadHtml = getEl("watch-head").innerHTML;
+    const watchListHtml = getEl("watch-list").innerHTML;
+    assert.ok(
+      watchHeadHtml.includes("清單同步 08:52｜體檢更新 2026/12/02 14:46"),
+      `觀察清單標頭應顯示同步時間與體檢更新時間 (實際: ${watchHeadHtml})`
+    );
+    assert.ok(
+      watchListHtml.includes("尚未體檢（14:45 後更新）"),
+      "無體檢資料的觀察股 (3017) 價格欄應顯示『尚未體檢（14:45 後更新）』"
+    );
+    assert.ok(watchListHtml.includes("收盤 115 (+1.77%)"), "有體檢資料的觀察股 (3231) 應正常顯示收盤價");
+    assert.ok(!watchListHtml.includes("<img src=x"), "觀察股文字必須經 esc 跳脫");
+  }
+});
+
+

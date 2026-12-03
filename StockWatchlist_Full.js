@@ -1,6 +1,9 @@
 // ==========================================
 // 全域設定區
 // ==========================================
+var APP_VERSION = "2026.12.03-3";
+var APP_FRONTEND_HASH = "cd9de0aba191b17b";
+
 var CONFIG = {
   LIST_SHEET_NAME: "list",          // 自選股清單分頁名稱
   CHART_SHEET_NAME: "個股走勢",     // 個股大圖表分頁名稱
@@ -576,10 +579,11 @@ function updateStockWatchlist_(isManual) {
  * (例如大跌後才低價買進，用「現價-昨收」會顯示一買就大賠，但其實是賺的)。
  * 回傳：{ 股號: { shares: 今天買進且尚未賣出的股數, cost: 對應的總成本(含買手續費) } }
  */
-function getTodayBuysByCode_(pocketKey, todayKeyStr) {
+function getTodayBuysByCode_(pocketKey, todayKeyStr, preloadedLots) {
   var map = {};
   try {
-    readTradeLots_(pocketKey).forEach(function (l) {
+    var lots = Array.isArray(preloadedLots) ? preloadedLots : readTradeLots_(pocketKey);
+    lots.forEach(function (l) {
       if (l.buy === todayKeyStr && !l.sell && l.shares > 0) {
         if (!map[l.code]) map[l.code] = { shares: 0, cost: 0 };
         map[l.code].shares += l.shares;
@@ -587,6 +591,26 @@ function getTodayBuysByCode_(pocketKey, todayKeyStr) {
       }
     });
   } catch (e) {}
+  return map;
+}
+
+/**
+ * 純函式 (s19 §3)：依入出清單批次計算每檔股票「尚未賣出（無賣日且股數 > 0）」之最晚買進日 (yyyy/MM/dd)
+ */
+function computeLastBuyDateByCode_(lots) {
+  var map = {};
+  if (!Array.isArray(lots)) return map;
+  for (var i = 0; i < lots.length; i++) {
+    var l = lots[i];
+    if (!l || l.sell) continue;
+    if (!(typeof l.shares === "number" && l.shares > 0)) continue;
+    var code = normalizeCode_(l.code || "");
+    var buy = equityDateKey_(l.buy);
+    if (!code || !/^\d{4}\/\d{2}\/\d{2}$/.test(buy)) continue;
+    if (!map[code] || buy > map[code]) {
+      map[code] = buy;
+    }
+  }
   return map;
 }
 
@@ -4553,7 +4577,10 @@ function getMobileWatchlistData(forceRefresh, scope, pocketKey) {
   var totalTodayPnl = 0;     // 今日損益合計 (見 computeTodayPnlForStock_：今天買進的部分用「現價-買進價」，其餘用「現價-昨收」)
   var todayQuoteMissing = 0; // 缺即時報價、無法計算今日損益的檔數
   var todayKeyForPnl = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd");
-  var todayBuysByCode = getTodayBuysByCode_(pocketKey, todayKeyForPnl);
+  var pocketTradeLots = [];
+  try { pocketTradeLots = readTradeLots_(pocketKey); } catch (eTl) { pocketTradeLots = []; }
+  var todayBuysByCode = getTodayBuysByCode_(pocketKey, todayKeyForPnl, pocketTradeLots);
+  var lastBuyDateByCode = computeLastBuyDateByCode_(pocketTradeLots);
 
   if (chiguSheet && chiguSheet.getLastRow() >= 3) {
     var cLastRow = chiguSheet.getLastRow();
@@ -4636,7 +4663,8 @@ function getMobileWatchlistData(forceRefresh, scope, pocketKey) {
         vwapRelation: quote.vwapRelation || null,
         aboveVwap: quote.aboveVwap !== undefined ? quote.aboveVwap : null,
         isLimitUp: !!quote.isLimitUp,
-        isLimitDown: !!quote.isLimitDown
+        isLimitDown: !!quote.isLimitDown,
+        lastBuyDate: lastBuyDateByCode[sCode] || ""
       });
     }
   }
@@ -4775,7 +4803,7 @@ function getMobileWatchlistData(forceRefresh, scope, pocketKey) {
 
   // 已平倉交易績效檢討資料 (入出清單分頁)
   try {
-    var allLots = readTradeLots_(pk.key);
+    var allLots = Array.isArray(pocketTradeLots) ? pocketTradeLots : readTradeLots_(pk.key);
     result.tradeLots = allLots.filter(function(l) { return Boolean(l && l.sell); });
     result.tradeReview = computeTradeStats_(result.tradeLots);
   } catch (eTr) {
@@ -5635,8 +5663,107 @@ function buildIntelHighlights_(cards, todayOverride) {
   return candidates.slice(0, 3);
 }
 
+/**
+ * 純函式 (s19 §1 & s19c §2)：解析版本號字串（如 "2026.12.03-1" 或 "v2026.12.3-2"），含日曆驗證（如 2026.02.31 不合法、閏年 2028.02.29 合法）
+ * @return {Object|null} { year, month, day, seq, datePart, normalized } 或格式/日曆不符回傳 null
+ */
+function parseAppVersion_(verStr) {
+  if (typeof verStr !== "string") return null;
+  var m = verStr.trim().match(/^v?(\d{4})\.(\d{1,2})\.(\d{1,2})-(\d+)$/i);
+  if (!m) return null;
+  var year = parseInt(m[1], 10);
+  var month = parseInt(m[2], 10);
+  var day = parseInt(m[3], 10);
+  var seq = parseInt(m[4], 10);
+  if (isNaN(year) || isNaN(month) || isNaN(day) || isNaN(seq)) return null;
+  if (month < 1 || month > 12 || day < 1 || day > 31 || seq < 1) return null;
+  var dt = new Date(Date.UTC(year, month - 1, day));
+  if (dt.getUTCFullYear() !== year || dt.getUTCMonth() + 1 !== month || dt.getUTCDate() !== day) {
+    return null;
+  }
+  var datePart = year + "." + ("0" + month).slice(-2) + "." + ("0" + day).slice(-2);
+  return {
+    year: year,
+    month: month,
+    day: day,
+    seq: seq,
+    datePart: datePart,
+    normalized: datePart + "-" + seq
+  };
+}
+
+/**
+ * 純函式 (s19 §1)：依日期與序號數值比較兩個版本號
+ * @return {number|null} a > b 回傳 1，a < b 回傳 -1，相同回傳 0；任一格式不符回傳 null
+ */
+function compareAppVersions_(a, b) {
+  var pa = parseAppVersion_(a);
+  var pb = parseAppVersion_(b);
+  if (!pa || !pb) return null;
+  if (pa.year !== pb.year) return pa.year > pb.year ? 1 : -1;
+  if (pa.month !== pb.month) return pa.month > pb.month ? 1 : -1;
+  if (pa.day !== pb.day) return pa.day > pb.day ? 1 : -1;
+  if (pa.seq !== pb.seq) return pa.seq > pb.seq ? 1 : -1;
+  return 0;
+}
+
+/**
+ * 純函式 (s19b)：組裝新版重新整理導向網址（同路徑 + URLSearchParams 保留既有參數並設定/覆寫 v=<normalized>，保留 hash）
+ * - 遠端版號必須是 parseAppVersion_ 驗證過的 normalized 值；若格式不合法回傳空字串 ""（不導向）
+ */
+function buildVersionReloadUrl_(pathname, search, hash, remoteVersion) {
+  var parsed = parseAppVersion_(remoteVersion);
+  if (!parsed || !parsed.normalized) return "";
+  var pathStr = String(pathname || "/");
+  var rawSearch = String(search || "");
+  var hashStr = String(hash || "");
+  var params = new URLSearchParams(rawSearch.charAt(0) === "?" ? rawSearch.slice(1) : rawSearch);
+  params.set("v", parsed.normalized);
+  return pathStr + "?" + params.toString() + hashStr;
+}
+
+/**
+ * 純函式 (s19 §3)：將買進日期字串轉為排序用數值（如 "2026/12/01" -> 20261201），空或無效回傳 null
+ */
+function parseBuyDateSortNum_(dStr) {
+  if (!dStr || typeof dStr !== "string") return null;
+  var m = dStr.trim().match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})$/);
+  if (!m) return null;
+  var y = parseInt(m[1], 10);
+  var mo = parseInt(m[2], 10);
+  var d = parseInt(m[3], 10);
+  if (isNaN(y) || isNaN(mo) || isNaN(d) || mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  return y * 10000 + mo * 100 + d;
+}
+
+/**
+ * 純函式 (s19 §3)：格式化持股卡「最近買進」顯示文字（同年顯示 MM/dd，跨年顯示 yyyy/MM/dd，空日期回傳空字串）
+ */
+function formatLastBuyDateLabel_(lastBuyDate, todayDateKey) {
+  if (!lastBuyDate || typeof lastBuyDate !== "string") return "";
+  var m = lastBuyDate.trim().match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})$/);
+  if (!m) return "";
+  var yyyy = m[1];
+  var mm = ("0" + parseInt(m[2], 10)).slice(-2);
+  var dd = ("0" + parseInt(m[3], 10)).slice(-2);
+  var refToday = String(todayDateKey || getTaipeiTodayDateKey_()).trim();
+  var curYear = refToday.slice(0, 4);
+  if (curYear && yyyy === curYear) {
+    return "最近買進 " + mm + "/" + dd;
+  }
+  return "最近買進 " + yyyy + "/" + mm + "/" + dd;
+}
+
 function buildMobileAppHtml(data, standalone) {
   // 嵌入 <script> 前跳脫 < > & 與行分隔字元，避免內容含 "</script>" 時破壞頁面或被注入
+  var rawAppVer = typeof APP_VERSION === "string" && APP_VERSION ? APP_VERSION.replace(/^v/i, "") : "2026.12.03-1";
+  var appVersionHtml = String(rawAppVer)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+  var appVersionJson = JSON.stringify(rawAppVer).replace(/</g, "\\u003c");
   var fixedApiUrlJson = JSON.stringify(standalone ? (CONFIG.STANDALONE_API_URL || "") : "").replace(/</g, "\\u003c");
   var dataJson = JSON.stringify(standalone ? null : (data || {}))
     .replace(/</g, "\\u003c")
@@ -5660,13 +5787,25 @@ function buildMobileAppHtml(data, standalone) {
     }
     .header-bar {
       display: flex; justify-content: space-between; align-items: center;
-      margin-bottom: 10px; padding: 0 4px;
+      margin-bottom: 10px; padding: 0 4px; gap: 6px;
     }
-    .app-title { font-size: 19px; font-weight: 800; color: #ffffff; letter-spacing: -0.3px; }
+    .app-title-wrap {
+      display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 6px; min-width: 0;
+    }
+    .app-title { font-size: 19px; font-weight: 800; color: #ffffff; letter-spacing: -0.3px; white-space: nowrap; }
+    .app-version {
+      font-size: 11px; font-weight: 500; color: #94a3b8;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap;
+    }
+    .version-update-banner {
+      background: rgba(37, 99, 235, 0.18); border: 1px solid rgba(96, 165, 250, 0.45);
+      color: #93c5fd; font-size: 12px; font-weight: 700; text-align: center;
+      padding: 6px 10px; border-radius: 8px; margin-bottom: 10px; cursor: pointer;
+    }
     .btn-refresh {
       background: #1e2433; border: 1px solid #2e384d; color: #93c5fd;
       font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 16px;
-      cursor: pointer; display: flex; align-items: center; gap: 4px;
+      cursor: pointer; display: flex; align-items: center; gap: 4px; flex-shrink: 0; white-space: nowrap;
     }
     .btn-refresh:active { background: #283248; }
 
@@ -6214,24 +6353,32 @@ function buildMobileAppHtml(data, standalone) {
     body.theme-paper .rk-bar, body.theme-paper .rk-axis, body.theme-paper .rk-legend, body.theme-paper .rk-raw { color: #75684a; }
     body.theme-paper .rk-detail { background: #f6efdc; color: #3b2f17; }
     body.theme-paper .rk-detail summary { color: #2f5d8a; }
+    body.theme-paper .app-version, body.theme-paper .watch-no-diag { color: #75684a !important; }
+    body.theme-paper .version-update-banner {
+      background: rgba(47, 93, 138, 0.12); border-color: rgba(47, 93, 138, 0.4); color: #2f5d8a;
+    }
   </style>
 </head>
 <body>
 
   <div class="header-bar">
-    <div class="app-title">📊 即時持股看盤</div>
-    <div style="display:flex;gap:6px;align-items:center">
+    <div class="app-title-wrap">
+      <div class="app-title">📊 即時持股看盤</div>
+      <span id="app-version-label" class="app-version">v${appVersionHtml}</span>
+    </div>
+    <div style="display:flex;gap:6px;align-items:center;flex-shrink:0">
       <div class="status-col">
         <span id="auto-badge" class="auto-badge" title="盤中每 30 秒自動更新「我的持股」">● 非盤中</span>
         <span id="time-label" class="time-label">讀取中</span>
       </div>
-      <button id="btn-refresh" class="btn-refresh" onclick="fetchLatestData(true)" title="全部更新：持股、大盤、財報動態、績效">
+      <button id="btn-refresh" class="btn-refresh" onclick="fetchLatestData(true)" title="全部更新：持股、觀察清單、大盤、財報動態、績效">
         <span id="btn-icon">🔄</span><span>全部更新</span>
       </button>
       <button id="btn-theme-toggle" class="btn-refresh" onclick="toggleTheme()" aria-label="切換風格" title="切換深色／暖調紙感風格">🎨</button>
       <button id="btn-settings" class="btn-refresh" style="display:none" onclick="openSettings()" aria-label="連線設定">⚙️</button>
     </div>
   </div>
+  <div id="version-update-banner" class="version-update-banner" style="display:none" onclick="reloadToLatestVersion_()"></div>
 
   <!-- 獨立網頁版：連線設定 -->
   <div id="settings-box" class="port-card" style="display:none">
@@ -6376,7 +6523,13 @@ function buildMobileAppHtml(data, standalone) {
 
   <script>
     var currentData = ${dataJson};
+    var PAGE_APP_VERSION = ${appVersionJson};
     var FIXED_API_URL = ${fixedApiUrlJson}; /* 獨立網頁版固定連線網址 */
+    ${parseAppVersion_.toString()}
+    ${compareAppVersions_.toString()}
+    ${buildVersionReloadUrl_.toString()}
+    ${parseBuyDateSortNum_.toString()}
+    ${formatLastBuyDateLabel_.toString()}
     ${estimateLotTradeCost_.toString()}
     ${computeTradeStats_.toString()}
     ${computeMaxDrawdown_.toString()}
@@ -6915,7 +7068,8 @@ function buildMobileAppHtml(data, standalone) {
       { key: "todayRate", label: "今日漲跌" },
       { key: "todayPnl",  label: "今日損益" },
       { key: "pnlRate",   label: "損益率" },
-      { key: "weight",    label: "權重" }
+      { key: "weight",    label: "權重" },
+      { key: "buyDate",   label: "購入日" }
     ];
     var sortKey = lsGet("APP_SORT_KEY", "cost");
     var sortDesc = lsGet("APP_SORT_DESC", "1") === "1";
@@ -6934,6 +7088,7 @@ function buildMobileAppHtml(data, standalone) {
         case "todayPnl":  return s.todayPnlNum;
         case "pnlRate":   return s.pnlRateNum;
         case "weight":    return s.weightNum;
+        case "buyDate":   return parseBuyDateSortNum_(s && s.lastBuyDate);
         default:          return typeof s.costNum === "number" ? s.costNum : (parseFloat(String(s.cost).replace(/[^0-9.-]/g, "")) || 0);
       }
     }
@@ -6942,8 +7097,8 @@ function buildMobileAppHtml(data, standalone) {
       var html = "";
       SORT_OPTIONS.forEach(function(o) {
         var active = o.key === sortKey;
-        html += '<div class="sort-chip' + (active ? " active" : "") + '" onclick="setSort(&quot;' + o.key + '&quot;)">' +
-          o.label + (active ? (sortDesc ? " ↓" : " ↑") : "") + '</div>';
+        html += '<div class="sort-chip' + (active ? " active" : "") + '" onclick="setSort(&quot;' + esc(o.key) + '&quot;)">' +
+          esc(o.label) + (active ? (sortDesc ? " ↓" : " ↑") : "") + '</div>';
       });
       document.getElementById("sort-bar").innerHTML = html;
     }
@@ -6968,12 +7123,19 @@ function buildMobileAppHtml(data, standalone) {
         var sharesNum = 0, costNum = 0, marketValueNum = 0;
         var todayPnlNum = null, hasTodayPnl = false;
         var labels = [];
+        var latestBuyDate = "";
+        var latestBuyNum = null;
         group.forEach(function(s) {
           sharesNum += s.sharesNum || 0;
           costNum += s.costNum || 0;
           marketValueNum += (s.marketValueNum !== undefined && s.marketValueNum !== null) ? s.marketValueNum : s.costNum;
           if (s.todayPnlNum !== null && s.todayPnlNum !== undefined) { todayPnlNum = (todayPnlNum || 0) + s.todayPnlNum; hasTodayPnl = true; }
           if (s.pocketLabel && labels.indexOf(s.pocketLabel) === -1) labels.push(s.pocketLabel);
+          var bNum = parseBuyDateSortNum_(s && s.lastBuyDate);
+          if (bNum !== null && (latestBuyNum === null || bNum > latestBuyNum)) {
+            latestBuyNum = bNum;
+            latestBuyDate = String(s.lastBuyDate).trim();
+          }
         });
         var pnlNum = marketValueNum - costNum;
         var pnlRateNum = costNum > 0 ? (pnlNum / costNum * 100) : null;
@@ -6994,6 +7156,7 @@ function buildMobileAppHtml(data, standalone) {
           todayPnlNum: hasTodayPnl ? todayPnlNum : null,
           isTodayUp: hasTodayPnl && todayPnlNum > 0,
           isTodayDown: hasTodayPnl && todayPnlNum < 0,
+          lastBuyDate: latestBuyDate,
           pocket: "combined",
           pocketLabel: labels.join("+") // 例如「錢袋1+錢袋2」，提示這一列是合併後的數字
         });
@@ -7031,12 +7194,17 @@ function buildMobileAppHtml(data, standalone) {
         var shownDateTxt = diagRoot.dataDate || "先前";
         sHtml += '<div class="diag-run-fail-banner" style="margin-bottom:8px;padding:8px 10px;border-radius:8px;background:rgba(245,158,11,0.15);border:1px solid rgba(245,158,11,0.45);color:#fbbf24;font-size:12px;font-weight:600">⚠️ 今日體檢未完成（' + esc(failReasonTxt) + '），顯示的是 ' + esc(shownDateTxt) + ' 的資料</div>';
       }
+      var holdingsTodayKey = getTaipeiTodayDateKey_(data && data.today);
 
       sortedStocks.forEach(function(s) {
         var pnlTier = getPnlTier(s.pnlRate);
         var rtTxtClass = s.isUp ? "rt-text-up" : (s.isDown ? "rt-text-down" : "rt-text-flat");
         var tClass = colorClass(s.isTodayUp, s.isTodayDown);
         var wPct = maxWeight > 0 ? Math.max(2, s.weightNum / maxWeight * 100) : 0;
+        var buyDateLabel = formatLastBuyDateLabel_(s.lastBuyDate, holdingsTodayKey);
+        var buyDateHtml = buyDateLabel
+          ? '<span class="d-dot">•</span><span class="d-sub-item d-buy-date">' + esc(buyDateLabel) + '</span>'
+          : '';
         var im = intelMap[s.code];
         var iBadge = "", iList = "";
         if (im) {
@@ -7089,6 +7257,7 @@ function buildMobileAppHtml(data, standalone) {
               '<span class="d-sub-item">均價 <b>' + esc(s.avgPrice) + '</b></span>' +
               '<span class="d-dot">•</span>' +
               '<span class="d-sub-item">成本 <b>' + esc(s.cost) + '</b></span>' +
+              buyDateHtml +
             '</div>' +
             '<div class="d-sub-rt">' +
               '<span>現價 <span class="d-rt-price' + (s.isLimitUp ? ' limit-up-price' : (s.isLimitDown ? ' limit-down-price' : '')) + '">' + esc(s.price) + '</span></span>' +
@@ -7193,14 +7362,18 @@ function buildMobileAppHtml(data, standalone) {
       var list = (data && data.watchlist) || [];
       var diagMap = (data && data.diagnosis && data.diagnosis.watchlist) || {};
       var updatedAt = (data && data.diagnosis && data.diagnosis.updatedAt) || "";
+      var syncTime = String((data && data.updateTime) || "").trim();
+      var syncPart = syncTime ? ("清單同步 " + esc(syncTime)) : "";
+      var diagPart = updatedAt ? ("體檢更新 " + esc(updatedAt)) : "尚無體檢快取";
+      var rightMeta = syncPart ? (syncPart + "｜" + diagPart) : diagPart;
       if (badge) {
         badge.innerText = list.length;
         badge.style.display = list.length ? "" : "none";
       }
       if (head) {
         head.innerHTML = list.length
-          ? '<span>啟用觀察股共 ' + list.length + ' 檔</span><span>' + (updatedAt ? '體檢更新 ' + esc(updatedAt) : '尚無體檢快取') + '</span>'
-          : '';
+          ? '<span>啟用觀察股共 ' + list.length + ' 檔</span><span>' + rightMeta + '</span>'
+          : (syncPart ? '<span>' + rightMeta + '</span>' : '');
       }
       if (!list.length) {
         box.innerHTML = '<div class="empty-box">👀 試算表「觀察清單」目前尚無啟用（Y）的觀察股</div>';
@@ -7212,6 +7385,9 @@ function buildMobileAppHtml(data, standalone) {
         var closeNum = (dg && typeof dg.close === "number" && dg.close > 0) ? dg.close : parseFloat(String((dg && dg.close) || "").replace(/,/g, ""));
         var closeTxt = (!isNaN(closeNum) && closeNum > 0) ? dg.close : "-";
         var chgTxt = dg && dg.chgPct ? dg.chgPct : "-";
+        var priceColHtml = dg
+          ? '<span style="font-size:12px;font-weight:700">收盤 ' + esc(closeTxt) + ' (' + esc(chgTxt) + ')</span>'
+          : '<span class="watch-no-diag" style="font-size:11px;color:#94a3b8;font-weight:500">尚未體檢（14:45 後更新）</span>';
         var entryNum = (w.entryPrice !== null && w.entryPrice !== undefined && w.entryPrice !== "") ? parseFloat(String(w.entryPrice).replace(/,/g, "")) : NaN;
         var entryTxt = (!isNaN(entryNum) && entryNum > 0) ? w.entryPrice : "-";
         var entryDiffHtml = "";
@@ -7236,7 +7412,7 @@ function buildMobileAppHtml(data, standalone) {
               (w.theme ? '<span class="chip">' + esc(w.theme) + '</span>' : '') +
             '</div>' +
             '<div class="d-pnl-right">' +
-              '<span style="font-size:12px;font-weight:700">收盤 ' + esc(closeTxt) + ' (' + esc(chgTxt) + ')</span>' +
+              priceColHtml +
             '</div>' +
           '</div>' +
           '<div class="d-row-sub">' +
@@ -8566,10 +8742,77 @@ function buildMobileAppHtml(data, standalone) {
       }
     }
 
-    /* ★ 全部更新 (按鈕、首次載入)：持股、大盤、財報動態、績效全部重抓 ★
+    /* ★ s19 §1 & s19b：獨立網頁版檢查同網站 version.json 是否存在更新版號（IS_GAS 為 true 時不檢查；點擊時以 URLSearchParams 設 v=<遠端版號> 並保留既有參數與 hash）★ */
+    var latestRemoteVersion_ = "";
+    function reloadToLatestVersion_(verOverride) {
+      var targetVer = verOverride !== undefined ? verOverride : latestRemoteVersion_;
+      var nextUrl = buildVersionReloadUrl_(
+        location && location.pathname,
+        location && location.search,
+        location && location.hash,
+        targetVer
+      );
+      if (!nextUrl) return false;
+      if (location && typeof location.replace === "function") {
+        location.replace(nextUrl);
+      }
+      return true;
+    }
+
+    function checkRemoteVersion_() {
+      if (IS_GAS) return;
+      if (typeof fetch !== "function") return;
+      var banner = document.getElementById("version-update-banner");
+      var clearBanner = function() {
+        latestRemoteVersion_ = "";
+        if (banner) {
+          banner.style.display = "none";
+          banner.innerHTML = "";
+        }
+      };
+      try {
+        Promise.resolve(fetch("version.json?_=" + Date.now(), { cache: "no-store" }))
+          .then(function(r) {
+            if (!r || !r.ok) {
+              clearBanner();
+              return null;
+            }
+            return typeof r.json === "function" ? r.json() : null;
+          })
+          .then(function(d) {
+            if (!d || typeof d.version !== "string") {
+              clearBanner();
+              return;
+            }
+            var parsedRemote = parseAppVersion_(d.version);
+            if (!parsedRemote) {
+              clearBanner();
+              return;
+            }
+            var cmp = compareAppVersions_(parsedRemote.normalized, PAGE_APP_VERSION);
+            if (cmp !== null && cmp > 0) {
+              latestRemoteVersion_ = parsedRemote.normalized;
+              if (banner) {
+                banner.innerHTML = "🔄 有新版 v" + esc(parsedRemote.normalized) + "，請重新整理";
+                banner.style.display = "block";
+              }
+            } else {
+              clearBanner();
+            }
+          })
+          .catch(function() {
+            clearBanner();
+          });
+      } catch (e) {
+        clearBanner();
+      }
+    }
+
+    /* ★ 全部更新 (按鈕、首次載入)：持股、觀察清單、大盤、財報動態、績效全部重抓 ★
        強制刷新時，不管目前在看哪個錢袋，錢袋1、錢袋2 都會一起強制重新計算，
        這樣更新完之後不管切去哪個錢袋畫面都是最新的，不用各自再按一次 ★ */
     function fetchLatestData(force) {
+      checkRemoteVersion_();
       var btn = document.getElementById("btn-refresh");
       var icon = document.getElementById("btn-icon");
       var label = document.getElementById("time-label");
@@ -8700,7 +8943,11 @@ function buildMobileAppHtml(data, standalone) {
     if (!IS_GAS) document.getElementById("btn-settings").style.display = "";
 
     renderPocketSwitch();
-    if (currentData && currentData.pocket === currentPocket) { cachePocketData(currentData); renderUI(currentData); }
+    if (currentData && currentData.pocket === currentPocket) {
+      checkRemoteVersion_();
+      cachePocketData(currentData);
+      renderUI(currentData);
+    }
     else fetchLatestData(false);
     // 背景偷偷把其他錢袋的資料也先抓好，之後切換就能秒切畫面不用等
     setTimeout(prefetchOtherPockets, 1500);
