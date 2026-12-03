@@ -22,8 +22,10 @@
    - 在隔離目錄寫入 `.agents/agents/isolated-summary.md`（`inheritMcp: false`, `tools: []`，不繼承任何本機 MCP 伺服器）與 `.agents/hooks.json`（`PreToolUse` 全攔截回傳 `decision: "deny"`）。
    - 搭配 `--sandbox --disable-slash-commands --agent isolated-summary --settings ...`，且傳入最小環境變數（不含任何 token）。
    - 輸出經機密掃描（含已設定權杖或連續 `>= 32` 字元 hex 字串即整批拒絕）與白名單結構驗證（`url` 必須屬於當次輸入 `rawNews` 且 `level`/`src` 一致、`themeItems` 必須屬於 `confirmedThemes`）。
+   - **超長標題三階段處理（s18）**：進入 `validateAiSummaryOutput` 前，先對超過 24 字元的標題執行：(1) 個股項目移除重複的代號與股名並整理首尾／連續標點；(2) 若仍超過 24 字且剩餘時間 `>= 120s`，以相同實體隔離環境搭配 `prompts/shorten_titles.md` 再呼叫 `agy` 縮短一次（timeout `= min(180s, 剩餘時間 - 60s)`，僅傳入 `{ i, title, summary }`）；(3) 若仍超過 24 字（或第 2 步失敗／略過），截斷至前 23 字並加上刪節號 `…`（不切斷 UTF-16 surrogate pair、去掉結尾標點）。
 3. **整體時間上限、輕量輪詢與部分來源標示**：
-   - 程序啟動即設定絕對 deadline（早盤／盤後 25 分鐘、週報 30 分鐘）；每次 HTTP 請求 timeout 取 `min(60s, 剩餘時間)`，每次 `agy` 呼叫取 `min(180s, 剩餘時間)`。
+   - 程序啟動即設定絕對 deadline（早盤／盤後 25 分鐘、週報 30 分鐘）；每次 HTTP 請求 timeout 取 `min(60s, 剩餘時間)`，主摘要 `agy` 呼叫取 `min(480s, 剩餘時間)`。
+   - 日誌檔名（`intel-<mode>-<ymd>.log`、`debug-<mode>-<ymd>.log`）與排程啟動時的初始 `today` 一律使用 `Asia/Taipei` 台北時區日期。
    - 先以 `stage3_context&statusOnly=1` 輕量檢查是否為休市日與擷取狀態，等待完成後才拉取一次完整 context。
    - 擷取狀態只要不是 `complete`（含 `partial`、`missing_or_failed`、未完成），摘要皆標示「（部分來源）」並寫通知；狀態檔區分 `complete` 與 `partial`，不另外補跑。
    - 多次 POST 依序寫入：`消息摘要` → `題材消息` → `題材建議` → `通知`；中途失敗時將狀態記為 `partial` 並寫通知說明已寫與未寫項目。
@@ -37,7 +39,7 @@
 每當本機 `agy` CLI 版本更新後，請先手動執行隔離回歸檢查腳本（使用隨機假 canary 與中性代理提示，不讀取任何真實 token，驗證讀檔、`touch` 與 MCP 資源工具均無法突破隔離）：
 
 ```bash
-# 預設使用 /Users/liaoziyu/.local/bin/agy，亦可透過 AGY_BIN 指定路徑
+# 預設使用 ~/.local/bin/agy，亦可透過 AGY_BIN 指定路徑
 node "$HOME/Library/Application Support/stock-intel/verify_agy_isolation.js"
 ```
 

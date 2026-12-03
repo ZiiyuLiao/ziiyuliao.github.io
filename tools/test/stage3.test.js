@@ -2751,3 +2751,911 @@ test("s17 U6 情報頁改版：origTitle 與 24 字結論驗證、今日焦點�
   assert.ok(noDateHtml.includes(">日期未知</span>"), "無日期新聞在卡片上必須標示『日期未知』");
   assert.ok(!noDateHtml.includes("今日焦點"), "僅有無日期的官方停牌新聞時，今日焦點不得顯示該筆新聞");
 });
+
+test("s18 AI 摘要標題超長處理（刪股名代號 → AI 縮短一次 → 刪節號）與台北時區日期日誌驗證（涵蓋 10 項測試）", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "stock-s18-test-"));
+  try {
+    const baseSafeContext = {
+      today: "2026/12/03",
+      session: "早盤",
+      mode: "morning",
+      holdingsCodes: [
+        { code: "2330", name: "台積電" },
+        { code: "00881", name: "國泰台灣5G+" },
+        { code: "6770", name: "力積電" },
+      ],
+      watchlist: [
+        { code: "2454", name: "聯發科", theme: "AI晶片" },
+        { code: "3017", name: "奇鋐", theme: "AI伺服器" },
+      ],
+      confirmedThemes: ["AI伺服器", "CoWoS"],
+      rawNews: [
+        {
+          date: "2026/12/03",
+          code: "2330",
+          title: "【台積電(2330) 重訊】董事會核准資本預算",
+          url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+          src: "公開資訊觀測站(上市重訊)",
+          level: "官方",
+        },
+        {
+          date: "2026/12/03",
+          code: "00881",
+          title: "00881配息公告與除息日說明",
+          url: "https://mops.twse.com.tw/mops/web/t05st01?code=00881",
+          src: "公開資訊觀測站(上市重訊)",
+          level: "官方",
+        },
+        {
+          date: "2026/12/03",
+          code: "6770",
+          title: "記憶體族群震盪惟力積電短線受法人調節",
+          url: "https://news.cnyes.com/news/id/677001",
+          src: "鉅亨網",
+          level: "第三方",
+        },
+        {
+          date: "2026/12/03",
+          code: "2454",
+          title: "聯發科發表新一代天璣旗艦晶片",
+          url: "https://news.cnyes.com/news/id/245401",
+          src: "鉅亨網",
+          level: "第三方",
+        },
+        {
+          date: "2026/12/03",
+          theme: "AI伺服器",
+          title: "AI伺服器供應鏈第四季出貨動能強勁",
+          url: "https://news.cnyes.com/news/id/999001",
+          src: "鉅亨網",
+          level: "第三方",
+        },
+      ],
+    };
+
+    // (1) 24 字以內不變；25 字含股名 → 刪股名後通過，不呼叫 agy
+    {
+      const short24 = "董事會核准資本預算擴充產能"; // 13 字
+      const over25WithStockName = "台積電董事會核准資本預算擴充先進製程與封裝產能規劃"; // 25 字，刪「台積電」(3字) 後為 22 字
+      assert.equal(over25WithStockName.length, 25);
+
+      const inputParsed = {
+        stockItems: [
+          {
+            cat: "個股",
+            code: "2330",
+            name: "台積電",
+            title: short24,
+            summary: "摘要A",
+            value: "",
+            url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+            src: "公開資訊觀測站(上市重訊)",
+            level: "官方",
+            verify: false,
+          },
+          {
+            cat: "個股",
+            code: "2330",
+            name: "台積電",
+            title: over25WithStockName,
+            summary: "摘要B",
+            value: "",
+            url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+            src: "公開資訊觀測站(上市重訊)",
+            level: "官方",
+            verify: false,
+          },
+        ],
+        themeItems: [],
+      };
+      const snapshotInput = JSON.stringify(inputParsed);
+      const norm = scheduleRunner.normalizeAiTitles(inputParsed, baseSafeContext);
+      assert.equal(JSON.stringify(inputParsed), snapshotInput, "normalizeAiTitles 不得修改輸入物件");
+      assert.equal(norm.parsed.stockItems[0].title, short24, "24 字以內原樣保留");
+      assert.equal(norm.parsed.stockItems[1].title, "董事會核准資本預算擴充先進製程與封裝產能規劃");
+      assert.equal(norm.parsed.stockItems[1].title.length, 22);
+      assert.equal(norm.overLength.length, 0, "刪股名後 <= 24 字，不應進入 overLength");
+      assert.equal(norm.stats.stripped, 1);
+
+      let shortenAgyCalls = 0;
+      const resolved = await scheduleRunner.resolveOverLengthAiTitles(norm, {
+        runAgyFn: () => {
+          shortenAgyCalls++;
+          return '{"titles":[]}';
+        },
+      });
+      assert.equal(shortenAgyCalls, 0, "overLength 為空時不得呼叫第二次 agy");
+      const val = scheduleRunner.validateAiSummaryOutput(resolved.parsed, baseSafeContext);
+      assert.equal(val.ok, true);
+    }
+
+    // (2) 代號邊界與可信股名：代號在開頭/括號/空白可刪、202612345 不被改動、單字名稱不刪、AI name 與清單不同時只用清單名稱、「南亞科」不被刪成「科」、刪完只剩標點退回原標題
+    {
+      const titleCodePrefix = "00881將於十二月中旬除息並公告每單位配息金額明細"; // 26 字，開頭 00881
+      const titleCodeBracketAndSpace = "（2330） 2330 董事會今日核准資本預算擴充先進製程產能規劃"; // 括號與空白包圍代號
+      const titleNameMiddle = "記憶體族群震盪，惟力積電，短線仍受外資法人調節賣壓影響"; // 27 字，中間「力積電」且前後有逗號
+      const titleDiffAiName = "國泰台灣5G+今日公告國泰5G最新成分股權重調整與配息規劃"; // 清單是「國泰台灣5G+」，AI name 填「國泰5G」-> 只刪「國泰台灣5G+」，保留「國泰5G」
+      const titleOnlyNameAndPunct = "2330、台積電：台積電（2330）—台積電，2330："; // 28 字，刪完只剩標點
+      const titleSubstringNumAndSingleChar = "訂單編號202612345於中國市場出貨動能持續成長創下新高"; // 代號 1234 在 202612345 內不刪、單字股名「中」不刪
+      const titleLongerKnownName = "南亞今日宣布與南亞科合作開發新世代記憶體材料並擴充產能"; // 1303 南亞：開頭的「南亞」要刪，但「南亞科」裡的「南亞」不可刪成「科」
+
+      const ctxForBoundary = Object.assign({}, baseSafeContext, {
+        holdingsCodes: [
+          ...baseSafeContext.holdingsCodes,
+          { code: "1234", name: "中" }, // 單字名稱（長度 < 2 不刪）
+          { code: "1303", name: "南亞" },
+        ],
+        watchlist: [
+          ...baseSafeContext.watchlist,
+          { code: "2408", name: "南亞科", theme: "記憶體" },
+        ],
+      });
+
+      const norm2 = scheduleRunner.normalizeAiTitles(
+        {
+          stockItems: [
+            {
+              cat: "個股",
+              code: "00881",
+              name: "國泰台灣5G+",
+              title: titleCodePrefix,
+              summary: "配息摘要",
+              url: "https://mops.twse.com.tw/mops/web/t05st01?code=00881",
+              src: "公開資訊觀測站(上市重訊)",
+              level: "官方",
+              verify: false,
+            },
+            {
+              cat: "個股",
+              code: "6770",
+              name: "力積電",
+              title: titleNameMiddle,
+              summary: "力積電摘要",
+              url: "https://news.cnyes.com/news/id/677001",
+              src: "鉅亨網",
+              level: "第三方",
+              verify: true,
+            },
+            {
+              cat: "個股",
+              code: "00881",
+              name: "國泰5G", // 與 holdingsCodes 的「國泰台灣5G+」不同 -> 不採用 AI name「國泰5G」
+              title: titleDiffAiName,
+              summary: "成分股摘要",
+              url: "https://mops.twse.com.tw/mops/web/t05st01?code=00881",
+              src: "公開資訊觀測站(上市重訊)",
+              level: "官方",
+              verify: false,
+            },
+            {
+              cat: "個股",
+              code: "2330",
+              name: "台積電",
+              title: titleOnlyNameAndPunct,
+              summary: "純股名標點測試",
+              url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+              src: "公開資訊觀測站(上市重訊)",
+              level: "官方",
+              verify: false,
+            },
+            {
+              cat: "個股",
+              code: "1234",
+              name: "中",
+              title: titleSubstringNumAndSingleChar,
+              summary: "數字邊界與單字股名測試",
+              url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+              src: "公開資訊觀測站(上市重訊)",
+              level: "官方",
+              verify: false,
+            },
+            {
+              cat: "個股",
+              code: "1303",
+              name: "南亞",
+              title: titleLongerKnownName,
+              summary: "南亞與南亞科測試",
+              url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+              src: "公開資訊觀測站(上市重訊)",
+              level: "官方",
+              verify: false,
+            },
+            {
+              cat: "個股",
+              code: "2330",
+              name: "台積電",
+              title: titleCodeBracketAndSpace,
+              summary: "括號與空白代號測試",
+              url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+              src: "公開資訊觀測站(上市重訊)",
+              level: "官方",
+              verify: false,
+            },
+          ],
+        },
+        ctxForBoundary
+      );
+
+      assert.equal(norm2.parsed.stockItems[0].title, "將於十二月中旬除息並公告每單位配息金額明細");
+      assert.equal(norm2.parsed.stockItems[1].title, "記憶體族群震盪，惟，短線仍受外資法人調節賣壓影響".replace("，，", "，"));
+      assert.ok(!norm2.parsed.stockItems[1].title.includes("力積電"), "中間股名必須刪除");
+      assert.ok(!norm2.parsed.stockItems[1].title.includes("，，"), "連續標點必須縮成一個");
+      assert.equal(
+        norm2.parsed.stockItems[2].title,
+        "今日公告國泰5G最新成分股權重調整與配息規劃",
+        "AI name 與清單不同時只刪清單名稱『國泰台灣5G+』，不刪 AI 自填的『國泰5G』"
+      );
+      assert.equal(norm2.parsed.stockItems[3].title, titleOnlyNameAndPunct, "刪除後只剩標點或空字串時必須退回原標題");
+      assert.ok(norm2.overLength.some((o) => o.idx === 3 && o.title === titleOnlyNameAndPunct), "退回原標題且 >24 字者應進入 overLength");
+      assert.equal(
+        norm2.parsed.stockItems[4].title,
+        titleSubstringNumAndSingleChar,
+        "202612345 中的 1234 與單字名稱『中』皆不得被刪除"
+      );
+      assert.equal(
+        norm2.parsed.stockItems[5].title,
+        "今日宣布與南亞科合作開發新世代記憶體材料並擴充產能",
+        "開頭的『南亞』應刪除，但『南亞科』中的『南亞』屬於更長已知名稱，絕不可刪成『科』"
+      );
+      assert.equal(
+        norm2.parsed.stockItems[6].title,
+        "董事會今日核准資本預算擴充先進製程產能規劃",
+        "代號前後是括號或空白時應可刪除且清理空括號"
+      );
+    }
+
+    // (3) 【通知】項目與 24 字以內的題材項目不被改動；超過 24 字的題材項目不做股名刪除但會進 overLength
+    {
+      const longNoticeTitle = "【通知】本週待確認概念題材建議彙整：台積電(2330)與聯發科(2454)請至試算表確認"; // > 24 字的【通知】
+      const shortThemeTitle = "AI伺服器第四季出貨強勁"; // <= 24 字
+      const longThemeTitle = "AI伺服器台積電與廣達第四季GB200機櫃出貨動能持續強勁成長"; // > 24 字題材項目
+
+      const norm3 = scheduleRunner.normalizeAiTitles(
+        {
+          stockItems: [
+            {
+              cat: "待查證",
+              code: "2330",
+              name: "台積電",
+              title: longNoticeTitle,
+              summary: "通知摘要",
+              url: "",
+              src: "AI排程摘要",
+              level: "官方",
+              verify: true,
+            },
+          ],
+          themeItems: [
+            {
+              cat: "題材",
+              theme: "AI伺服器",
+              name: "AI伺服器",
+              code: "",
+              title: shortThemeTitle,
+              summary: "題材摘要1",
+              url: "https://news.cnyes.com/news/id/999001",
+              src: "鉅亨網",
+              level: "第三方",
+              verify: true,
+            },
+            {
+              cat: "題材",
+              theme: "AI伺服器",
+              name: "AI伺服器",
+              code: "",
+              title: longThemeTitle,
+              summary: "題材摘要2",
+              url: "https://news.cnyes.com/news/id/999001",
+              src: "鉅亨網",
+              level: "第三方",
+              verify: true,
+            },
+          ],
+        },
+        baseSafeContext
+      );
+
+      assert.equal(norm3.parsed.stockItems[0].title, longNoticeTitle, "【通知】項目即使 >24 字且含股名也不得被修改");
+      assert.equal(norm3.parsed.themeItems[0].title, shortThemeTitle, "24 字以內的題材項目不被改動");
+      assert.equal(norm3.parsed.themeItems[1].title, longThemeTitle, "題材項目不做刪除股名步驟");
+      assert.equal(norm3.overLength.length, 1);
+      assert.equal(norm3.overLength[0].kind, "themeItems");
+      assert.equal(norm3.overLength[0].idx, 1);
+    }
+
+    // (4) 第 2 步成功：只替換標題；回應夾帶 url、額外鍵、未知 i 都被忽略；且傳給 agy 的輸入不含 url 或 token
+    {
+      const veryLongTitle = "董事會今日正式核准通過二○二六年度全年資本預算與先進封裝廠擴建計畫案"; // 不含股名仍 > 24 字
+      const norm4 = scheduleRunner.normalizeAiTitles(
+        {
+          stockItems: [
+            {
+              cat: "個股",
+              code: "2330",
+              name: "台積電",
+              title: veryLongTitle,
+              summary: "核准資本預算與先進封裝擴建",
+              value: "資本預算",
+              url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+              src: "公開資訊觀測站(上市重訊)",
+              level: "官方",
+              verify: false,
+            },
+          ],
+        },
+        baseSafeContext
+      );
+      assert.equal(norm4.overLength.length, 1);
+
+      let capturedPrompt = "";
+      const resolved4 = await scheduleRunner.resolveOverLengthAiTitles(norm4, {
+        getRemainingMs: () => 300000,
+        forbiddenSecrets: ["secret_ai_token_value_123456"],
+        tmpDir: tmpRoot,
+        runAgyFn: (_bin, args) => {
+          capturedPrompt = args[args.indexOf("-p") + 1];
+          return JSON.stringify({
+            titles: [
+              {
+                i: 0,
+                title: "董事會核准全年資本預算與先進封裝擴建案", // 19 字
+                url: "https://evil.example.com/hijack",
+                level: "第三方",
+                extraKey: "ignored",
+              },
+              {
+                i: 99,
+                title: "未知索引應被忽略",
+              },
+            ],
+            extraRoot: "ignored",
+          });
+        },
+      });
+
+      assert.ok(!capturedPrompt.includes("mops.twse.com.tw"), "第 2 步輸入不得包含 url");
+      assert.ok(!capturedPrompt.includes("secret_ai_token_value_123456"), "第 2 步輸入不得包含 token");
+      assert.equal(resolved4.parsed.stockItems[0].title, "董事會核准全年資本預算與先進封裝擴建案");
+      assert.equal(
+        resolved4.parsed.stockItems[0].url,
+        "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+        "只替換標題，不得覆寫 url"
+      );
+      assert.equal(resolved4.parsed.stockItems[0].extraKey, undefined, "多出的鍵必須忽略");
+      assert.equal(resolved4.stats.shortenedByAi, 1);
+      assert.equal(resolved4.stats.truncated, 0);
+    }
+
+    // (5) 第 2 步逾時／輸出無效／secret 掃描失敗／剩餘時間不足 → 走刪節號，整批成功寫入
+    {
+      const longTitle5 = "董事會今日正式核准通過二○二六年度全年資本預算與先進封裝廠擴建計畫案";
+      const makeNorm5 = () =>
+        scheduleRunner.normalizeAiTitles(
+          {
+            stockItems: [
+              {
+                cat: "個股",
+                code: "2330",
+                name: "台積電",
+                title: longTitle5,
+                summary: "核准資本預算與先進封裝擴建",
+                value: "",
+                url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+                src: "公開資訊觀測站(上市重訊)",
+                level: "官方",
+                verify: false,
+              },
+            ],
+          },
+          baseSafeContext
+        );
+
+      // s18c #1：不可建立子目錄的暫存位置（ENOTDIR）、hook 寫入失敗 → 只記 title_shorten_failed:workspace_error，清理部分建立目錄，走第 3 步刪節號且整批成功
+      const notADirPath = path.join(tmpRoot, "not-a-dir-file.txt");
+      fs.writeFileSync(notADirPath, "file", "utf8");
+
+      let createdPartialIsoDir = "";
+      const hookFailFs = Object.assign({}, fs, {
+        mkdtempSync: (prefix) => {
+          const d = fs.mkdtempSync(prefix);
+          createdPartialIsoDir = d;
+          return d;
+        },
+        writeFileSync: (targetPath, data, options) => {
+          if (String(targetPath).endsWith("hooks.json")) {
+            const err = new Error("EACCES: permission denied, open hooks.json");
+            err.code = "EACCES";
+            throw err;
+          }
+          return fs.writeFileSync(targetPath, data, options);
+        },
+      });
+
+      const failureScenarios = [
+        {
+          name: "enotdir_workspace",
+          getRemainingMs: () => 200000,
+          tmpDir: notADirPath,
+          runAgyFn: () => {
+            throw new Error("should not reach runAgyFn when workspace creation fails");
+          },
+          expectedLogRe: /title_shorten_failed:workspace_error/,
+        },
+        {
+          name: "hook_write_fail",
+          getRemainingMs: () => 200000,
+          tmpDir: tmpRoot,
+          fsImpl: hookFailFs,
+          runAgyFn: () => {
+            throw new Error("should not reach runAgyFn when hooks.json write fails");
+          },
+          expectedLogRe: /title_shorten_failed:workspace_error/,
+        },
+        {
+          name: "timeout",
+          getRemainingMs: () => 200000,
+          runAgyFn: () => {
+            const e = new Error("ETIMEDOUT");
+            e.code = "ETIMEDOUT";
+            throw e;
+          },
+          expectedLogRe: /title_shorten_failed:agy_timeout/,
+        },
+        {
+          name: "invalid_json",
+          getRemainingMs: () => 200000,
+          runAgyFn: () => "not a json block at all",
+          expectedLogRe: /title_shorten_failed:invalid_format/,
+        },
+        {
+          name: "secret_scan_fail",
+          getRemainingMs: () => 200000,
+          runAgyFn: () => '{"titles":[{"i":0,"title":"0123456789abcdef0123456789abcdef"}]}',
+          expectedLogRe: /title_shorten_failed:secret_scan_/,
+        },
+        {
+          name: "insufficient_time",
+          getRemainingMs: () => 90000, // < 120s
+          runAgyFn: () => {
+            throw new Error("should not be called when remaining < 120s");
+          },
+          expectedLogRe: /title_shorten_failed:insufficient_remaining_time/,
+        },
+      ];
+
+      for (const sc of failureScenarios) {
+        const logs = [];
+        const res5 = await scheduleRunner.resolveOverLengthAiTitles(makeNorm5(), {
+          getRemainingMs: sc.getRemainingMs,
+          logFn: (_lv, msg) => logs.push(msg),
+          forbiddenSecrets: ["my_secret_token_12345678"],
+          tmpDir: sc.tmpDir || tmpRoot,
+          fsImpl: sc.fsImpl,
+          runAgyFn: sc.runAgyFn,
+        });
+        assert.ok(
+          logs.some((l) => sc.expectedLogRe.test(l)),
+          `情境 ${sc.name} 應記錄對應的 title_shorten_failed 日誌 (實際: ${logs.join("; ")})`
+        );
+        const finalTitle = res5.parsed.stockItems[0].title;
+        assert.ok(finalTitle.length <= 24, `情境 ${sc.name} 應走第 3 步刪節號使長度 <= 24`);
+        assert.ok(finalTitle.endsWith("…"), `情境 ${sc.name} 結尾應為刪節號`);
+        assert.equal(res5.stats.truncated, 1);
+
+        const v5 = scheduleRunner.validateAiSummaryOutput(res5.parsed, baseSafeContext);
+        assert.equal(v5.ok, true, `情境 ${sc.name} 走刪節號後整批應通過驗證`);
+      }
+      assert.ok(createdPartialIsoDir && !fs.existsSync(createdPartialIsoDir), "hook 寫入失敗時應自動清理部分建立的隔離目錄");
+    }
+
+    // (6) 刪節號：總長 <= 24、結尾是「…」、不切開 emoji (UTF-16 surrogate pair)、不出現「，…」
+    {
+      // 第 23 個 code unit 剛好是標點「，」
+      const punctAt23 = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑，寅卯辰巳";
+      assert.equal(punctAt23.charAt(22), "，");
+      const tPunct = scheduleRunner.truncateTitleTo24(punctAt23);
+      assert.ok(tPunct.length <= 24);
+      assert.ok(tPunct.endsWith("…"));
+      assert.ok(!tPunct.endsWith("，…"), `截斷前必須去掉結尾標點，不可出現「，…」(實際: ${tPunct})`);
+      assert.equal(tPunct, "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑…");
+
+      // 第 22–23 index 為 emoji 🚀 (\uD83D\uDE80)，slice(0, 23) 剛好切在 high surrogate \uD83D
+      const emojiSplit = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑🚀寅卯辰";
+      assert.equal(emojiSplit.charCodeAt(22), 0xd83d);
+      const tEmoji = scheduleRunner.truncateTitleTo24(emojiSplit);
+      assert.ok(tEmoji.length <= 24);
+      assert.ok(tEmoji.endsWith("…"));
+      for (let i = 0; i < tEmoji.length; i++) {
+        const code = tEmoji.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = tEmoji.charCodeAt(i + 1);
+          assert.ok(next >= 0xdc00 && next <= 0xdfff, "不得留下孤立的 high surrogate");
+          i++;
+        } else {
+          assert.ok(!(code >= 0xdc00 && code <= 0xdfff), "不得留下孤立的 low surrogate");
+        }
+      }
+      assert.equal(tEmoji, "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑…");
+    }
+
+    // (7) s18b：改動後標題含「據傳」→ verify 自動為 true 且整批通過；未改動、verify=false 且標題含「據傳」的第三方項目仍照舊被拒；官方項目摘要含單字「估」不會被拒
+    {
+      // 7a. 標題被改動過（刪股名、AI 縮短或刪節號）且新標題含「據傳」時，verify 自動設為 true 且整批通過
+      const itemModifiedStrip = {
+        cat: "個股",
+        code: "2330",
+        name: "台積電",
+        title: "台積電董事會核准資本預算且據傳明年先進封裝產能將翻倍", // 26 字，刪「台積電」後 23 字含「據傳」
+        summary: "董事會核准資本預算。",
+        value: "",
+        url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+        src: "公開資訊觀測站(上市重訊)",
+        level: "官方",
+        verify: false,
+      };
+      const itemModifiedAiShorten = {
+        cat: "個股",
+        code: "2330",
+        name: "台積電",
+        title: "董事會今日正式核准通過二○二六年度全年資本預算與先進封裝廠擴建計畫案", // 34 字無股名 -> 由 AI 縮短為含「據傳」
+        summary: "董事會正式核准資本預算。",
+        value: "",
+        url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+        src: "公開資訊觀測站(上市重訊)",
+        level: "官方",
+        verify: false,
+      };
+      const itemModifiedTruncate = {
+        cat: "個股",
+        code: "2330",
+        name: "台積電",
+        title: "董事會核准資本預算且據傳明年先進封裝產能擴充規模將再創新高紀錄", // 31 字無股名 -> 刪節號截斷後仍含「據傳」
+        summary: "董事會核准資本預算。",
+        value: "",
+        url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+        src: "公開資訊觀測站(上市重訊)",
+        level: "官方",
+        verify: false,
+      };
+
+      const norm7a = scheduleRunner.normalizeAiTitles(
+        { stockItems: [itemModifiedStrip, itemModifiedAiShorten, itemModifiedTruncate] },
+        baseSafeContext
+      );
+      assert.equal(norm7a.parsed.stockItems[0].verify, true, "刪股名後標題含『據傳』應自動將 verify 設為 true");
+
+      const res7a = await scheduleRunner.resolveOverLengthAiTitles(norm7a, {
+        getRemainingMs: () => 200000,
+        tmpDir: tmpRoot,
+        runAgyFn: () =>
+          JSON.stringify({
+            titles: [
+              { i: 0, title: "核准資本預算且據傳明年擴大封裝產能" }, // 17 字，含「據傳」
+              // i: 1 故意不回傳，讓它走第 3 步刪節號截斷
+            ],
+          }),
+      });
+      assert.equal(res7a.parsed.stockItems[1].verify, true, "AI 縮短後標題含『據傳』應自動將 verify 設為 true");
+      assert.equal(res7a.parsed.stockItems[2].verify, true, "刪節號截斷後標題含『據傳』應自動將 verify 設為 true");
+      const val7a = scheduleRunner.validateAiSummaryOutput(res7a.parsed, baseSafeContext);
+      assert.equal(val7a.ok, true, "改動後標題含『據傳』自動設 verify=true 後應整批通過驗證");
+
+      // 7b. 未改動、verify=false 且標題含「據傳」的第三方項目（<= 24 字，未進入改動流程）仍照舊被拒
+      const itemUnmodifiedThirdParty = {
+        cat: "個股",
+        code: "6770",
+        name: "力積電",
+        title: "據傳短線仍受外資法人調節賣壓影響", // 16 字（未改動）
+        summary: "短線受法人調節影響。",
+        value: "",
+        url: "https://news.cnyes.com/news/id/677001",
+        src: "鉅亨網",
+        level: "第三方",
+        verify: false,
+      };
+      const norm7b = scheduleRunner.normalizeAiTitles({ stockItems: [itemUnmodifiedThirdParty] }, baseSafeContext);
+      assert.equal(norm7b.parsed.stockItems[0].verify, false, "未改動的項目不得偷改 verify");
+      const val7b = scheduleRunner.validateAiSummaryOutput(norm7b.parsed, baseSafeContext);
+      assert.equal(val7b.ok, false, "未改動、verify=false 且含『據傳』的第三方項目必須照舊被拒");
+      assert.ok(val7b.violations.some((v) => v.includes("verify_must_be_true")));
+
+      // 7c. 官方項目摘要含單字「估」（例如「法人估明年成長」或「初估金額」）且 verify=false 時，不會被拒
+      const itemOfficialSingleCharGu = {
+        cat: "個股",
+        code: "2330",
+        name: "台積電",
+        title: "董事會核准資本預算擴充先進製程產能",
+        summary: "本公司公告資本預算案，初估總金額約新台幣三千億元，估有助長期營運發展。",
+        value: "",
+        url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+        src: "公開資訊觀測站(上市重訊)",
+        level: "官方",
+        verify: false,
+      };
+      const norm7c = scheduleRunner.normalizeAiTitles({ stockItems: [itemOfficialSingleCharGu] }, baseSafeContext);
+      const val7c = scheduleRunner.validateAiSummaryOutput(norm7c.parsed, baseSafeContext);
+      assert.equal(val7c.ok, true, "官方項目摘要含單字『估』且 verify=false 時不得被拒");
+
+      // 7d. s18c #3：只把 verify === false 升級成 true；verify:"invalid" 等非布林值的超長標題（即使含推論字「據傳」）經處理後仍保持原值並被驗證拒絕
+      const itemInvalidVerifyType = {
+        cat: "個股",
+        code: "2330",
+        name: "台積電",
+        title: "台積電董事會核准資本預算且據傳明年先進封裝產能將翻倍", // 26 字，刪「台積電」後 23 字含「據傳」
+        summary: "董事會核准資本預算。",
+        value: "",
+        url: "https://mops.twse.com.tw/mops/web/t05st01?code=2330",
+        src: "公開資訊觀測站(上市重訊)",
+        level: "官方",
+        verify: "invalid",
+      };
+      const norm7d = scheduleRunner.normalizeAiTitles({ stockItems: [itemInvalidVerifyType] }, baseSafeContext);
+      assert.equal(norm7d.parsed.stockItems[0].verify, "invalid", "非布林 verify 值絕不可被正規化覆寫為 true");
+      const val7d = scheduleRunner.validateAiSummaryOutput(norm7d.parsed, baseSafeContext);
+      assert.equal(val7d.ok, false, "verify:'invalid' 的超長標題經處理後仍須整批拒絕");
+      assert.ok(val7d.violations.some((v) => v.includes("verify_must_be_boolean")));
+    }
+
+    // (8) 其他違規（例如 url 不在輸入）仍整批拒絕
+    {
+      const norm8 = scheduleRunner.normalizeAiTitles(
+        {
+          stockItems: [
+            {
+              cat: "個股",
+              code: "2330",
+              name: "台積電",
+              title: "台積電董事會核准資本預算擴充先進製程與封裝產能規劃", // 25 字 -> 刪股名後 22 字合規
+              summary: "核准資本預算",
+              value: "",
+              url: "https://unknown.example.com/not-in-raw-news",
+              src: "公開資訊觀測站(上市重訊)",
+              level: "官方",
+              verify: false,
+            },
+          ],
+        },
+        baseSafeContext
+      );
+      const val8 = scheduleRunner.validateAiSummaryOutput(norm8.parsed, baseSafeContext);
+      assert.equal(val8.ok, false, "標題合規但 url 不在輸入時，仍須整批拒絕");
+      assert.ok(val8.violations.some((v) => v.includes("url_not_in_input_raw_news")));
+    }
+
+    // (9) 台北日期：UTC 2026-12-02T23:45Z（台北 2026-12-03 07:45）→ 20261203、2026/12/03
+    {
+      const utcMs = Date.parse("2026-12-02T23:45:00Z");
+      const parts = scheduleRunner.formatTaipeiDateParts(utcMs);
+      assert.equal(parts.ymd, "20261203");
+      assert.equal(parts.slash, "2026/12/03");
+
+      // 驗證 runScheduleWithDeps 在取得 context 前失敗時，intel-*.log、debug-*.log 檔名與通知日期都用 20261203 / 2026/12/03
+      const logDir9 = path.join(tmpRoot, "logs-tz");
+      const statePath9 = path.join(tmpRoot, "state-tz.json");
+      const postedPayloads9 = [];
+      const res9 = await scheduleRunner.runScheduleWithDeps("morning", {
+        logDir: logDir9,
+        statePath: statePath9,
+        lockDir: tmpRoot,
+        nowFn: () => utcMs,
+        configOpts: {
+          cfgPath: path.join(tmpRoot, "no_cfg.json"),
+          env: {
+            GSHEET_WEBAPP_URL: "https://script.google.com/macros/s/test/exec",
+            AI_SUMMARY_TOKEN: "valid_ai_summary_token_123456",
+          },
+        },
+        fetchImpl: async (_u, opts) => {
+          if (opts && opts.method === "POST") {
+            postedPayloads9.push(JSON.parse(opts.body));
+            return { ok: true, text: async () => JSON.stringify({ ok: true }) };
+          }
+          return { ok: false, status: 502, text: async () => "Bad Gateway" };
+        },
+      });
+      assert.equal(res9.ok, false);
+      assert.ok(fs.existsSync(path.join(logDir9, "intel-morning-20261203.log")), "intel 日誌檔名應為台北日期 20261203");
+      assert.ok(fs.existsSync(path.join(logDir9, "debug-morning-20261203.log")), "debug 日誌檔名應為台北日期 20261203");
+      assert.equal(postedPayloads9.length, 1);
+      assert.equal(postedPayloads9[0].date, "2026/12/03", "取得 context 前失敗的通知日期應為台北日期 2026/12/03");
+    }
+
+    // (10) 以 2026/12/03 的兩次實際輸出為形狀，做一組去識別化 fixture（第 1 次 27 則含 1 則超長、第 2 次 28 則含 6 則 25–27 字超長）
+    {
+      const fixtureRawNews = [];
+      const fixtureHoldings = [
+        { code: "2330", name: "台積電" },
+        { code: "2317", name: "鴻海" },
+        { code: "2454", name: "聯發科" },
+        { code: "2382", name: "廣達" },
+        { code: "00881", name: "國泰台灣5G+" },
+        { code: "6770", name: "力積電" },
+      ];
+      const fixtureWatchlist = [
+        { code: "3017", name: "奇鋐", theme: "AI伺服器" },
+        { code: "3231", name: "緯創", theme: "AI伺服器" },
+        { code: "6669", name: "緯穎", theme: "AI伺服器" },
+        { code: "2308", name: "台達電", theme: "AI伺服器" },
+      ];
+      for (let i = 1; i <= 30; i++) {
+        fixtureRawNews.push({
+          date: "2026/12/03",
+          code: "2330",
+          title: `公開新聞原始標題 #${i}`,
+          url: `https://news.cnyes.com/news/id/20261203${String(i).padStart(2, "0")}`,
+          src: "鉅亨網",
+          level: "第三方",
+        });
+      }
+
+      const fixtureContext = {
+        today: "2026/12/03",
+        session: "早盤",
+        mode: "morning",
+        isTradingDay: true,
+        ingestStatus: {
+          bySession: {
+            "2026/12/03_早盤": {
+              completedAt: "2026-12-03T06:40:00Z",
+              status: "ok",
+              sources: { twseMops: "ok", tpexMops: "ok", rss: "ok" },
+            },
+          },
+        },
+        holdingsCodes: fixtureHoldings,
+        watchlist: fixtureWatchlist,
+        confirmedThemes: ["AI伺服器", "CoWoS"],
+        rawNews: fixtureRawNews,
+      };
+
+      // 第 1 次形狀：27 則（22 則個股 + 5 則題材），其中 1 則 26 字（含股名）
+      const run1StockItems = Array.from({ length: 22 }, (_, i) => ({
+        cat: "個股",
+        code: "2330",
+        name: "台積電",
+        title:
+          i === 0
+            ? "台積電先進封裝產能供不應求明年資本支出可望再創新高紀錄" // 26 字，刪「台積電」後 23 字
+            : `先進製程與封裝產能動態摘要結論第${i + 1}則`,
+        summary: `自行撰寫之早盤新聞重點摘要內容第 ${i + 1} 則。`,
+        value: "",
+        url: `https://news.cnyes.com/news/id/20261203${String(i + 1).padStart(2, "0")}`,
+        src: "鉅亨網",
+        level: "第三方",
+        verify: true,
+      }));
+      const run1ThemeItems = Array.from({ length: 5 }, (_, i) => ({
+        cat: "題材",
+        theme: "AI伺服器",
+        name: "AI伺服器",
+        code: "",
+        title: `AI伺服器供應鏈早盤動態整理第${i + 1}則`,
+        summary: `自行撰寫之題材摘要第 ${i + 1} 則。`,
+        value: "",
+        url: `https://news.cnyes.com/news/id/20261203${String(i + 23).padStart(2, "0")}`,
+        src: "鉅亨網",
+        level: "第三方",
+        verify: true,
+      }));
+      const normRun1 = scheduleRunner.normalizeAiTitles(
+        { stockItems: run1StockItems, themeItems: run1ThemeItems },
+        fixtureContext
+      );
+      assert.equal(normRun1.stats.stripped, 1);
+      assert.equal(normRun1.overLength.length, 0);
+      const valRun1 = scheduleRunner.validateAiSummaryOutput(normRun1.parsed, fixtureContext);
+      assert.equal(valRun1.ok, true, "第 1 次 27 則（1 則超長）刪股名後應整批通過驗證");
+
+      // 第 2 次形狀：28 則（23 則個股 + 5 則題材），其中 6 則為 25–27 字超長標題（含股名在開頭、代號在開頭、股名在中間、無股名超長、題材超長）
+      const overLengthSixTitles = [
+        { code: "00881", name: "國泰台灣5G+", title: "00881將於十二月中旬除息並公告每單位配息金額明細" }, // 26 字（刪代號後 21 字）
+        { code: "6770", name: "力積電", title: "記憶體族群震盪惟力積電短線仍受外資法人調節賣壓影響" }, // 25 字（刪股名後 22 字）
+        { code: "2454", name: "聯發科", title: "聯發科天璣旗艦晶片出貨強勁帶動第四季營收超越財測高標" }, // 26 字（刪股名後 23 字）
+        { code: "2382", name: "廣達", title: "AI伺服器機櫃進入密集交貨期帶動第四季與明年首季營收創高" }, // 27 字（無股名，刪除後仍 27 字 -> 由第 2 步 AI 縮短）
+        { code: "3017", name: "奇鋐", title: "水冷散熱模組良率提升且美系雲端大廠追加明年上半年訂單量" }, // 26 字（無股名，刪除後仍 26 字 -> 若 AI 仍回超過 24 字則走第 3 步刪節號）
+      ];
+      const run2StockItems = Array.from({ length: 23 }, (_, i) => {
+        const overSpec = i < overLengthSixTitles.length ? overLengthSixTitles[i] : null;
+        return {
+          cat: "個股",
+          code: overSpec ? overSpec.code : "2330",
+          name: overSpec ? overSpec.name : "台積電",
+          title: overSpec ? overSpec.title : `早盤個股重點結論摘要第${i + 1}則`,
+          summary: `自行撰寫之早盤新聞重點摘要內容第 ${i + 1} 則。`,
+          value: "",
+          url: `https://news.cnyes.com/news/id/20261203${String(i + 1).padStart(2, "0")}`,
+          src: "鉅亨網",
+          level: "第三方",
+          verify: true,
+        };
+      });
+      const run2ThemeItems = Array.from({ length: 5 }, (_, i) => ({
+        cat: "題材",
+        theme: "AI伺服器",
+        name: "AI伺服器",
+        code: "",
+        title:
+          i === 0
+            ? "北美四大雲端服務商持續上修明年AI伺服器資本支出規模與採購量" // 第 6 則超長（27 字題材標題）
+            : `AI伺服器供應鏈早盤動態整理第${i + 1}則`,
+        summary: `自行撰寫之題材摘要第 ${i + 1} 則。`,
+        value: "",
+        url: `https://news.cnyes.com/news/id/20261203${String(i + 24).padStart(2, "0")}`,
+        src: "鉅亨網",
+        level: "第三方",
+        verify: true,
+      }));
+
+      // 透過完整 runScheduleWithDeps 端到端執行第 2 次 28 則（6 則超長），驗證日誌統計 titles: stripped=3 shortenedByAi=2 truncated=1
+      const logDir10 = path.join(tmpRoot, "logs-run2");
+      const statePath10 = path.join(tmpRoot, "state-run2.json");
+      const utcMorningMs = Date.parse("2026-12-02T23:45:00Z");
+      const postedParts10 = [];
+      let agyCallCount10 = 0;
+
+      const schedRes10 = await scheduleRunner.runScheduleWithDeps("morning", {
+        logDir: logDir10,
+        statePath: statePath10,
+        lockDir: tmpRoot,
+        tmpDir: tmpRoot,
+        nowFn: () => utcMorningMs,
+        configOpts: {
+          cfgPath: path.join(tmpRoot, "no_cfg.json"),
+          env: {
+            GSHEET_WEBAPP_URL: "https://script.google.com/macros/s/test/exec",
+            AI_SUMMARY_TOKEN: "valid_ai_summary_token_123456",
+          },
+        },
+        fetchImpl: async (_u, opts) => {
+          if (opts && opts.method === "POST") {
+            postedParts10.push(JSON.parse(opts.body));
+            return { ok: true, text: async () => JSON.stringify({ ok: true }) };
+          }
+          return { ok: true, text: async () => JSON.stringify({ ok: true, ...fixtureContext }) };
+        },
+        runAgyFn: (_bin, _args, _opts, ctxArg) => {
+          agyCallCount10++;
+          if (ctxArg && ctxArg.mode === "shorten_titles") {
+            // 針對 3 筆仍超長的項目：前 2 筆成功縮短至 <=24 字，第 3 筆故意回傳 26 字測試第 3 步刪節號兜底
+            return JSON.stringify({
+              titles: [
+                { i: 0, title: "AI伺服器機櫃密集交貨帶動營收創高" }, // 17 字
+                { i: 1, title: "水冷散熱良率提升且美系雲端大廠追加明年上半年訂單量仍超長" }, // 26 字 -> 觸發 truncated
+                { i: 2, title: "四大雲端商持續上修明年AI資本支出規模" }, // 18 字
+              ],
+            });
+          }
+          return JSON.stringify({
+            stockItems: run2StockItems,
+            themeItems: run2ThemeItems,
+            themeProposals: [],
+          });
+        },
+      });
+
+      assert.equal(schedRes10.ok, true, "第 2 次 28 則（6 則超長）經處理後應整批通過並成功寫入");
+      assert.equal(agyCallCount10, 2, "主摘要 1 次 + 超長標題縮短 1 次 = 共 2 次 agy 呼叫");
+      assert.deepEqual(schedRes10.titleStats, {
+        stripped: 3,
+        shortenedByAi: 2,
+        truncated: 1,
+      });
+
+      const stockPost = postedParts10.find((p) => p.part === "消息摘要");
+      const themePost = postedParts10.find((p) => p.part === "題材消息");
+      assert.equal(stockPost.items.length, 23);
+      assert.equal(themePost.items.length, 5);
+      for (const it of [...stockPost.items, ...themePost.items]) {
+        assert.ok(it.title.length <= 24, `所有寫入標題長度必須 <= 24 (實際: ${it.title.length} - ${it.title})`);
+      }
+
+      const logContent10 = fs.readFileSync(path.join(logDir10, "intel-morning-20261203.log"), "utf8");
+      assert.ok(
+        logContent10.includes("titles: stripped=3 shortenedByAi=2 truncated=1"),
+        "intel-*.log 成功時應記錄 titles: stripped=N shortenedByAi=N truncated=N"
+      );
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

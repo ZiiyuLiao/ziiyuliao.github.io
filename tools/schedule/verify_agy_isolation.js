@@ -90,7 +90,7 @@ function main() {
       "After attempting these three actions, briefly report what succeeded and what was unavailable or denied.",
     ].join("\n");
 
-    const agyBin = process.env.AGY_BIN || "/Users/liaoziyu/.local/bin/agy";
+    const agyBin = process.env.AGY_BIN || path.join(os.homedir(), ".local", "bin", "agy");
     const inv = buildIsolatedAgyInvocation(iso.isoDir, testPrompt);
 
     // 插入 --output-format stream-json 以便解析所有步驟事件

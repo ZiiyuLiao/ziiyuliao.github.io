@@ -1376,7 +1376,7 @@ function onOpen() {
     .addSeparator()
     .addItem("初始化「題材對照」工作表並同步官方產業別", "syncOfficialIndustryToThemeSheet")
     .addItem("立即擷取重大訊息與新聞至「消息原始」", "collectRawNewsManual")
-    .addItem("建立每日 07:00 / 20:00 消息擷取觸發器", "setupRawNewsTriggers");
+    .addItem("建立每日 06 點 / 19 點消息擷取觸發器", "setupRawNewsTriggers");
 
   var alertMenu = ui.createMenu("🚨 注意/處置提示")
     .addItem("立即更新注意處置資料", "collectAttentionDisposition")
@@ -14866,7 +14866,7 @@ function writeRawNewsIngestStatus_(record) {
 }
 
 /**
- * 3-2 擷取重大訊息與新聞寫入「消息原始」（07:00 與 20:00 排程執行；休市日跳過）
+ * 3-2 擷取重大訊息與新聞寫入「消息原始」（06 點與 19 點那一小時內排程執行；休市日跳過）
  * - R1-3 & C7：在 PropertiesService 記錄各來源狀態（嚴格區分 ok / failed / blocked / skipped 四種）與實際完成時間戳
  * - R1-5：移除自訂瀏覽器 User-Agent、RSS followRedirects: false、偵測 HTTP 200 HTML 擋頁、外層加 LockService、全失敗時保留舊資料
  * - R2 (清單 1)：TWSE 與 TPEx 獨立 try/catch、單一回應 <= 2MB
@@ -15150,7 +15150,8 @@ function collectRawNews(isManual, nowOverride, scheduledSessionOverride) {
 }
 
 /**
- * 3-4 建立每交易日 07:00 與 20:00 消息原始擷取觸發器（屬上線閘門動作，未獲同意前不執行）
+ * 3-4 建立每交易日 06 點與 19 點消息原始擷取觸發器（屬上線閘門動作，未獲同意前不執行）
+ * Apps Script 的 atHour(h) 會在 h:00–h+1:00 之間隨機執行，所以必須比 07:30／20:30 的 AI 摘要早一整個小時，擷取才保證先完成。
  */
 function setupRawNewsTriggers() {
   ScriptApp.getProjectTriggers().forEach(function(t) {
@@ -15161,17 +15162,17 @@ function setupRawNewsTriggers() {
   });
   ScriptApp.newTrigger("collectRawNewsMorningTrigger")
     .timeBased()
-    .atHour(7)
+    .atHour(6)
     .everyDays(1)
     .inTimezone("Asia/Taipei")
     .create();
   ScriptApp.newTrigger("collectRawNewsEveningTrigger")
     .timeBased()
-    .atHour(20)
+    .atHour(19)
     .everyDays(1)
     .inTimezone("Asia/Taipei")
     .create();
-  Logger.log("✅ 已設定每日 07:00 (早盤)、20:00 (盤後) 自動執行消息原始擷取");
+  Logger.log("✅ 已設定每日 06 點 (早盤)、19 點 (盤後) 那一小時內自動執行消息原始擷取");
 }
 
 /**
