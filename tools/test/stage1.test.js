@@ -1185,7 +1185,7 @@ test("s19 網頁版本號、觀察清單同步可見化、持股依最近買進�
     const idx2317Asc = htmlAsc.indexOf("2317");
     assert.ok(idx2454Asc < idx2330Asc && idx2330Asc < idx2317Asc, "升冪時應為 2454 -> 2330 -> 2317(空日期永遠在最後)");
 
-    // (7 & 8) 觀察清單：標頭顯示清單同步時間、無體檢資料顯示「尚未體檢（14:45 後更新）」、所有字串經 esc 處理
+    // (7 & 8) 觀察清單：標頭顯示清單同步時間、無體檢資料顯示「尚未體檢（15 點後更新）」、所有字串經 esc 處理
     domSandbox.renderWatchlist({
       updateTime: "08:52",
       watchlist: [
@@ -1193,7 +1193,7 @@ test("s19 網頁版本號、觀察清單同步可見化、持股依最近買進�
         { code: "3231", name: "緯創", entryPrice: 110, addedDate: "2026/12/02" },
       ],
       diagnosis: {
-        updatedAt: "2026/12/02 14:46",
+        updatedAt: "2026/12/02 15:12",
         watchlist: {
           "3231": {
             code: "3231",
@@ -1208,13 +1208,20 @@ test("s19 網頁版本號、觀察清單同步可見化、持股依最近買進�
     const watchHeadHtml = getEl("watch-head").innerHTML;
     const watchListHtml = getEl("watch-list").innerHTML;
     assert.ok(
-      watchHeadHtml.includes("清單同步 08:52｜體檢更新 2026/12/02 14:46"),
+      watchHeadHtml.includes("清單同步 08:52｜體檢更新 2026/12/02 15:12"),
       `觀察清單標頭應顯示同步時間與體檢更新時間 (實際: ${watchHeadHtml})`
     );
     assert.ok(
-      watchListHtml.includes("尚未體檢（14:45 後更新）"),
-      "無體檢資料的觀察股 (3017) 價格欄應顯示『尚未體檢（14:45 後更新）』"
+      watchListHtml.includes("尚未體檢（15 點後更新）"),
+      "無體檢資料的觀察股 (3017) 價格欄應顯示『尚未體檢（15 點後更新）』"
     );
+    assert.ok(!watchListHtml.includes("14:45 後更新"), "不得再含有舊文字『14:45 後更新』");
+    const realstockHtml = fs.readFileSync(path.resolve(__dirname, "../../realstock.html"), "utf8");
+    const versionJsonObj = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../version.json"), "utf8"));
+    assert.ok(!realstockHtml.includes("14:45 後更新"), "realstock.html 不得再含『14:45 後更新』");
+    assert.ok(realstockHtml.includes("尚未體檢（15 點後更新）"), "realstock.html 應含『尚未體檢（15 點後更新）』");
+    assert.equal(versionJsonObj.version, ctx.APP_VERSION, "version.json 版號應與 APP_VERSION 一致");
+    assert.ok(realstockHtml.includes("v" + ctx.APP_VERSION), "realstock.html 應含最新自動升版版號");
     assert.ok(watchListHtml.includes("收盤 115 (+1.77%)"), "有體檢資料的觀察股 (3231) 應正常顯示收盤價");
     assert.ok(!watchListHtml.includes("<img src=x"), "觀察股文字必須經 esc 跳脫");
   }
