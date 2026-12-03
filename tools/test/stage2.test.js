@@ -4589,3 +4589,165 @@ test("s22c 修正：只在計算時捨去一次（抗浮點誤差且小於上限
     assert.equal(parsedRead[0].atrDist, 1.99, "1.994 正規化後應為 1.99");
   }
 });
+
+test("s23 持股卡與觀察清單卡第二行 .d-row-sub 手機版可換行與防孤點驗證", () => {
+  const vm = require("vm");
+  const { ctx } = loadBackend();
+  const html = ctx.buildMobileAppHtml(null, true);
+  const realstockHtml = fs.readFileSync(path.resolve(__dirname, "../../realstock.html"), "utf8");
+
+  for (const [label, src] of [
+    ["buildMobileAppHtml", html],
+    ["realstock.html", realstockHtml],
+  ]) {
+    const rowSubMatch = src.match(/\.d-row-sub\s*\{([^}]*)\}/);
+    assert.ok(rowSubMatch, `${label} 應包含 .d-row-sub 樣式定義`);
+    const rowSubCss = rowSubMatch[1];
+    assert.ok(rowSubCss.includes("flex-wrap: wrap"), `${label} .d-row-sub 必須設定 flex-wrap: wrap`);
+    assert.ok(rowSubCss.includes("row-gap: 2px"), `${label} .d-row-sub 必須設定 row-gap: 2px`);
+    assert.ok(!rowSubCss.includes("overflow: hidden"), `${label} .d-row-sub 不得再有 overflow: hidden`);
+    assert.ok(!rowSubCss.includes("white-space: nowrap"), `${label} .d-row-sub 不得再有 white-space: nowrap`);
+    assert.ok(!rowSubCss.includes("text-overflow: ellipsis"), `${label} .d-row-sub 不得再有 text-overflow: ellipsis`);
+
+    const subLeftMatch = src.match(/\.d-sub-left\s*\{([^}]*)\}/);
+    assert.ok(subLeftMatch, `${label} 應包含 .d-sub-left 樣式定義`);
+    const subLeftCss = subLeftMatch[1];
+    assert.ok(subLeftCss.includes("flex-wrap: wrap"), `${label} .d-sub-left 必須設定 flex-wrap: wrap`);
+    assert.ok(subLeftCss.includes("flex-shrink: 1"), `${label} .d-sub-left 必須設定 flex-shrink: 1`);
+    assert.ok(subLeftCss.includes("min-width: 0"), `${label} .d-sub-left 必須設定 min-width: 0`);
+
+    const subGroupMatch = src.match(/\.d-sub-group\s*\{([^}]*)\}/);
+    assert.ok(subGroupMatch && subGroupMatch[1].includes("white-space: nowrap"), `${label} .d-sub-group 必須設定 white-space: nowrap`);
+
+    const subItemMatch = src.match(/\.d-sub-item\s*\{([^}]*)\}/);
+    assert.ok(subItemMatch && subItemMatch[1].includes("white-space: nowrap"), `${label} .d-sub-item 必須設定 white-space: nowrap`);
+
+    const subRtMatch = src.match(/\.d-sub-rt\s*\{([^}]*)\}/);
+    assert.ok(subRtMatch, `${label} 應包含 .d-sub-rt 樣式定義`);
+    assert.ok(subRtMatch[1].includes("margin-left: auto"), `${label} .d-sub-rt 必須維持 margin-left: auto`);
+    assert.ok(subRtMatch[1].includes("flex-shrink: 0"), `${label} .d-sub-rt 必須維持 flex-shrink: 0`);
+    assert.ok(subRtMatch[1].includes("white-space: nowrap"), `${label} .d-sub-rt 必須設定 white-space: nowrap`);
+
+    assert.ok(src.includes("body.theme-paper .d-row-sub"), `${label} 淺色主題應包含 .d-row-sub 對應規則`);
+  }
+
+  // DOM 渲染驗證：持股卡與觀察清單卡的每個 • 分隔點都與後面的項目包在同一個 .d-sub-group 內
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch);
+  const els = {};
+  const getEl = (id) => {
+    if (!els[id]) {
+      els[id] = {
+        id,
+        innerHTML: "",
+        innerText: "",
+        textContent: "",
+        style: {},
+        clientWidth: 375,
+        clientHeight: 200,
+        getBoundingClientRect: () => ({ top: 100, left: 0, right: 375, bottom: 300, width: 375, height: 200 }),
+        addEventListener: () => {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      };
+    }
+    return els[id];
+  };
+  const domSandbox = {
+    console,
+    Date,
+    Math,
+    JSON,
+    String,
+    Number,
+    Boolean,
+    Array,
+    Object,
+    RegExp,
+    Error,
+    Intl,
+    URLSearchParams,
+    parseInt,
+    parseFloat,
+    isNaN,
+    isFinite,
+    encodeURIComponent,
+    decodeURIComponent,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    fetch: () => Promise.resolve({ ok: false }),
+    localStorage: { getItem: () => null, setItem: () => {} },
+    location: { hash: "", pathname: "/realstock.html", search: "", reload: () => {}, replace: () => {} },
+    history: { replaceState: () => {} },
+    window: { innerHeight: 800, addEventListener: () => {} },
+    document: {
+      visibilityState: "hidden",
+      body: { classList: { toggle: () => {} } },
+      addEventListener: () => {},
+      getElementById: getEl,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createDocumentFragment: () => ({ appendChild: () => {} }),
+      createElement: () => ({ style: {}, appendChild: () => {} }),
+    },
+  };
+  domSandbox.window.document = domSandbox.document;
+  vm.createContext(domSandbox);
+  vm.runInContext(scriptMatch[1], domSandbox);
+
+  domSandbox.renderStocks({
+    today: "2026/12/03",
+    pocket: "combined",
+    stocks: [
+      {
+        code: "3017",
+        name: "奇鋐",
+        pocket: "2",
+        pocketLabel: "錢袋2",
+        shares: "12,000",
+        sharesNum: 12000,
+        avgPrice: "1,234.56",
+        cost: "14,814,720",
+        costNum: 14814720,
+        price: "1,315",
+        priceNum: 1315,
+        rateText: "+9.98%",
+        isUp: true,
+        lastBuyDate: "2024/03/15",
+        pnlFormatted: "+965,280",
+        pnlRate: "+6.52%",
+        pnlRateNum: 6.52,
+        weightNum: 25,
+        weightText: "25.0%",
+        todayPnlText: "+12,345",
+      },
+    ],
+  });
+  const holdHtml = getEl("stock-list").innerHTML;
+  const holdSubLeft = holdHtml.match(/<div class="d-sub-left">([\s\S]*?)<\/div>/);
+  assert.ok(holdSubLeft, "持股卡應有 .d-sub-left");
+  assert.equal(
+    (holdSubLeft[1].match(/<span class="d-sub-group"><span class="d-dot">•<\/span><span class="d-sub-item/g) || []).length,
+    3,
+    "持股卡的均價、成本、最近買進 3 個項目皆須與前面的 • 包在 .d-sub-group 中"
+  );
+
+  domSandbox.renderWatchlist({
+    updateTime: "13:30",
+    watchlist: [{ code: "3017", name: "奇鋐", entryPrice: "1,234.56", addedDate: "2024/03/15" }],
+    diagnosis: {
+      updatedAt: "2026/12/03 15:10",
+      watchlist: { "3017": { code: "3017", close: "1,315.00", chgPct: "+9.98%" } },
+    },
+  });
+  const watchHtml = getEl("watch-list").innerHTML;
+  const watchSubLeft = watchHtml.match(/<div class="d-sub-left">([\s\S]*?)<\/div>/);
+  assert.ok(watchSubLeft, "觀察清單卡應有 .d-sub-left");
+  assert.equal(
+    (watchSubLeft[1].match(/<span class="d-sub-group"><span class="d-dot">•<\/span><span class="d-sub-item/g) || []).length,
+    2,
+    "觀察清單卡的距預計進場價、加入日 2 個項目皆須與前面的 • 包在 .d-sub-group 中"
+  );
+});

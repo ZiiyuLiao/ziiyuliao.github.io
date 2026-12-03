@@ -1,8 +1,8 @@
 // ==========================================
 // 全域設定區
 // ==========================================
-var APP_VERSION = "2026.12.03-5";
-var APP_FRONTEND_HASH = "1c2f8a848929f39d";
+var APP_VERSION = "2026.12.03-6";
+var APP_FRONTEND_HASH = "ea325ffda637c5e9";
 
 var CONFIG = {
   LIST_SHEET_NAME: "list",          // 自選股清單分頁名稱
@@ -5876,15 +5876,20 @@ function buildMobileAppHtml(data, standalone) {
       min-width: 66px; text-align: right; letter-spacing: -0.2px; display: inline-block;
     }
     .d-row-sub {
-      display: flex; align-items: center; font-size: 11px; color: #718096;
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; gap: 5px;
+      display: flex; align-items: center; flex-wrap: wrap; row-gap: 2px; column-gap: 5px;
+      font-size: 11px; color: #718096;
     }
-    .d-sub-left { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+    .d-sub-left {
+      display: flex; align-items: center; flex-wrap: wrap; row-gap: 2px; column-gap: 5px;
+      flex-shrink: 1; min-width: 0;
+    }
+    .d-sub-group { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+    .d-sub-item { white-space: nowrap; }
     .d-sub-item b { color: #cbd5e1; font-weight: 600; }
     .d-dot { color: #334155; font-size: 9px; }
     .d-sub-rt {
       display: flex; align-items: center; gap: 4px; font-size: 11px; color: #64748b;
-      margin-left: auto; flex-shrink: 0;
+      margin-left: auto; flex-shrink: 0; white-space: nowrap;
     }
     .d-rt-price { color: #94a3b8; font-weight: 600; }
     /* 漲停/跌停：跟損益率徽章一樣用框 (邊框+淡底色) 標示，不再佔用漲跌率的顯示位置 */
@@ -6305,6 +6310,8 @@ function buildMobileAppHtml(data, standalone) {
     body.theme-paper .perf-legend, body.theme-paper .custom-date-row, body.theme-paper .intel-sec-note,
     body.theme-paper .text-flat, body.theme-paper .comp-arrow { color: #75684a; }
     body.theme-paper .comp-card.expanded .comp-arrow { color: #7a5230; }
+    body.theme-paper .d-row-sub, body.theme-paper .d-sub-rt { color: #75684a; }
+    body.theme-paper .d-dot { color: #b8ab88; }
     body.theme-paper .d-sub-item b { color: #2b2418; }
     body.theme-paper .d-rt-price { color: #5a4a2c; }
     body.theme-paper .auto-badge.on { color: #3f6b4a; }
@@ -7205,7 +7212,7 @@ function buildMobileAppHtml(data, standalone) {
         var wPct = maxWeight > 0 ? Math.max(2, s.weightNum / maxWeight * 100) : 0;
         var buyDateLabel = formatLastBuyDateLabel_(s.lastBuyDate, holdingsTodayKey);
         var buyDateHtml = buyDateLabel
-          ? '<span class="d-dot">•</span><span class="d-sub-item d-buy-date">' + esc(buyDateLabel) + '</span>'
+          ? '<span class="d-sub-group"><span class="d-dot">•</span><span class="d-sub-item d-buy-date">' + esc(buyDateLabel) + '</span></span>'
           : '';
         var im = intelMap[s.code];
         var iBadge = "", iList = "";
@@ -7255,10 +7262,8 @@ function buildMobileAppHtml(data, standalone) {
           '<div class="d-row-sub">' +
             '<div class="d-sub-left">' +
               '<span class="d-sub-item">庫存 <b>' + esc(s.shares) + '</b></span>' +
-              '<span class="d-dot">•</span>' +
-              '<span class="d-sub-item">均價 <b>' + esc(s.avgPrice) + '</b></span>' +
-              '<span class="d-dot">•</span>' +
-              '<span class="d-sub-item">成本 <b>' + esc(s.cost) + '</b></span>' +
+              '<span class="d-sub-group"><span class="d-dot">•</span><span class="d-sub-item">均價 <b>' + esc(s.avgPrice) + '</b></span></span>' +
+              '<span class="d-sub-group"><span class="d-dot">•</span><span class="d-sub-item">成本 <b>' + esc(s.cost) + '</b></span></span>' +
               buyDateHtml +
             '</div>' +
             '<div class="d-sub-rt">' +
@@ -7433,9 +7438,9 @@ function buildMobileAppHtml(data, standalone) {
           var eDiff = closeNum - entryNum;
           var eDiffPct = (eDiff / entryNum) * 100;
           var eDiffTxt = (eDiff > 0 ? "+" : "") + eDiff.toFixed(2) + " (" + (eDiffPct > 0 ? "+" : "") + eDiffPct.toFixed(2) + "%)";
-          entryDiffHtml = '<span class="d-dot">•</span><span class="d-sub-item">距預計進場價 <b class="' + colorClass(eDiff > 0, eDiff < 0) + '">' + esc(eDiffTxt) + '</b></span>';
+          entryDiffHtml = '<span class="d-sub-group"><span class="d-dot">•</span><span class="d-sub-item">距預計進場價 <b class="' + colorClass(eDiff > 0, eDiff < 0) + '">' + esc(eDiffTxt) + '</b></span></span>';
         } else {
-          entryDiffHtml = '<span class="d-dot">•</span><span class="d-sub-item">距預計進場價 <b>不可用</b></span>';
+          entryDiffHtml = '<span class="d-sub-group"><span class="d-dot">•</span><span class="d-sub-item">距預計進場價 <b>不可用</b></span></span>';
         }
         var diagSummary = buildHoldingDiagHtml_(dg, "watch_" + w.code);
         var extraMeta = [];
@@ -7457,7 +7462,7 @@ function buildMobileAppHtml(data, standalone) {
             '<div class="d-sub-left">' +
               '<span class="d-sub-item">預計進場價 <b>' + esc(entryTxt) + '</b></span>' +
               entryDiffHtml +
-              (w.addedDate ? '<span class="d-dot">•</span><span class="d-sub-item">加入 ' + esc(w.addedDate) + '</span>' : '') +
+              (w.addedDate ? '<span class="d-sub-group"><span class="d-dot">•</span><span class="d-sub-item">加入 ' + esc(w.addedDate) + '</span></span>' : '') +
             '</div>' +
           '</div>' +
           (w.reason ? '<div style="font-size:11px;color:#cbd5e1;margin-top:3px">📌 理由：' + esc(w.reason) + (w.note ? '（' + esc(w.note) + '）' : '') + '</div>' : '') +
