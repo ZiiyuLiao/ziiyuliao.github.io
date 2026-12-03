@@ -1,8 +1,8 @@
 // ==========================================
 // 全域設定區
 // ==========================================
-var APP_VERSION = "2026.12.03-4";
-var APP_FRONTEND_HASH = "0f584db5cb4fc9b0";
+var APP_VERSION = "2026.12.03-5";
+var APP_FRONTEND_HASH = "1c2f8a848929f39d";
 
 var CONFIG = {
   LIST_SHEET_NAME: "list",          // 自選股清單分頁名稱
@@ -56,7 +56,9 @@ var CONFIG = {
     BREAK_MA_DAYS: 3,        // 破線確認：收盤 < MA20 連續 3 個交易日（含當日）
     MAX_VOL_LOOKBACK: 20,    // 最大量回溯：近 20 個交易日（不含當日）
     PIVOT_BARS: 3,           // 波段高低點：左右各 3 根確認（最新 3 根內不判定）
-    STAND_VOL_MULT: 1.3      // 立勢量能門檻：當日量 >= 1.3 * MAV5
+    STAND_VOL_MULT: 1.3,     // 立勢量能門檻：當日量 >= 1.3 * MAV5
+    DIV_MAX_AGE_DAYS: 5,     // s22 有效背離確認後時效上限（交易日）
+    DIV_MAX_ATR_DIST: 2      // s22 有效背離距波段點上限（ATR 倍數）
   }
 };
 
@@ -7301,6 +7303,40 @@ function buildMobileAppHtml(data, standalone) {
       if (dg.rsText && dg.rsText.indexOf("★") !== -1) {
         badges.push('<span class="chip text-up" style="color:#ef4444;border-color:rgba(239,68,68,0.4)">★ 強於大盤</span>');
       }
+      var isStaleRow = dg.barSource === "資料未更新" || dg.barSource === "資料過期" || (dg.updatedAt && String(dg.updatedAt).indexOf("資料過期") !== -1);
+      var divDetailLines = [];
+      if (!isStaleRow && Array.isArray(dg.divergenceActive) && dg.divergenceActive.length > 0) {
+        dg.divergenceActive.forEach(function(dv) {
+          if (!dv || typeof dv !== "object" || (dv.side !== "底" && dv.side !== "頂")) return;
+          if (!Array.isArray(dv.reasons) || !dv.reasons.length) return;
+          var rParts = [];
+          for (var ri = 0; ri < dv.reasons.length; ri++) {
+            var rItem = dv.reasons[ri];
+            if (rItem !== "KD" && rItem !== "OSC") return;
+            if (rParts.indexOf(rItem) === -1) rParts.push(rItem);
+          }
+          if (!rParts.length) return;
+          var orderedR = [];
+          if (rParts.indexOf("KD") !== -1) orderedR.push("KD");
+          if (rParts.indexOf("OSC") !== -1) orderedR.push("OSC");
+          var pPriceN = Number(dv.pivotPrice);
+          var ageN = Number(dv.ageDays);
+          var atrDistN = Number(dv.atrDist);
+          if (!isFinite(pPriceN) || pPriceN <= 0 || !isFinite(ageN) || ageN < 0 || !isFinite(atrDistN) || atrDistN < 0) return;
+          var isDbl = Boolean(dv.double) || (orderedR.indexOf("KD") !== -1 && orderedR.indexOf("OSC") !== -1);
+          var divTypeLabel = dv.side + "背離 " + (isDbl ? "KD+OSC 雙重" : orderedR.join("+"));
+          badges.push('<span class="chip" style="color:#94a3b8;border-color:rgba(148,163,184,0.35)">' + esc("參考｜" + divTypeLabel) + '</span>');
+          var rawPDate = String(dv.pivotDate || "");
+          var mPDate = rawPDate.match(/^\\d{4}[\\/\\-](\\d{2})[\\/\\-](\\d{2})$/);
+          var shortPDate = mPDate ? (mPDate[1] + "/" + mPDate[2]) : rawPDate;
+          var pivotLabel = dv.side === "底" ? "波段低" : "波段高";
+          var detailStr = divTypeLabel + "｜" + pivotLabel + " " + shortPDate + " " + pPriceN.toFixed(2) + "｜確認後第 " + Math.round(ageN) + " 日｜距波段點 " + atrDistN.toFixed(2) + " ATR";
+          divDetailLines.push('<div>📐 背離（參考）：' + esc(detailStr) + '</div>');
+        });
+        if (divDetailLines.length > 0) {
+          divDetailLines.push('<div>回測期間看不出穩定預測力，不列入立破分級</div>');
+        }
+      }
       if (dg.defensePriceText && dg.defensePriceText !== "-") {
         badges.push('<span class="d-sub-item">防守 <b>' + esc(dg.defensePriceText) + '</b>（距 <b>' + esc(dg.defenseDistText || "-") + '</b>）</span>');
       }
@@ -7310,7 +7346,6 @@ function buildMobileAppHtml(data, standalone) {
       if (ndSummary) {
         badges.push('<span class="d-sub-item d-nextday-main"><b>' + esc(ndSummary) + '</b></span>');
       }
-      var isStaleRow = dg.barSource === "資料未更新" || dg.barSource === "資料過期" || (dg.updatedAt && String(dg.updatedAt).indexOf("資料過期") !== -1);
       if (dg.barSource === "盤中報價補值" && !isStaleRow) {
         badges.push('<span class="d-sub-item" style="color:#60a5fa">📌 盤中報價補值</span>');
       } else if (isStaleRow) {
@@ -7322,11 +7357,14 @@ function buildMobileAppHtml(data, standalone) {
         (isExp ? "▾ 收合細項" : "▸ 展開細項") + '</button>'
       );
 
-      // U2 & U3 & 2-7：成立原因、RS 5日/20日完整數字、明日關鍵價細項皆放進同一個摺疊區
+      // U2 & U3 & 2-7：成立原因、RS 5日/20日完整數字、有效背離參考細項、明日關鍵價細項皆放進同一個摺疊區
       var rsDetailTxt = (dg.rsText && dg.rsText !== "-") ? dg.rsText : "不可用";
       var detailLines = [];
       detailLines.push('<div>📌 成立原因：' + esc(dg.signalReasons || "無特殊訊號") + '</div>');
       detailLines.push('<div>📊 相對強弱 RS：' + esc(rsDetailTxt) + '</div>');
+      if (divDetailLines.length > 0) {
+        divDetailLines.forEach(function(dl) { detailLines.push(dl); });
+      }
       if (nd) {
         detailLines.push('<div style="margin-top:3px;color:#cbd5e1;font-weight:600">🎯 明日關鍵價（' + esc(nd.conditionNote || "條件價格，假設明日收盤之觸發條件，非預測") + '）</div>');
         if (nd.nearestExit && nd.nearestExit.text) {
@@ -7403,7 +7441,7 @@ function buildMobileAppHtml(data, standalone) {
         var extraMeta = [];
         if (dg && dg.maAlignment) extraMeta.push("均線 " + dg.maAlignment);
         if (dg && dg.pvPatterns && dg.pvPatterns !== "-") extraMeta.push("型態 " + dg.pvPatterns);
-        if (dg && dg.divergence && dg.divergence !== "-") extraMeta.push(dg.divergence);
+        if (dg && dg.divergence && String(dg.divergence).indexOf("KD高檔鈍化") !== -1) extraMeta.push("KD高檔鈍化(強勢)");
         html += '<div class="dense-stock-card">' +
           '<div class="d-row-main">' +
             '<div class="d-info-left">' +
@@ -9887,7 +9925,8 @@ var DIAGNOSIS_HEADERS = [
   "MAV5", "MAV20", "量比(5日/20日)", "近20日最大量K(日/高/低)", "價量型態",
   "KD(K/D)", "MACD(DIF/MACD/OSC)", "ATR14", "波段高點(日/價)", "波段低點(日/價)", "背離/鈍化",
   "RS(5日/20日/強弱)", "三立狀態", "三破狀態", "立破原因", "防守價(來源)", "距防守價%(ATR倍)", "更新時間", "K棒來源",
-  "明日破線價", "明日立線價", "明日破量低價", "明日破前低價", "明日立勢價", "明日立勢量(張)", "明日震盪區間(±ATR)", "明日最近出場/入場彙總", "明日關鍵價JSON"
+  "明日破線價", "明日立線價", "明日破量低價", "明日破前低價", "明日立勢價", "明日立勢量(張)", "明日震盪區間(±ATR)", "明日最近出場/入場彙總", "明日關鍵價JSON",
+  "有效背離(參考)"
 ];
 
 var BACKTEST_SHEET_NAME = "訊號回測";
@@ -11449,6 +11488,121 @@ function computeDivergence_(bars, pivots, kdInfo, macdInfo) {
 }
 
 /**
+ * s22 純函式：判斷有效背離（確認後 5 個交易日內、距波段點不到 2 倍 ATR、未跌破/漲破波段點）
+ * @param {Array<Array>} bars - OHLCV 陣列
+ * @param {Object} pivots - findPivots_ 輸出
+ * @param {Object} div - computeDivergence_ 輸出
+ * @param {Object} atrInfo - computeATR_ 輸出（含 atr 數值）
+ * @param {Object} [cfg] - CONFIG.SIGNAL 設定
+ */
+function computeDivergenceStatus_(bars, pivots, div, atrInfo, cfg) {
+  var out = { items: [], inactive: [] };
+  if (!Array.isArray(bars) || !bars.length) return out;
+  var mergedCfg = Object.assign({
+    KEY_MA: 20,
+    WARN_MA: 10,
+    BREAK_MA_DAYS: 3,
+    MAX_VOL_LOOKBACK: 20,
+    PIVOT_BARS: 3,
+    STAND_VOL_MULT: 1.3,
+    DIV_MAX_AGE_DAYS: 5,
+    DIV_MAX_ATR_DIST: 2
+  }, CONFIG.SIGNAL || {}, cfg || {});
+
+  var pBars = (typeof mergedCfg.PIVOT_BARS === "number" && isFinite(mergedCfg.PIVOT_BARS) && mergedCfg.PIVOT_BARS >= 0)
+    ? Math.floor(mergedCfg.PIVOT_BARS)
+    : 3;
+  var maxAgeDays = (typeof mergedCfg.DIV_MAX_AGE_DAYS === "number" && isFinite(mergedCfg.DIV_MAX_AGE_DAYS))
+    ? mergedCfg.DIV_MAX_AGE_DAYS
+    : 5;
+  var maxAtrDist = (typeof mergedCfg.DIV_MAX_ATR_DIST === "number" && isFinite(mergedCfg.DIV_MAX_ATR_DIST))
+    ? mergedCfg.DIV_MAX_ATR_DIST
+    : 2;
+
+  var pv = pivots || findPivots_(bars, pBars, pBars);
+  var dv = div || computeDivergence_(bars, pv);
+  if (!dv || (!dv.bottomDivergence && !dv.topDivergence)) return out;
+
+  var n = bars.length;
+  var lastBar = bars[n - 1];
+  var close = Array.isArray(lastBar) ? Number(lastBar[4]) : NaN;
+  var rawAtr = (atrInfo && typeof atrInfo === "object") ? atrInfo.atr : (typeof atrInfo === "number" ? atrInfo : null);
+  var atrVal = (rawAtr === null || rawAtr === undefined || rawAtr === "" || typeof rawAtr === "boolean") ? NaN : Number(rawAtr);
+  var hasValidAtr = isFinite(atrVal) && atrVal > 0;
+
+  var normalizeReasons = function(rawList) {
+    var rOut = [];
+    (Array.isArray(rawList) ? rawList : []).forEach(function(r) {
+      var s = String(r || "").toUpperCase();
+      if (s.indexOf("KD") !== -1 && rOut.indexOf("KD") === -1) rOut.push("KD");
+      if (s.indexOf("OSC") !== -1 && rOut.indexOf("OSC") === -1) rOut.push("OSC");
+    });
+    return rOut;
+  };
+
+  var evaluateSide = function(side, pivotObj, rawReasonList) {
+    if (!hasValidAtr) {
+      out.inactive.push({ side: side, reason: "no_atr" });
+      return;
+    }
+    if (!pivotObj || typeof pivotObj !== "object" || !isFinite(Number(pivotObj.idx))) {
+      out.inactive.push({ side: side, reason: "stale" });
+      return;
+    }
+    var pivotIdx = Math.floor(Number(pivotObj.idx));
+    var confirmIdx = pivotIdx + pBars;
+    var ageDays = (n - 1) - confirmIdx;
+    if (!isFinite(ageDays) || ageDays < 0 || ageDays > maxAgeDays) {
+      out.inactive.push({ side: side, reason: "stale" });
+      return;
+    }
+    var pivotPrice = side === "底" ? Number(pivotObj.low) : Number(pivotObj.high);
+    if (!isFinite(close) || !isFinite(pivotPrice) || pivotPrice <= 0) {
+      out.inactive.push({ side: side, reason: "broken" });
+      return;
+    }
+    var rawDist = side === "底"
+      ? ((close - pivotPrice) / atrVal)
+      : ((pivotPrice - close) / atrVal);
+    if (!isFinite(rawDist) || rawDist < 0) {
+      out.inactive.push({ side: side, reason: "broken" });
+      return;
+    }
+    if (rawDist >= maxAtrDist) {
+      out.inactive.push({ side: side, reason: "far" });
+      return;
+    }
+    var flooredAtrDist = Math.floor(rawDist * 100 + 1e-6) / 100;
+    if (flooredAtrDist >= maxAtrDist) {
+      flooredAtrDist = Math.round((maxAtrDist - 0.01) * 100) / 100;
+    }
+    var reasons = normalizeReasons(rawReasonList);
+    if (!reasons.length) return;
+    var isDouble = reasons.indexOf("KD") !== -1 && reasons.indexOf("OSC") !== -1;
+    var pivotDate = String(pivotObj.date || (bars[pivotIdx] && bars[pivotIdx][0]) || "");
+    var confirmDate = (bars[confirmIdx] && bars[confirmIdx][0] !== undefined) ? String(bars[confirmIdx][0]) : "";
+    out.items.push({
+      side: side,
+      reasons: reasons,
+      double: isDouble,
+      pivotDate: pivotDate,
+      pivotPrice: pivotPrice,
+      confirmDate: confirmDate,
+      ageDays: ageDays,
+      atrDist: flooredAtrDist
+    });
+  };
+
+  if (dv.bottomDivergence) {
+    evaluateSide("底", pv ? pv.lastLow : null, dv.bottomReasons);
+  }
+  if (dv.topDivergence) {
+    evaluateSide("頂", pv ? pv.lastHigh : null, dv.topReasons);
+  }
+  return out;
+}
+
+/**
  * 2-3 & s12b #5 純函式：相對強弱 RS (5 日與 20 日報酬差百分點，依交易日期對齊起點；任一方缺少該起點日期就標示「不可用」)
  */
 function computeRS_(stockBars, benchBars) {
@@ -11548,6 +11702,8 @@ function computeThreeBreakStand_(bars, signalCfg, precomputed) {
     MAX_VOL_LOOKBACK: 20,
     PIVOT_BARS: 3,
     STAND_VOL_MULT: 1.3,
+    DIV_MAX_AGE_DAYS: 5,
+    DIV_MAX_ATR_DIST: 2,
     mode: "A" // "A" = 結構口徑 (預設), "B" = K棒三日轉折口徑
   }, CONFIG.SIGNAL || {}, signalCfg || {});
 
@@ -11838,7 +11994,9 @@ function computeNextDayLevels_(bars, diag, opts) {
     BREAK_MA_DAYS: 3,
     MAX_VOL_LOOKBACK: 20,
     PIVOT_BARS: 3,
-    STAND_VOL_MULT: 1.3
+    STAND_VOL_MULT: 1.3,
+    DIV_MAX_AGE_DAYS: 5,
+    DIV_MAX_ATR_DIST: 2
   }, CONFIG.SIGNAL || {}, opts.signalCfg || {});
 
   var code = String(opts.code !== undefined ? opts.code : (diag.code || "")).trim();
@@ -12367,6 +12525,7 @@ function computeStockDiagnosis_(code, meta, bars, benchBars, signalCfg) {
   var atr = computeATR_(bars, 14);
   var pivots = findPivots_(bars, signalCfg && signalCfg.PIVOT_BARS, signalCfg && signalCfg.PIVOT_BARS);
   var div = computeDivergence_(bars, pivots, kd, macd);
+  var divStatus = computeDivergenceStatus_(bars, pivots, div, atr, signalCfg);
   var rs = computeRS_(bars, benchBars);
   var sig = computeThreeBreakStand_(bars, signalCfg, { ma: ma, vol: vol, pivots: pivots, atr: atr });
   var nextDay = computeNextDayLevels_(bars, { code: code, ma: ma, vol: vol, pivots: pivots, atr: atr, signal: sig }, {
@@ -12415,6 +12574,8 @@ function computeStockDiagnosis_(code, meta, bars, benchBars, signalCfg) {
     atr: atr,
     pivots: pivots,
     divergence: div,
+    divergenceStatus: divStatus,
+    divergenceActive: (divStatus && Array.isArray(divStatus.items)) ? divStatus.items : [],
     rs: rs,
     signal: sig,
     nextDay: nextDay,
@@ -12655,7 +12816,104 @@ function normalizeDiagnosisStampCell_(val) {
 }
 
 /**
- * 2-5 將診斷結果轉為「技術體檢」工作表列（全部文字經 intelStr_ 防護公式注入；資料日加單引號前綴避免被自動轉成 Date；明日關鍵價JSON 經結構化精簡與往返解析驗證）
+ * s22 & s22b 純函式：逐筆驗證與正規化有效背離項目
+ * - side 只能是 "底" 或 "頂"
+ * - reasons 只能是 ["KD", "OSC"] 的非空子集
+ * - pivotPrice 必須是 > 0 的有限數字
+ * - ageDays 必須是 0 <= ageDays <= DIV_MAX_AGE_DAYS 的整數
+ * - atrDist 必須是 0 <= atrDist < DIV_MAX_ATR_DIST 的有限數字（上限由 CONFIG.SIGNAL 讀取）
+ */
+function sanitizeDivergenceActiveItems_(rawArr) {
+  if (!Array.isArray(rawArr) || !rawArr.length) return [];
+  var sigCfg = (typeof CONFIG !== "undefined" && CONFIG && CONFIG.SIGNAL) ? CONFIG.SIGNAL : {};
+  var maxAgeDays = (typeof sigCfg.DIV_MAX_AGE_DAYS === "number" && isFinite(sigCfg.DIV_MAX_AGE_DAYS))
+    ? sigCfg.DIV_MAX_AGE_DAYS
+    : 5;
+  var maxAtrDist = (typeof sigCfg.DIV_MAX_ATR_DIST === "number" && isFinite(sigCfg.DIV_MAX_ATR_DIST))
+    ? sigCfg.DIV_MAX_ATR_DIST
+    : 2;
+  var out = [];
+  rawArr.forEach(function(el) {
+    if (!el || typeof el !== "object" || Array.isArray(el)) return;
+    if (el.side !== "底" && el.side !== "頂") return;
+    if (!Array.isArray(el.reasons) || !el.reasons.length || el.reasons.length > 2) return;
+    var validReasons = [];
+    for (var i = 0; i < el.reasons.length; i++) {
+      var r = el.reasons[i];
+      if (r !== "KD" && r !== "OSC") return;
+      if (validReasons.indexOf(r) === -1) validReasons.push(r);
+    }
+    if (!validReasons.length) return;
+    var orderedReasons = [];
+    if (validReasons.indexOf("KD") !== -1) orderedReasons.push("KD");
+    if (validReasons.indexOf("OSC") !== -1) orderedReasons.push("OSC");
+
+    var pPrice = el.pivotPrice;
+    var aDays = el.ageDays;
+    var aDistRaw = el.atrDist;
+    if (typeof pPrice !== "number" || !isFinite(pPrice) || pPrice <= 0) return;
+    if (typeof aDays !== "number" || !isFinite(aDays) || !Number.isInteger(aDays) || aDays < 0 || aDays > maxAgeDays) return;
+    if (typeof aDistRaw !== "number" || !isFinite(aDistRaw)) return;
+    var aDistNorm = Math.round(aDistRaw * 100) / 100;
+    if (aDistNorm < 0 || aDistNorm >= maxAtrDist) return;
+
+    var pDate = typeof el.pivotDate === "string" ? el.pivotDate.trim().slice(0, 20) : "";
+    var cDate = typeof el.confirmDate === "string" ? el.confirmDate.trim().slice(0, 20) : "";
+    var isDbl = orderedReasons.indexOf("KD") !== -1 && orderedReasons.indexOf("OSC") !== -1;
+
+    out.push({
+      side: el.side,
+      reasons: orderedReasons,
+      double: isDbl,
+      pivotDate: pDate,
+      pivotPrice: Number(pPrice.toFixed(2)),
+      confirmDate: cDate,
+      ageDays: aDays,
+      atrDist: aDistNorm
+    });
+  });
+  return out;
+}
+
+/**
+ * s22 純函式：將有效背離 items 序列化為「技術體檢」第 46 欄精簡 JSON 陣列（上限 600 字元，經 intelStr_ 防護，無有效背離則回傳空字串）
+ */
+function serializeDivergenceActiveForSheet_(items, maxLen) {
+  var valid = sanitizeDivergenceActiveItems_(items);
+  if (!valid.length) return "";
+  var limit = (typeof maxLen === "number" && maxLen > 0) ? maxLen : 600;
+  var working = valid.slice();
+  while (working.length > 0) {
+    var jsonStr = JSON.stringify(working);
+    var safeStr = intelStr_(jsonStr, limit);
+    if (jsonStr.length <= limit && safeStr === jsonStr) {
+      try {
+        var parsed = JSON.parse(safeStr);
+        if (Array.isArray(parsed)) return safeStr;
+      } catch (eP) {}
+    }
+    working.pop();
+  }
+  return "";
+}
+
+/**
+ * s22 純函式：由「技術體檢」第 46 欄讀取並逐筆驗證 divergenceActive（舊列缺欄或 JSON 損壞時回傳 []）
+ */
+function parseDivergenceActiveFromSheet_(rawVal) {
+  if (rawVal === null || rawVal === undefined || rawVal === "" || rawVal === "-") return [];
+  var s = String(rawVal).replace(/^'/, "").trim();
+  if (!s || s === "-") return [];
+  try {
+    var parsed = JSON.parse(s);
+    return sanitizeDivergenceActiveItems_(parsed);
+  } catch (e) {
+    return [];
+  }
+}
+
+/**
+ * 2-5 將診斷結果轉為「技術體檢」工作表列（全部文字經 intelStr_ 防護公式注入；資料日加單引號前綴避免被自動轉成 Date；明日關鍵價JSON 經結構化精簡與往返解析驗證；第 46 欄為有效背離 JSON）
  */
 function diagnosisToSheetRow_(d, updatedAt) {
   var f2 = function(v) { return (v === null || v === undefined || isNaN(v)) ? "" : Number(Number(v).toFixed(2)); };
@@ -12664,6 +12922,11 @@ function diagnosisToSheetRow_(d, updatedAt) {
   var dateCell = /^\d{4}\/\d{2}\/\d{2}$/.test(normDate) ? ("'" + normDate) : intelStr_(normDate, 16);
   var qSrcForRow = (d.barSource === "盤中報價補值") ? String(d.quoteSource || "list分頁") : String(d.quoteSource || "");
   var ndJson = d.nextDay ? serializeNextDayForSheet_(d.nextDay, 4000, qSrcForRow) : "";
+  var isStaleDiag = d.barSource === "資料未更新" || d.barSource === "資料過期" || (updatedAt && String(updatedAt).indexOf("資料過期") !== -1);
+  var rawDivItems = (!isStaleDiag && d.divergenceStatus && Array.isArray(d.divergenceStatus.items))
+    ? d.divergenceStatus.items
+    : (!isStaleDiag && Array.isArray(d.divergenceActive) ? d.divergenceActive : []);
+  var divActiveJson = rawDivItems.length ? serializeDivergenceActiveForSheet_(rawDivItems, 600) : "";
   return [
     codeCell,
     intelStr_(d.name, 40),
@@ -12709,7 +12972,8 @@ function diagnosisToSheetRow_(d, updatedAt) {
     intelStr_(d.nextStandVolText || "不可用", 60),
     intelStr_(d.nextAtrRangeText || "不可用", 60),
     intelStr_(d.nextSummaryText || "-", 120),
-    ndJson
+    ndJson,
+    divActiveJson
   ];
 }
 
@@ -12837,6 +13101,8 @@ function readDiagnosisForApi_(ss, holdingsStocks, watchlistItems) {
     } else if (bSrc !== "資料未更新" && bSrc !== "資料過期" && parsedNextDay && typeof parsedNextDay.quoteSource === "string" && parsedNextDay.quoteSource) {
       qSrc = parsedNextDay.quoteSource;
     }
+    var isStaleApiRow = bSrc === "資料未更新" || bSrc === "資料過期" || (stamp && String(stamp).indexOf("資料過期") !== -1);
+    var divActive = isStaleApiRow ? [] : parseDivergenceActiveFromSheet_(unq(r[45]));
     byCode[c] = {
       code: c,
       name: unq(r[1]),
@@ -12866,6 +13132,7 @@ function readDiagnosisForApi_(ss, holdingsStocks, watchlistItems) {
       pivotHigh: unq(r[25]),
       pivotLow: unq(r[26]),
       divergence: unq(r[27]),
+      divergenceActive: divActive,
       rsText: unq(r[28]),
       standStatus: unq(r[29]),
       breakStatus: unq(r[30]),
@@ -13693,10 +13960,12 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
             if (isFreshToday) {
               rowForSheet = diagnosisToSheetRow_(d, stamp);
             } else {
-              // s12b #6：舊資料列要標示過期，不得算進當日成功 (freshCount)
+              // s12b #6 & s22：舊資料列要標示過期，不得算進當日成功 (freshCount)，且有效背離(參考)欄寫空字串
               var staleStamp = "資料過期（原資料日 " + (d.date || "未知") + "）";
               d.barSource = "資料未更新";
               d.quoteSource = "";
+              d.divergenceStatus = { items: [], inactive: [] };
+              d.divergenceActive = [];
               d.updatedAt = staleStamp;
               rowForSheet = diagnosisToSheetRow_(d, staleStamp);
             }
@@ -13723,6 +13992,7 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
           staleRow[4] = /^\d{4}\/\d{2}\/\d{2}$/.test(origDate) ? ("'" + origDate) : origDate;
           staleRow[34] = intelStr_("資料過期（原資料日 " + (origDate || "未知") + "）", 40);
           staleRow[35] = intelStr_("資料未更新", 20);
+          staleRow[45] = "";
           rowsOut.push(staleRow);
           stalePreservedCodes.push(t.code);
           staleCount++;
@@ -13744,6 +14014,8 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
             placeholderRow[30] = "無";
             placeholderRow[34] = intelStr_("資料過期（尚無歷史日K）", 40);
             placeholderRow[35] = "資料未更新";
+            placeholderRow[44] = "";
+            placeholderRow[45] = "";
             pendingUnupdatedRows.push(placeholderRow);
           }
         }

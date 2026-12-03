@@ -1874,10 +1874,10 @@ test("s12b F-DIAG 第 2 輪修正 (D-a, D-b, 1~8)：大盤不補值、嚴格時�
 test("s13b 2-7 修正：既有工作表尾端補欄位標題、JSON 不截斷往返驗證、缺量立勢不可用、漲跌停雙側檢查、同價多條件/回復/無波段點/MA20未滿3日/U5舊索引0~4", () => {
   const { ctx } = loadBackend();
   const fullDiagHeaders = Array.from(ctx.DIAGNOSIS_HEADERS);
-  assert.equal(fullDiagHeaders.length, 45);
+  assert.equal(fullDiagHeaders.length, 46);
 
   // =========================================================================
-  // 1. 既有工作表補欄位標題（阻擋）：35 欄、36 欄、已升級 45 欄、重複執行、舊欄與舊資料不變
+  // 1. 既有工作表補欄位標題（阻擋）：35 欄、36 欄、45 欄、已升級 46 欄、重複執行、舊欄與舊資料不變
   //    同時檢查 setupRawNewsSheet、setupThemeMappingSheet、setupWatchlistSheet
   // =========================================================================
   const headers35 = fullDiagHeaders.slice(0, 35);
@@ -1895,18 +1895,18 @@ test("s13b 2-7 修正：既有工作表尾端補欄位標題、JSON 不截斷往
   });
   const ss35 = ctxUpg35.SpreadsheetApp.getActiveSpreadsheet();
 
-  // (1a) 既有 35 欄技術體檢表升級至 45 欄
+  // (1a) 既有 35 欄技術體檢表升級至 46 欄
   assert.equal(sheets35["技術體檢"].getMaxColumns(), 35);
   ctxUpg35.alertGetSheet_(ss35, "技術體檢", ctxUpg35.DIAGNOSIS_HEADERS);
-  assert.equal(sheets35["技術體檢"].getMaxColumns(), 45, "既有 35 欄表應自動擴充欄數至 45 欄");
-  assert.deepEqual(sheets35["技術體檢"]._data[0], fullDiagHeaders, "尾端缺少的 K棒來源 與 9 個明日欄位應完整補齊");
+  assert.equal(sheets35["技術體檢"].getMaxColumns(), 46, "既有 35 欄表應自動擴充欄數至 46 欄");
+  assert.deepEqual(sheets35["技術體檢"]._data[0], fullDiagHeaders, "尾端缺少的 K棒來源、9 個明日欄位與有效背離(參考)應完整補齊");
   assert.deepEqual(
     sheets35["技術體檢"]._data[1].slice(0, 35),
     sampleData35,
     "第 2 列舊資料與前 35 欄位置完全不可更動"
   );
 
-  // (1b) 既有 36 欄技術體檢表升級至 45 欄，且重複執行不變
+  // (1b) 既有 36 欄技術體檢表升級至 46 欄，且重複執行不變
   const { ctx: ctxUpg36, sheetMap: sheets36 } = loadBackend({
     sheets: {
       技術體檢: [headers36, sampleData36.slice()],
@@ -1915,14 +1915,14 @@ test("s13b 2-7 修正：既有工作表尾端補欄位標題、JSON 不截斷往
   const ss36 = ctxUpg36.SpreadsheetApp.getActiveSpreadsheet();
   assert.equal(sheets36["技術體檢"].getMaxColumns(), 36);
   ctxUpg36.alertGetSheet_(ss36, "技術體檢", ctxUpg36.DIAGNOSIS_HEADERS);
-  assert.equal(sheets36["技術體檢"].getMaxColumns(), 45, "既有 36 欄表應自動擴充欄數至 45 欄");
-  assert.deepEqual(sheets36["技術體檢"]._data[0], fullDiagHeaders, "尾端 9 個明日欄位標題應完整補齊");
+  assert.equal(sheets36["技術體檢"].getMaxColumns(), 46, "既有 36 欄表應自動擴充欄數至 46 欄");
+  assert.deepEqual(sheets36["技術體檢"]._data[0], fullDiagHeaders, "尾端欄位標題應完整補齊");
   assert.deepEqual(sheets36["技術體檢"]._data[1].slice(0, 36), sampleData36, "既有 36 欄舊資料保持不變");
 
-  // (1c) 已升級 45 欄的表重複執行為冪等 no-op
+  // (1c) 已升級 46 欄的表重複執行為冪等 no-op
   ctxUpg36.alertGetSheet_(ss36, "技術體檢", ctxUpg36.DIAGNOSIS_HEADERS);
   ctxUpg36.alertGetSheet_(ss36, "技術體檢", ctxUpg36.DIAGNOSIS_HEADERS);
-  assert.equal(sheets36["技術體檢"].getMaxColumns(), 45);
+  assert.equal(sheets36["技術體檢"].getMaxColumns(), 46);
   assert.deepEqual(sheets36["技術體檢"]._data[0], fullDiagHeaders);
   assert.deepEqual(sheets36["技術體檢"]._data[1].slice(0, 36), sampleData36);
 
@@ -3800,5 +3800,792 @@ test("s21b 修正：NowDate 嚴格 ISO 與台北完整日期核對、單檔 try/
       "未知",
       "第 45 欄 JSON 為空字串時，讀回不得誤標為 list分頁，應標示為『未知』"
     );
+  }
+});
+
+test("s22 有效背離顯示規則、技術體檢第 46 欄與 API、持股/觀察卡灰色參考標籤與不影響 Telegram/三立三破（涵蓋 1~9 項）", () => {
+  const { ctx } = loadBackend();
+
+  // 建立 25 根基礎 K 棒 (index 0..24 => n = 25, n-1 = 24, P = 3)
+  const makeBars = (lastClose) => {
+    const arr = [];
+    for (let i = 0; i < 25; i++) {
+      const d = `2026/11/${String(i + 1).padStart(2, "0")}`;
+      arr.push([d, 150, 152, 148, i === 24 ? lastClose : 150, 1000]);
+    }
+    return arr;
+  };
+
+  // =========================================================================
+  // 1. 時效邊界：ageDays 為 0（今天剛確認）、5 有效；6 無效（stale）
+  //    n=25 => n-1=24, P=3：
+  //    - idx=21 => confirmIdx=24 => ageDays = 24 - 24 = 0 (今天剛確認)
+  //    - idx=16 => confirmIdx=19 => ageDays = 24 - 19 = 5 (有效上限)
+  //    - idx=15 => confirmIdx=18 => ageDays = 24 - 18 = 6 (超過時效 -> stale)
+  // =========================================================================
+  {
+    const bars = makeBars(148);
+    const divBot = {
+      bottomDivergence: true,
+      bottomReasons: ["KD底背離"],
+      topDivergence: false,
+      topReasons: [],
+    };
+    const atr5 = { atr: 5 };
+
+    // ageDays = 0 (剛確認：idx=21, confirmDate=bars[24][0]="2026/11/25")
+    const stAge0 = ctx.computeDivergenceStatus_(
+      bars,
+      { lastLow: { idx: 21, date: "2026/11/22", low: 145.5 }, lastHigh: null },
+      divBot,
+      atr5,
+      ctx.CONFIG.SIGNAL
+    );
+    assert.equal(stAge0.items.length, 1, "ageDays=0 (今天剛確認) 應為有效");
+    assert.equal(stAge0.items[0].ageDays, 0);
+    assert.equal(stAge0.items[0].confirmDate, "2026/11/25");
+    assert.equal(stAge0.items[0].atrDist, 0.5); // (148 - 145.5) / 5 = 0.50
+    assert.equal(stAge0.inactive.length, 0);
+
+    // ageDays = 5 (idx=16, confirmIdx=19 => confirmDate="2026/11/20")
+    const stAge5 = ctx.computeDivergenceStatus_(
+      bars,
+      { lastLow: { idx: 16, date: "2026/11/17", low: 145.5 }, lastHigh: null },
+      divBot,
+      atr5,
+      ctx.CONFIG.SIGNAL
+    );
+    assert.equal(stAge5.items.length, 1, "ageDays=5 應為有效");
+    assert.equal(stAge5.items[0].ageDays, 5);
+    assert.equal(stAge5.items[0].confirmDate, "2026/11/20");
+    assert.equal(stAge5.inactive.length, 0);
+
+    // ageDays = 6 (idx=15, confirmIdx=18 => 24 - 18 = 6 > 5)
+    const stAge6 = ctx.computeDivergenceStatus_(
+      bars,
+      { lastLow: { idx: 15, date: "2026/11/16", low: 145.5 }, lastHigh: null },
+      divBot,
+      atr5,
+      ctx.CONFIG.SIGNAL
+    );
+    assert.equal(stAge6.items.length, 0, "ageDays=6 應超過時效無效");
+    assert.deepEqual(Array.from(stAge6.inactive).map((x) => ({ side: x.side, reason: x.reason })), [
+      { side: "底", reason: "stale" },
+    ]);
+  }
+
+  // =========================================================================
+  // 2. 距離邊界：atrDist 1.99 有效、2.00 無效 (far)、broken (< 0)；底背離與頂背離對稱各一組
+  // =========================================================================
+  {
+    const atr10 = { atr: 10 };
+    const divBot = { bottomDivergence: true, bottomReasons: ["KD底背離"], topDivergence: false, topReasons: [] };
+    const divTop = { bottomDivergence: false, bottomReasons: [], topDivergence: true, topReasons: ["OSC頂背離"] };
+    const pvLow100 = { lastLow: { idx: 19, date: "2026/11/20", low: 100 }, lastHigh: null };
+    const pvHigh200 = { lastLow: null, lastHigh: { idx: 19, date: "2026/11/20", high: 200 } };
+
+    // 底背離：atrDist = (119.9 - 100) / 10 = 1.99 -> 有效
+    const bot199 = ctx.computeDivergenceStatus_(makeBars(119.9), pvLow100, divBot, atr10, ctx.CONFIG.SIGNAL);
+    assert.equal(bot199.items.length, 1);
+    assert.equal(bot199.items[0].atrDist, 1.99);
+
+    // 底背離：atrDist = (120.0 - 100) / 10 = 2.00 -> 無效 (far)
+    const bot200 = ctx.computeDivergenceStatus_(makeBars(120.0), pvLow100, divBot, atr10, ctx.CONFIG.SIGNAL);
+    assert.equal(bot200.items.length, 0);
+    assert.equal(bot200.inactive[0].reason, "far");
+
+    // 底背離：收盤 99.5 < 波段低點 100 -> 無效 (broken)
+    const botBroken = ctx.computeDivergenceStatus_(makeBars(99.5), pvLow100, divBot, atr10, ctx.CONFIG.SIGNAL);
+    assert.equal(botBroken.items.length, 0);
+    assert.equal(botBroken.inactive[0].reason, "broken");
+
+    // 頂背離對稱：atrDist = (200 - 180.1) / 10 = 1.99 -> 有效
+    const top199 = ctx.computeDivergenceStatus_(makeBars(180.1), pvHigh200, divTop, atr10, ctx.CONFIG.SIGNAL);
+    assert.equal(top199.items.length, 1);
+    assert.equal(top199.items[0].side, "頂");
+    assert.equal(top199.items[0].atrDist, 1.99);
+
+    // 頂背離對稱：atrDist = (200 - 180.0) / 10 = 2.00 -> 無效 (far)
+    const top200 = ctx.computeDivergenceStatus_(makeBars(180.0), pvHigh200, divTop, atr10, ctx.CONFIG.SIGNAL);
+    assert.equal(top200.items.length, 0);
+    assert.equal(top200.inactive[0].side, "頂");
+    assert.equal(top200.inactive[0].reason, "far");
+
+    // 頂背離對稱：收盤 200.5 > 波段高點 200 -> 無效 (broken)
+    const topBroken = ctx.computeDivergenceStatus_(makeBars(200.5), pvHigh200, divTop, atr10, ctx.CONFIG.SIGNAL);
+    assert.equal(topBroken.items.length, 0);
+    assert.equal(topBroken.inactive[0].side, "頂");
+    assert.equal(topBroken.inactive[0].reason, "broken");
+  }
+
+  // =========================================================================
+  // 3. ATR 為 null 或 0 -> 無效 (no_atr)
+  // =========================================================================
+  {
+    const bars = makeBars(105);
+    const pv = { lastLow: { idx: 19, date: "2026/11/20", low: 100 }, lastHigh: null };
+    const divBot = { bottomDivergence: true, bottomReasons: ["KD底背離"], topDivergence: false, topReasons: [] };
+
+    const stNullAtr = ctx.computeDivergenceStatus_(bars, pv, divBot, { atr: null }, ctx.CONFIG.SIGNAL);
+    assert.equal(stNullAtr.items.length, 0);
+    assert.equal(stNullAtr.inactive[0].reason, "no_atr");
+
+    const stZeroAtr = ctx.computeDivergenceStatus_(bars, pv, divBot, { atr: 0 }, ctx.CONFIG.SIGNAL);
+    assert.equal(stZeroAtr.items.length, 0);
+    assert.equal(stZeroAtr.inactive[0].reason, "no_atr");
+  }
+
+  // =========================================================================
+  // 4. 單項 KD、單項 OSC、雙重各一組；同時有底與頂的案例
+  // =========================================================================
+  {
+    const bars = makeBars(150);
+    const atr10 = { atr: 10 };
+    const pvBoth = {
+      lastLow: { idx: 19, date: "2026/11/20", low: 140 },   // atrDist = (150-140)/10 = 1.00
+      lastHigh: { idx: 20, date: "2026/11/21", high: 162 }, // atrDist = (162-150)/10 = 1.20
+    };
+
+    // 單項 KD
+    const stKd = ctx.computeDivergenceStatus_(
+      bars,
+      pvBoth,
+      { bottomDivergence: true, bottomReasons: ["KD底背離"], topDivergence: false, topReasons: [] },
+      atr10
+    );
+    assert.deepEqual(Array.from(stKd.items[0].reasons), ["KD"]);
+    assert.equal(stKd.items[0].double, false);
+
+    // 單項 OSC
+    const stOsc = ctx.computeDivergenceStatus_(
+      bars,
+      pvBoth,
+      { bottomDivergence: false, bottomReasons: [], topDivergence: true, topReasons: ["OSC頂背離"] },
+      atr10
+    );
+    assert.deepEqual(Array.from(stOsc.items[0].reasons), ["OSC"]);
+    assert.equal(stOsc.items[0].double, false);
+
+    // 雙重 + 同時有底與頂
+    const stBoth = ctx.computeDivergenceStatus_(
+      bars,
+      pvBoth,
+      {
+        bottomDivergence: true,
+        bottomReasons: ["KD底背離", "OSC底背離"],
+        topDivergence: true,
+        topReasons: ["OSC頂背離"],
+      },
+      atr10
+    );
+    assert.equal(stBoth.items.length, 2);
+    assert.equal(stBoth.items[0].side, "底");
+    assert.deepEqual(Array.from(stBoth.items[0].reasons), ["KD", "OSC"]);
+    assert.equal(stBoth.items[0].double, true);
+    assert.equal(stBoth.items[1].side, "頂");
+    assert.deepEqual(Array.from(stBoth.items[1].reasons), ["OSC"]);
+    assert.equal(stBoth.items[1].double, false);
+  }
+
+  // =========================================================================
+  // 5. 12/03 情境：波段低點之後大漲超過 2 倍 ATR -> items 為空
+  // =========================================================================
+  {
+    const barsRally = makeBars(185); // 波段低點 145.5，ATR=5，大漲至 185 (距離 7.9 ATR)
+    const stRally = ctx.computeDivergenceStatus_(
+      barsRally,
+      { lastLow: { idx: 19, date: "2026/11/23", low: 145.5 }, lastHigh: null },
+      { bottomDivergence: true, bottomReasons: ["KD底背離", "OSC底背離"], topDivergence: false, topReasons: [] },
+      { atr: 5 }
+    );
+    assert.equal(stRally.items.length, 0, "大漲超過 2 倍 ATR 後 items 必須為空");
+    assert.equal(stRally.inactive[0].reason, "far");
+  }
+
+  // =========================================================================
+  // 6 & 7. 工作表與 API：
+  //        - 新欄『有效背離(參考)』在第 46 欄 (index 45)，既有 45 欄工作表自動補表頭
+  //        - 資料未更新列新欄為空，API 回傳 []
+  //        - JSON 長度上限 600 有作用
+  //        - 舊列缺新欄、JSON 壞掉、不合格項目被丟掉，既有 divergence 文字不變
+  // =========================================================================
+  {
+    const fullHeaders = Array.from(ctx.DIAGNOSIS_HEADERS);
+    assert.equal(fullHeaders.length, 46);
+    assert.equal(fullHeaders[44], "明日關鍵價JSON");
+    assert.equal(fullHeaders[45], "有效背離(參考)");
+
+    // 既有 45 欄表在尾端補上第 46 欄表頭，不重排既有欄位
+    const headers45 = fullHeaders.slice(0, 45);
+    const row45 = headers45.map((_, i) => (i === 0 ? "'2330" : i === 1 ? "台積電" : i === 4 ? "'2026/12/03" : i === 27 ? "底背離(KD底背離)" : i === 34 ? "2026/12/03 15:05:00" : i === 35 ? "旺得富日K" : i === 44 ? "" : "-"));
+    const { ctx: ctxUpg45, sheetMap: smUpg45 } = loadBackend({
+      sheets: {
+        技術體檢: [headers45, row45.slice()],
+      },
+    });
+    const ssUpg45 = ctxUpg45.SpreadsheetApp.getActiveSpreadsheet();
+    ctxUpg45.alertGetSheet_(ssUpg45, "技術體檢", ctxUpg45.DIAGNOSIS_HEADERS);
+    assert.equal(smUpg45["技術體檢"].getMaxColumns(), 46);
+    assert.deepEqual(smUpg45["技術體檢"]._data[0], fullHeaders);
+    assert.deepEqual(smUpg45["技術體檢"]._data[1].slice(0, 45), row45);
+
+    // 舊列沒有第 46 欄時，API 回傳 divergenceActive = []，且既有 divergence 欄位不變
+    const apiOld45 = ctxUpg45.readDiagnosisForApi_(ssUpg45, [{ code: "2330" }], []);
+    assert.deepEqual(Array.from(apiOld45.holdings["2330"].divergenceActive), []);
+    assert.equal(apiOld45.holdings["2330"].divergence, "底背離(KD底背離)");
+
+    // JSON 長度上限 600 檢查
+    const sampleActiveItem = {
+      side: "底",
+      reasons: ["KD", "OSC"],
+      double: true,
+      pivotDate: "2026/11/28",
+      pivotPrice: 145.5,
+      confirmDate: "2026/12/01",
+      ageDays: 2,
+      atrDist: 1.2,
+    };
+    const serializedNormal = ctx.serializeDivergenceActiveForSheet_([sampleActiveItem], 600);
+    assert.ok(serializedNormal.length > 0 && serializedNormal.length <= 600);
+    const serializedTooTight = ctx.serializeDivergenceActiveForSheet_([sampleActiveItem], 30);
+    assert.equal(serializedTooTight, "", "超過長度上限時不得截斷 JSON，應回傳空字串");
+
+    // 資料未更新列：diagnosisToSheetRow_ 第 46 欄寫空字串
+    const bars = makeBars(148);
+    const diagSample = ctx.computeStockDiagnosis_("2330", { name: "台積電", barSource: "資料未更新" }, bars, bars);
+    diagSample.divergenceStatus = { items: [sampleActiveItem], inactive: [] };
+    diagSample.divergenceActive = [sampleActiveItem];
+    const staleSheetRow = ctx.diagnosisToSheetRow_(diagSample, "資料過期（原資料日 2026/12/02）");
+    assert.equal(staleSheetRow[45], "", "資料未更新的列第 46 欄必須為空字串");
+
+    // API：JSON 壞掉、不合格項目過濾、資料過期列回傳 []
+    const rowCorrupt = row45.concat(["{bad_json"]);
+    rowCorrupt[0] = "'2317";
+    const rowMixedValidInvalid = row45.concat([
+      JSON.stringify([
+        sampleActiveItem,
+        { side: "中", reasons: ["KD"], double: false, pivotDate: "2026/11/28", pivotPrice: 100, confirmDate: "2026/12/01", ageDays: 1, atrDist: 0.5 },
+        { side: "頂", reasons: ["RSI"], double: false, pivotDate: "2026/11/28", pivotPrice: 100, confirmDate: "2026/12/01", ageDays: 1, atrDist: 0.5 },
+        { side: "頂", reasons: ["KD"], double: false, pivotDate: "2026/11/28", pivotPrice: "NaN", confirmDate: "2026/12/01", ageDays: 1, atrDist: 0.5 },
+      ]),
+    ]);
+    rowMixedValidInvalid[0] = "'2454";
+    const rowStaleWithJson = row45.concat([JSON.stringify([sampleActiveItem])]);
+    rowStaleWithJson[0] = "'2382";
+    rowStaleWithJson[35] = "資料未更新";
+
+    const { ctx: ctxApi } = loadBackend({
+      sheets: {
+        技術體檢: [fullHeaders, rowCorrupt, rowMixedValidInvalid, rowStaleWithJson],
+      },
+    });
+    const apiRes = ctxApi.readDiagnosisForApi_(
+      ctxApi.SpreadsheetApp.getActiveSpreadsheet(),
+      [{ code: "2317" }, { code: "2454" }],
+      [{ code: "2382" }]
+    );
+    assert.deepEqual(Array.from(apiRes.holdings["2317"].divergenceActive), [], "JSON 壞掉應回傳 []");
+    assert.equal(apiRes.holdings["2454"].divergenceActive.length, 1, "不合格項目應被丟掉，只留合格項目");
+    assert.equal(apiRes.holdings["2454"].divergenceActive[0].side, "底");
+    assert.deepEqual(Array.from(apiRes.watchlist["2382"].divergenceActive), [], "資料未更新列一律回傳 []");
+  }
+
+  // =========================================================================
+  // 8 & 9. 前端渲染與不變性驗證：
+  //        - 有效背離出現灰色「參考｜...」標籤與 U2 摺疊行 + 一次註記
+  //        - 資料未更新時不出現
+  //        - 惡意文字跳脫
+  //        - 觀察卡不再顯示過期原始背離文字，但仍顯示 KD高檔鈍化(強勢)
+  //        - Telegram 7 則體檢訊息與 computeThreeBreakStand_ 完全不變
+  // =========================================================================
+  {
+    const fs = require("fs");
+    const path = require("path");
+    const vm = require("vm");
+    const htmlContent = fs.readFileSync(path.resolve(__dirname, "..", "..", "realstock.html"), "utf8");
+    const scriptMatch = htmlContent.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch, "realstock.html 應包含內嵌 script");
+
+    const domEls = {
+      "watch-list": { innerHTML: "", style: {} },
+      "watch-head": { innerHTML: "", style: {} },
+      "watch-badge": { innerText: "", style: {} },
+    };
+    const feSandbox = {
+      window: { addEventListener: () => {} },
+      document: {
+        body: { classList: { toggle: () => {}, add: () => {}, remove: () => {} } },
+        getElementById: (id) => {
+          if (!domEls[id]) {
+            domEls[id] = {
+              innerHTML: "",
+              innerText: "",
+              textContent: "",
+              style: {},
+              classList: { toggle: () => {}, add: () => {}, remove: () => {} },
+            };
+          }
+          return domEls[id];
+        },
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      location: { href: "https://example.com/realstock.html", search: "", hash: "", pathname: "/realstock.html", replace: () => {} },
+      navigator: {},
+      URLSearchParams,
+      console,
+      Date,
+      Math,
+      JSON,
+      String,
+      Number,
+      Boolean,
+      Array,
+      Object,
+      RegExp,
+      Error,
+      parseInt,
+      parseFloat,
+      isNaN,
+      isFinite,
+      encodeURIComponent,
+      decodeURIComponent,
+      setTimeout: () => {},
+      clearTimeout: () => {},
+      setInterval: () => {},
+      clearInterval: () => {},
+    };
+    vm.createContext(feSandbox);
+    vm.runInContext(scriptMatch[1], feSandbox);
+
+    // (8a) 有效背離時出現灰色參考標籤（在「★ 強於大盤」之後、防守價之前）與 U2 摺疊區文字 + 一次註記，且惡意 pivotDate 被跳脫
+    const dgActive = {
+      code: "2330",
+      scopeType: "持股",
+      standStatus: "立2(試單)",
+      breakStatus: "無",
+      rsText: "5日 +4.2 / 20日 +8.1 ★ 強於大盤",
+      defensePriceText: "145.50 (波段低點)",
+      defenseDistText: "2.5% (1.2x ATR)",
+      barSource: "旺得富日K",
+      signalReasons: "立底、立線",
+      divergenceActive: [
+        {
+          side: "底",
+          reasons: ["KD", "OSC"],
+          double: true,
+          pivotDate: '2026/11/28',
+          pivotPrice: 145.5,
+          confirmDate: "2026/12/01",
+          ageDays: 2,
+          atrDist: 1.2,
+        },
+        {
+          side: "頂",
+          reasons: ["OSC"],
+          double: false,
+          pivotDate: '<img src=x onerror=alert(1)>',
+          pivotPrice: 160,
+          confirmDate: "2026/12/02",
+          ageDays: 1,
+          atrDist: 0.85,
+        },
+      ],
+    };
+    const htmlActive = feSandbox.buildHoldingDiagHtml_(dgActive, "hold_2330");
+    assert.ok(htmlActive.includes("參考｜底背離 KD+OSC 雙重"), "應顯示雙重底背離灰色參考標籤");
+    assert.ok(htmlActive.includes("參考｜頂背離 OSC"), "應顯示單項頂背離灰色參考標籤");
+    assert.ok(htmlActive.includes("color:#94a3b8;border-color:rgba(148,163,184,0.35)"), "參考標籤配色應為灰色 #94a3b8");
+    const idxRs = htmlActive.indexOf("★ 強於大盤");
+    const idxRef = htmlActive.indexOf("參考｜底背離 KD+OSC 雙重");
+    const idxDef = htmlActive.indexOf("防守 <b>145.50");
+    assert.ok(idxRs < idxRef && idxRef < idxDef, "灰色參考標籤必須在『★ 強於大盤』之後、防守價之前");
+    assert.ok(
+      htmlActive.includes("📐 背離（參考）：底背離 KD+OSC 雙重｜波段低 11/28 145.50｜確認後第 2 日｜距波段點 1.20 ATR"),
+      "U2 摺疊區應包含完整格式化背離行"
+    );
+    assert.equal(
+      (htmlActive.match(/回測期間看不出穩定預測力，不列入立破分級/g) || []).length,
+      1,
+      "摺疊區無論有幾項有效背離，註記只加一次"
+    );
+    assert.ok(!htmlActive.includes("<img src=x"), "惡意 HTML 字串必須被跳脫");
+    assert.ok(htmlActive.includes("&lt;img src=x onerror=alert(1)&gt;"));
+
+    // (8b) 資料未更新時不出現參考標籤
+    const dgStale = Object.assign({}, dgActive, { barSource: "資料未更新" });
+    const htmlStale = feSandbox.buildHoldingDiagHtml_(dgStale, "hold_2330");
+    assert.ok(!htmlStale.includes("參考｜"), "資料未更新時不得顯示背離參考標籤");
+
+    // (8c) 觀察清單卡：不再顯示原始底背離/頂背離文字，但原始文字含 KD高檔鈍化 時只顯示 KD高檔鈍化(強勢)
+    feSandbox.renderWatchlist({
+      updateTime: "15:05:00",
+      watchlist: [
+        { code: "2382", name: "廣達", entryPrice: 300, addedDate: "2026/11/10", reason: "AI", theme: "AI" },
+      ],
+      diagnosis: {
+        updatedAt: "2026/12/03 15:05:00",
+        watchlist: {
+          "2382": {
+            code: "2382",
+            name: "廣達",
+            scopeType: "觀察",
+            close: 310,
+            chgPct: "+1.50%",
+            maAlignment: "多頭",
+            pvPatterns: "攻擊量",
+            divergence: "KD高檔鈍化(強勢)、底背離(KD底背離)",
+            divergenceActive: [],
+            standStatus: "立2(試單)",
+            breakStatus: "無",
+            barSource: "旺得富日K",
+          },
+        },
+      },
+    });
+    const watchHtml = domEls["watch-list"].innerHTML;
+    assert.ok(watchHtml.includes("KD高檔鈍化(強勢)"), "觀察卡應保留顯示 KD高檔鈍化(強勢)");
+    assert.ok(!watchHtml.includes("底背離(KD底背離)"), "觀察卡不得再顯示過期的原始背離文字");
+
+    // (9) 不變性：同一組輸入，buildTelegramDiagnosisMessages_ 與 computeThreeBreakStand_ 在有無有效背離時輸出完全相同
+    const itemWithoutDiv = {
+      code: "2330",
+      name: "台積電",
+      scopeType: "持股",
+      date: "2026/12/03",
+      close: 1050,
+      chgPctText: "+1.94%",
+      standStatus: "立2(試單)",
+      breakStatus: "無",
+      signalReasons: "立底、立線",
+      defensePriceText: "1010.00 (MA20)",
+      defenseDistText: "3.8%",
+      barSource: "旺得富日K",
+      divergence: { text: "-" },
+      divergenceStatus: { items: [], inactive: [] },
+      divergenceActive: [],
+    };
+    const itemWithDiv = Object.assign({}, itemWithoutDiv, {
+      divergence: { text: "底背離(KD底背離/OSC底背離)" },
+      divergenceStatus: { items: [dgActive.divergenceActive[0]], inactive: [] },
+      divergenceActive: [dgActive.divergenceActive[0]],
+    });
+    const tgMsgs1 = ctx.buildTelegramDiagnosisMessages_([itemWithoutDiv], "2026/12/03", {}, {});
+    const tgMsgs2 = ctx.buildTelegramDiagnosisMessages_([itemWithDiv], "2026/12/03", {}, {});
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(tgMsgs1)),
+      JSON.parse(JSON.stringify(tgMsgs2)),
+      "Telegram 7 則體檢訊息的內容與雜湊在有無背離時必須完全相同"
+    );
+
+    const bars25 = makeBars(150);
+    const sig1 = ctx.computeThreeBreakStand_(bars25, { DIV_MAX_AGE_DAYS: 5, DIV_MAX_ATR_DIST: 2 });
+    const sig2 = ctx.computeThreeBreakStand_(bars25, { DIV_MAX_AGE_DAYS: 99, DIV_MAX_ATR_DIST: 99 });
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(sig1)),
+      JSON.parse(JSON.stringify(sig2)),
+      "computeThreeBreakStand_ 結果完全不受背離參數影響"
+    );
+  }
+});
+
+test("s22b 修正：距離判斷用原始值與無條件捨去輸出、第 46 欄讀回時效與距離上限檢查、修改前 HEAD 固定基準 fixture 不變性驗證", () => {
+  const fs = require("fs");
+  const path = require("path");
+  const { ctx } = loadBackend();
+
+  const makeBars = (lastClose) => {
+    const arr = [];
+    for (let i = 0; i < 25; i++) {
+      const d = `2026/11/${String(i + 1).padStart(2, "0")}`;
+      arr.push([d, 100, 102, 98, i === 24 ? lastClose : 100, 1000]);
+    }
+    return arr;
+  };
+
+  // =========================================================================
+  // 1. 距離判斷用未四捨五入原始值，輸出改無條件捨去到小數 2 位（底、頂兩側皆測）
+  // =========================================================================
+  {
+    const atr1 = { atr: 1 };
+    const pvLow100 = { lastLow: { idx: 18, date: "2026/11/19", low: 100 }, lastHigh: null };
+    const pvHigh200 = { lastLow: null, lastHigh: { idx: 18, date: "2026/11/19", high: 200 } };
+    const divBot = { bottomDivergence: true, bottomReasons: ["KD底背離"], topDivergence: false, topReasons: [] };
+    const divTop = { bottomDivergence: false, bottomReasons: [], topDivergence: true, topReasons: ["OSC頂背離"] };
+
+    // --- 底背離 ---
+    // (a) 原始值 1.996 -> 有效，atrDist = 1.99
+    const bot1996 = ctx.computeDivergenceStatus_(makeBars(101.996), pvLow100, divBot, atr1, ctx.CONFIG.SIGNAL);
+    assert.equal(bot1996.items.length, 1, "底背離原始值 1.996 < 2 必須有效");
+    assert.equal(bot1996.items[0].atrDist, 1.99, "輸出應無條件捨去至小數 2 位為 1.99");
+    assert.equal(bot1996.inactive.length, 0);
+
+    // (b) 原始值 2.0 -> far
+    const bot20 = ctx.computeDivergenceStatus_(makeBars(102.0), pvLow100, divBot, atr1, ctx.CONFIG.SIGNAL);
+    assert.equal(bot20.items.length, 0);
+    assert.equal(bot20.inactive[0].reason, "far");
+
+    // (c) 原始值 1.9999999 -> 有效，atrDist = 1.99
+    const bot19999999 = ctx.computeDivergenceStatus_(makeBars(101.9999999), pvLow100, divBot, atr1, ctx.CONFIG.SIGNAL);
+    assert.equal(bot19999999.items.length, 1, "底背離原始值 1.9999999 < 2 必須有效");
+    assert.equal(bot19999999.items[0].atrDist, 1.99);
+
+    // (d) 原始值 -5e-10 -> broken
+    const botNegTiny = ctx.computeDivergenceStatus_(makeBars(100 - 5e-10), pvLow100, divBot, atr1, ctx.CONFIG.SIGNAL);
+    assert.equal(botNegTiny.items.length, 0, "底背離原始值 -5e-10 < 0 必須為 broken");
+    assert.equal(botNegTiny.inactive[0].reason, "broken");
+
+    // (e) 原始值 0 -> 有效，atrDist = 0
+    const botZero = ctx.computeDivergenceStatus_(makeBars(100), pvLow100, divBot, atr1, ctx.CONFIG.SIGNAL);
+    assert.equal(botZero.items.length, 1, "底背離原始值 0 應為有效");
+    assert.equal(botZero.items[0].atrDist, 0);
+
+    // --- 頂背離 ---
+    // (a) 原始值 1.996 -> 有效，atrDist = 1.99
+    const top1996 = ctx.computeDivergenceStatus_(makeBars(200 - 1.996), pvHigh200, divTop, atr1, ctx.CONFIG.SIGNAL);
+    assert.equal(top1996.items.length, 1, "頂背離原始值 1.996 < 2 必須有效");
+    assert.equal(top1996.items[0].atrDist, 1.99);
+
+    // (b) 原始值 2.0 -> far
+    const top20 = ctx.computeDivergenceStatus_(makeBars(198.0), pvHigh200, divTop, atr1, ctx.CONFIG.SIGNAL);
+    assert.equal(top20.items.length, 0);
+    assert.equal(top20.inactive[0].reason, "far");
+
+    // (c) 原始值 1.9999999 -> 有效，atrDist = 1.99
+    const top19999999 = ctx.computeDivergenceStatus_(makeBars(200 - 1.9999999), pvHigh200, divTop, atr1, ctx.CONFIG.SIGNAL);
+    assert.equal(top19999999.items.length, 1, "頂背離原始值 1.9999999 < 2 必須有效");
+    assert.equal(top19999999.items[0].atrDist, 1.99);
+
+    // (d) 原始值 -5e-10 -> broken
+    const topNegTiny = ctx.computeDivergenceStatus_(makeBars(200 + 5e-10), pvHigh200, divTop, atr1, ctx.CONFIG.SIGNAL);
+    assert.equal(topNegTiny.items.length, 0, "頂背離原始值 -5e-10 < 0 必須為 broken");
+    assert.equal(topNegTiny.inactive[0].reason, "broken");
+
+    // (e) 原始值 0 -> 有效，atrDist = 0
+    const topZero = ctx.computeDivergenceStatus_(makeBars(200), pvHigh200, divTop, atr1, ctx.CONFIG.SIGNAL);
+    assert.equal(topZero.items.length, 1, "頂背離原始值 0 應為有效");
+    assert.equal(topZero.items[0].atrDist, 0);
+  }
+
+  // =========================================================================
+  // 2. 第 46 欄讀回時加上限檢查（ageDays 整數且 0 <= ageDays <= 5；atrDist 0 <= atrDist < 2）
+  // =========================================================================
+  {
+    const baseItem = {
+      side: "底",
+      reasons: ["KD"],
+      double: false,
+      pivotDate: "2026/11/28",
+      pivotPrice: 100,
+      confirmDate: "2026/12/01",
+      ageDays: 5,
+      atrDist: 1.99,
+    };
+    const rawJson = JSON.stringify([
+      Object.assign({}, baseItem, { ageDays: 99 }),
+      Object.assign({}, baseItem, { ageDays: 5.5 }),
+      Object.assign({}, baseItem, { ageDays: -1 }),
+      Object.assign({}, baseItem, { atrDist: 9 }),
+      Object.assign({}, baseItem, { atrDist: 2 }),
+      Object.assign({}, baseItem, { atrDist: 2.00 }),
+      baseItem, // 唯一合格：ageDays=5 且 atrDist=1.99
+    ]);
+    const parsedItems = Array.from(ctx.parseDivergenceActiveFromSheet_(rawJson));
+    assert.equal(parsedItems.length, 1, "ageDays 為 99/5.5/-1 或 atrDist 為 9/2/2.00 皆須丟掉，只保留 ageDays=5 且 atrDist=1.99");
+    assert.equal(parsedItems[0].ageDays, 5);
+    assert.equal(parsedItems[0].atrDist, 1.99);
+  }
+
+  // =========================================================================
+  // 3. 不變性測試：以修改前程式（HEAD）產生的固定基準 fixture 對照
+  // =========================================================================
+  {
+    const baselinePath = path.resolve(__dirname, "fixtures", "s22_baseline.json");
+    const baseline = JSON.parse(fs.readFileSync(baselinePath, "utf8"));
+    assert.ok(baseline.generatedFromCommit && baseline.generatedFromCommit.length === 40);
+
+    const { ctx: ctxRun, sheetMap: smRun } = loadBackend({
+      properties: { TELEGRAM_ENABLED: "Y" },
+      sheets: {
+        體檢快照: [Array.from(ctx.DIAG_SNAPSHOT_HEADERS)],
+      },
+    });
+
+    const diagItems = [];
+    for (const t of baseline.inputs.targets) {
+      const d = ctxRun.computeStockDiagnosis_(t.code, t.meta, t.bars, baseline.inputs.benchBars, ctxRun.CONFIG.SIGNAL);
+      diagItems.push(d);
+      const expStock = baseline.expected.perStock[t.code];
+
+      assert.equal(d.divergenceText, expStock.divergenceText, `${t.code} divergenceText 必須與修改前一致`);
+      assert.equal(d.divergence.topDivergence, expStock.topDivergence);
+      assert.equal(d.divergence.bottomDivergence, expStock.bottomDivergence);
+      assert.equal(d.standStatus, expStock.standStatus, `${t.code} 三立分級必須與修改前一致`);
+      assert.equal(d.breakStatus, expStock.breakStatus, `${t.code} 三破分級必須與修改前一致`);
+      assert.equal(d.signalReasons, expStock.signalReasons, `${t.code} 立破原因必須與修改前一致`);
+      assert.equal(d.defensePriceText, expStock.defensePriceText, `${t.code} 防守價文字必須與修改前一致`);
+      assert.equal(d.defenseDistText, expStock.defenseDistText, `${t.code} 距防守價文字必須與修改前一致`);
+      assert.deepEqual(
+        JSON.parse(JSON.stringify(d.signal)),
+        expStock.signal,
+        `${t.code} 三立三破與防守價結構必須與修改前完全相同`
+      );
+      assert.deepEqual(
+        JSON.parse(JSON.stringify(d.nextDay)),
+        expStock.nextDay,
+        `${t.code} 明日關鍵價必須與修改前完全相同`
+      );
+    }
+
+    // 體檢快照列對照
+    ctxRun.saveTelegramDiagSnapshotForDay_(
+      baseline.todayKey,
+      diagItems,
+      ctxRun.SpreadsheetApp.getActiveSpreadsheet(),
+      baseline.stamp
+    );
+    const actualSnapshotRows = JSON.parse(JSON.stringify(smRun["體檢快照"]._data.slice(1)));
+    assert.deepEqual(actualSnapshotRows, baseline.expected.snapshotRows, "體檢快照列必須與修改前完全相同");
+
+    // Telegram 7 則體檢訊息內容與雜湊對照
+    const builtTg = ctxRun.buildTelegramDiagnosisMessages_(
+      diagItems,
+      baseline.inputs.prevSnapshotMap,
+      baseline.inputs.pocketLines,
+      baseline.prevDateKey,
+      baseline.prevDateKey,
+      {
+        runInfo: { kind: "scheduled", at: "15:05" },
+        now: new Date("2026-12-03T15:05:00+08:00"),
+      }
+    );
+    assert.deepEqual(JSON.parse(JSON.stringify(builtTg.counts)), baseline.expected.telegramCounts);
+    assert.equal(builtTg.indexLine, baseline.expected.telegramIndexLine);
+    assert.equal(builtTg.runInfoLine, baseline.expected.telegramRunInfoLine);
+
+    const actualTgMessages = Array.from(builtTg.messages || []).map((m) => {
+      const hashContent = m.hashSource !== undefined && m.hashSource !== null
+        ? String(m.hashSource)
+        : [m.headerTitle].concat(Array.from(m.stableBlocks || [])).join("\n\n");
+      const contentHash = ctxRun.computeTelegramHash_(hashContent);
+      return {
+        order: m.order,
+        eventKey: m.eventKey,
+        headerTitle: m.headerTitle,
+        subHeaderHtml: m.subHeaderHtml,
+        shouldSend: m.shouldSend,
+        count: m.count,
+        stableBlocks: Array.from(m.stableBlocks || []),
+        hashSource: m.hashSource,
+        itemHashes: m.itemHashes ? JSON.parse(JSON.stringify(m.itemHashes)) : null,
+        contentHash,
+      };
+    });
+    assert.deepEqual(
+      actualTgMessages,
+      baseline.expected.telegramMessages,
+      "Telegram 7 則體檢訊息內容與雜湊必須與修改前 HEAD 完全相同"
+    );
+  }
+});
+
+test("s22c 修正：只在計算時捨去一次（抗浮點誤差且小於上限）、寫入與讀回用 Math.round 正規化後驗證與完整往返測試", () => {
+  const { ctx } = loadBackend();
+
+  const makeBars = (lastClose) => {
+    const arr = [];
+    for (let i = 0; i < 25; i++) {
+      const d = `2026/11/${String(i + 1).padStart(2, "0")}`;
+      arr.push([d, 100, 102, 98, i === 24 ? lastClose : 100, 1000]);
+    }
+    return arr;
+  };
+  const pvLow100 = { lastLow: { idx: 18, date: "2026/11/19", low: 100 }, lastHigh: null };
+  const pvHigh200 = { lastLow: null, lastHigh: { idx: 18, date: "2026/11/19", high: 200 } };
+  const divBot = { bottomDivergence: true, bottomReasons: ["KD底背離"], topDivergence: false, topReasons: [] };
+  const divTop = { bottomDivergence: false, bottomReasons: [], topDivergence: true, topReasons: ["OSC頂背離"] };
+  const atr10 = { atr: 10 };
+  const atr1 = { atr: 1 };
+
+  // =========================================================================
+  // 1. 完整往返：計算 -> 序列化 -> 讀回 -> 再序列化 -> 再讀回，atrDist 維持不變
+  //    指定測試值：1.15、1.14、0.29、0.57、1.99、0（底、頂兩側皆實際由計算函式產生）
+  // =========================================================================
+  {
+    const targetDists = [1.15, 1.14, 0.29, 0.57, 1.99, 0];
+    for (const expectedDist of targetDists) {
+      // 底背離：pivotLow=100, atr=10, close=100 + expectedDist*10 => rawDist === expectedDist
+      const closeBot = Number((100 + expectedDist * 10).toFixed(4));
+      const stBot = ctx.computeDivergenceStatus_(makeBars(closeBot), pvLow100, divBot, atr10, ctx.CONFIG.SIGNAL);
+      assert.equal(stBot.items.length, 1, `底背離 expectedDist=${expectedDist} 應產生 1 筆有效項目`);
+      assert.equal(stBot.items[0].atrDist, expectedDist, `底背離計算端應輸出 ${expectedDist}（不得因浮點誤差少 0.01）`);
+
+      const json1Bot = ctx.serializeDivergenceActiveForSheet_(stBot.items, 600);
+      const parsed1Bot = Array.from(ctx.parseDivergenceActiveFromSheet_(json1Bot));
+      assert.equal(parsed1Bot[0].atrDist, expectedDist, `第 1 次序列化->讀回後 atrDist 必須維持 ${expectedDist}`);
+
+      const json2Bot = ctx.serializeDivergenceActiveForSheet_(parsed1Bot, 600);
+      const parsed2Bot = Array.from(ctx.parseDivergenceActiveFromSheet_(json2Bot));
+      assert.equal(parsed2Bot[0].atrDist, expectedDist, `第 2 次序列化->讀回後 atrDist 必須維持 ${expectedDist}`);
+
+      // 頂背離：pivotHigh=200, atr=10, close=200 - expectedDist*10 => rawDist === expectedDist
+      const closeTop = Number((200 - expectedDist * 10).toFixed(4));
+      const stTop = ctx.computeDivergenceStatus_(makeBars(closeTop), pvHigh200, divTop, atr10, ctx.CONFIG.SIGNAL);
+      assert.equal(stTop.items.length, 1, `頂背離 expectedDist=${expectedDist} 應產生 1 筆有效項目`);
+      assert.equal(stTop.items[0].atrDist, expectedDist);
+      const json1Top = ctx.serializeDivergenceActiveForSheet_(stTop.items, 600);
+      const parsed1Top = Array.from(ctx.parseDivergenceActiveFromSheet_(json1Top));
+      const json2Top = ctx.serializeDivergenceActiveForSheet_(parsed1Top, 600);
+      const parsed2Top = Array.from(ctx.parseDivergenceActiveFromSheet_(json2Top));
+      assert.equal(parsed2Top[0].atrDist, expectedDist);
+    }
+  }
+
+  // =========================================================================
+  // 2. 計算端：
+  //    - 原始值 1.15 -> 1.15（不得是 1.14）
+  //    - 1.996 -> 1.99
+  //    - 1.9999999999 -> 1.99（不得是 2.00）
+  // =========================================================================
+  {
+    const st115 = ctx.computeDivergenceStatus_(makeBars(101.15), pvLow100, divBot, atr1, ctx.CONFIG.SIGNAL);
+    assert.equal(st115.items.length, 1);
+    assert.equal(st115.items[0].atrDist, 1.15, "原始值 1.15 輸出必須為 1.15，不得是 1.14");
+
+    const st1996 = ctx.computeDivergenceStatus_(makeBars(101.996), pvLow100, divBot, atr1, ctx.CONFIG.SIGNAL);
+    assert.equal(st1996.items.length, 1);
+    assert.equal(st1996.items[0].atrDist, 1.99, "1.996 輸出必須為 1.99");
+
+    const stNear2 = ctx.computeDivergenceStatus_(makeBars(101.9999999999), pvLow100, divBot, atr1, ctx.CONFIG.SIGNAL);
+    assert.equal(stNear2.items.length, 1);
+    assert.equal(stNear2.items[0].atrDist, 1.99, "1.9999999999 輸出必須保證小於上限為 1.99，不得是 2.00");
+  }
+
+  // =========================================================================
+  // 3. 讀回端：
+  //    - 1.994 -> 1.99，保留
+  //    - 1.996 -> 2.00，丟掉
+  //    - 2 -> 丟掉
+  // =========================================================================
+  {
+    const baseItem = {
+      side: "底",
+      reasons: ["KD"],
+      double: false,
+      pivotDate: "2026/11/28",
+      pivotPrice: 100,
+      confirmDate: "2026/12/01",
+      ageDays: 2,
+      atrDist: 1.994,
+    };
+    const rawReadJson = JSON.stringify([
+      Object.assign({}, baseItem, { atrDist: 1.994 }),
+      Object.assign({}, baseItem, { atrDist: 1.996 }),
+      Object.assign({}, baseItem, { atrDist: 2 }),
+    ]);
+    const parsedRead = Array.from(ctx.parseDivergenceActiveFromSheet_(rawReadJson));
+    assert.equal(parsedRead.length, 1, "1.996 四捨五入為 2.00 與 2 皆須丟掉，僅保留 1.994");
+    assert.equal(parsedRead[0].atrDist, 1.99, "1.994 正規化後應為 1.99");
   }
 });

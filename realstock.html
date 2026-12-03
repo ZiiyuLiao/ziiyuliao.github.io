@@ -590,7 +590,7 @@
   <div class="header-bar">
     <div class="app-title-wrap">
       <div class="app-title">📊 即時持股看盤</div>
-      <span id="app-version-label" class="app-version">v2026.12.03-4</span>
+      <span id="app-version-label" class="app-version">v2026.12.03-5</span>
     </div>
     <div style="display:flex;gap:6px;align-items:center;flex-shrink:0">
       <div class="status-col">
@@ -749,7 +749,7 @@
 
   <script>
     var currentData = null;
-    var PAGE_APP_VERSION = "2026.12.03-4";
+    var PAGE_APP_VERSION = "2026.12.03-5";
     var FIXED_API_URL = "https://script.google.com/macros/s/AKfycbxurgUKVPtpP68JlUnuDN_fmCbm86KE16bj8wiP4_eO3_7dCArHFMhWesf96AbBO_HF/exec"; /* 獨立網頁版固定連線網址 */
     function parseAppVersion_(verStr) {
   if (typeof verStr !== "string") return null;
@@ -2433,6 +2433,40 @@
       if (dg.rsText && dg.rsText.indexOf("★") !== -1) {
         badges.push('<span class="chip text-up" style="color:#ef4444;border-color:rgba(239,68,68,0.4)">★ 強於大盤</span>');
       }
+      var isStaleRow = dg.barSource === "資料未更新" || dg.barSource === "資料過期" || (dg.updatedAt && String(dg.updatedAt).indexOf("資料過期") !== -1);
+      var divDetailLines = [];
+      if (!isStaleRow && Array.isArray(dg.divergenceActive) && dg.divergenceActive.length > 0) {
+        dg.divergenceActive.forEach(function(dv) {
+          if (!dv || typeof dv !== "object" || (dv.side !== "底" && dv.side !== "頂")) return;
+          if (!Array.isArray(dv.reasons) || !dv.reasons.length) return;
+          var rParts = [];
+          for (var ri = 0; ri < dv.reasons.length; ri++) {
+            var rItem = dv.reasons[ri];
+            if (rItem !== "KD" && rItem !== "OSC") return;
+            if (rParts.indexOf(rItem) === -1) rParts.push(rItem);
+          }
+          if (!rParts.length) return;
+          var orderedR = [];
+          if (rParts.indexOf("KD") !== -1) orderedR.push("KD");
+          if (rParts.indexOf("OSC") !== -1) orderedR.push("OSC");
+          var pPriceN = Number(dv.pivotPrice);
+          var ageN = Number(dv.ageDays);
+          var atrDistN = Number(dv.atrDist);
+          if (!isFinite(pPriceN) || pPriceN <= 0 || !isFinite(ageN) || ageN < 0 || !isFinite(atrDistN) || atrDistN < 0) return;
+          var isDbl = Boolean(dv.double) || (orderedR.indexOf("KD") !== -1 && orderedR.indexOf("OSC") !== -1);
+          var divTypeLabel = dv.side + "背離 " + (isDbl ? "KD+OSC 雙重" : orderedR.join("+"));
+          badges.push('<span class="chip" style="color:#94a3b8;border-color:rgba(148,163,184,0.35)">' + esc("參考｜" + divTypeLabel) + '</span>');
+          var rawPDate = String(dv.pivotDate || "");
+          var mPDate = rawPDate.match(/^\d{4}[\/\-](\d{2})[\/\-](\d{2})$/);
+          var shortPDate = mPDate ? (mPDate[1] + "/" + mPDate[2]) : rawPDate;
+          var pivotLabel = dv.side === "底" ? "波段低" : "波段高";
+          var detailStr = divTypeLabel + "｜" + pivotLabel + " " + shortPDate + " " + pPriceN.toFixed(2) + "｜確認後第 " + Math.round(ageN) + " 日｜距波段點 " + atrDistN.toFixed(2) + " ATR";
+          divDetailLines.push('<div>📐 背離（參考）：' + esc(detailStr) + '</div>');
+        });
+        if (divDetailLines.length > 0) {
+          divDetailLines.push('<div>回測期間看不出穩定預測力，不列入立破分級</div>');
+        }
+      }
       if (dg.defensePriceText && dg.defensePriceText !== "-") {
         badges.push('<span class="d-sub-item">防守 <b>' + esc(dg.defensePriceText) + '</b>（距 <b>' + esc(dg.defenseDistText || "-") + '</b>）</span>');
       }
@@ -2442,7 +2476,6 @@
       if (ndSummary) {
         badges.push('<span class="d-sub-item d-nextday-main"><b>' + esc(ndSummary) + '</b></span>');
       }
-      var isStaleRow = dg.barSource === "資料未更新" || dg.barSource === "資料過期" || (dg.updatedAt && String(dg.updatedAt).indexOf("資料過期") !== -1);
       if (dg.barSource === "盤中報價補值" && !isStaleRow) {
         badges.push('<span class="d-sub-item" style="color:#60a5fa">📌 盤中報價補值</span>');
       } else if (isStaleRow) {
@@ -2454,11 +2487,14 @@
         (isExp ? "▾ 收合細項" : "▸ 展開細項") + '</button>'
       );
 
-      // U2 & U3 & 2-7：成立原因、RS 5日/20日完整數字、明日關鍵價細項皆放進同一個摺疊區
+      // U2 & U3 & 2-7：成立原因、RS 5日/20日完整數字、有效背離參考細項、明日關鍵價細項皆放進同一個摺疊區
       var rsDetailTxt = (dg.rsText && dg.rsText !== "-") ? dg.rsText : "不可用";
       var detailLines = [];
       detailLines.push('<div>📌 成立原因：' + esc(dg.signalReasons || "無特殊訊號") + '</div>');
       detailLines.push('<div>📊 相對強弱 RS：' + esc(rsDetailTxt) + '</div>');
+      if (divDetailLines.length > 0) {
+        divDetailLines.forEach(function(dl) { detailLines.push(dl); });
+      }
       if (nd) {
         detailLines.push('<div style="margin-top:3px;color:#cbd5e1;font-weight:600">🎯 明日關鍵價（' + esc(nd.conditionNote || "條件價格，假設明日收盤之觸發條件，非預測") + '）</div>');
         if (nd.nearestExit && nd.nearestExit.text) {
@@ -2535,7 +2571,7 @@
         var extraMeta = [];
         if (dg && dg.maAlignment) extraMeta.push("均線 " + dg.maAlignment);
         if (dg && dg.pvPatterns && dg.pvPatterns !== "-") extraMeta.push("型態 " + dg.pvPatterns);
-        if (dg && dg.divergence && dg.divergence !== "-") extraMeta.push(dg.divergence);
+        if (dg && dg.divergence && String(dg.divergence).indexOf("KD高檔鈍化") !== -1) extraMeta.push("KD高檔鈍化(強勢)");
         html += '<div class="dense-stock-card">' +
           '<div class="d-row-main">' +
             '<div class="d-info-left">' +
