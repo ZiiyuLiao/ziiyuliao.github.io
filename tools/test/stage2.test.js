@@ -3220,3 +3220,585 @@ test("階段 2 s16 B6 & B7：技術體檢『資料日』Date 物件格式化與�
     assert.equal(ctxRun.cacheGetChunked_(mockCache, "EMOJI_BOUNDARY_KEY"), boundaryEmojiStr, "Emoji 邊界分片讀回後必須 100% 還原");
   }
 });
+
+test("s21 觀察股與 list 沒有的股票用旺得富即時報價補當天 K 棒（涵蓋 1~8 項）", () => {
+  const { ctx: ctxPure } = loadBackend();
+
+  // 產生截至昨日 (2026/12/01) 的 130 個交易日 K 線，收盤固定 100（方便手算補上今日收 120 後的 MA20 = (19*100 + 120)/20 = 101）
+  const prev130Days = ctxPure.alertTradingDays_("2026/12/01", 130).slice().reverse();
+  const barsToYesterday = prev130Days.map((d) => [d, 100, 102, 98, 100, 1000]);
+  const barsToToday = barsToYesterday.concat([["2026/12/02", 105, 110, 104, 108, 2500]]);
+  // 缺前一交易日 (最後一根停在 2026/11/27，缺 2026/12/01)
+  const barsMissingPrevDay = barsToYesterday.slice(0, -1);
+
+  const makeKlineResp = (bars) => ({
+    getResponseCode: () => 200,
+    getContentText: () =>
+      JSON.stringify({
+        chart: {
+          data: [
+            {
+              _ItemName: ["日期", "開", "高", "低", "收", "量"],
+              DataPrice: bars.map((b) => [b[0].replace(/\//g, ""), b[1], b[2], b[3], b[4], b[5]]),
+            },
+          ],
+        },
+      }),
+  });
+
+  // 0. 純函式 buildDiagQuoteFromRealtime_ 與 shouldFallbackToRealtimeQuote_ 驗證
+  {
+    const qValid = ctxPure.buildDiagQuoteFromRealtime_(
+      {
+        NowDate: "2026-12-02T13:30:00.000+08:00",
+        OpenPrice: 115,
+        HighPrice: 122,
+        LowPrice: 114,
+        Price: 120,
+        TotalVolume: 18600,
+      },
+      new Date("2026-12-02T15:05:00+08:00")
+    );
+    assert.equal(qValid.updateTime, "2026/12/02 15:05:00");
+    assert.equal(qValid.dataTime, "12/02 13:30");
+    assert.equal(qValid.open, 115);
+    assert.equal(qValid.high, 122);
+    assert.equal(qValid.low, 114);
+    assert.equal(qValid.close, 120);
+    assert.equal(qValid.volume, 18.6);
+
+    // 缺 NowDate 時即使有 Time 或 DataPrice 亦視為無效 ("-")，不得用抓取時間代替
+    const qNoNowDate = ctxPure.buildDiagQuoteFromRealtime_(
+      {
+        Time: "12/02 13:30",
+        DataPrice: [["2026-12-02T13:30:00+08:00", 120]],
+        OpenPrice: 115,
+        HighPrice: 122,
+        LowPrice: 114,
+        Price: 120,
+        TotalVolume: 18000,
+      },
+      "2026/12/02 15:05:00"
+    );
+    assert.equal(qNoNowDate.dataTime, "-", "缺 NowDate 時必須視為無效，不得改用 Time/DataPrice/抓取時間代替");
+    const synNoNow = ctxPure.synthesizeTodayBar_(barsToYesterday, qNoNowDate, "2026/12/02", {
+      prevTradingDay: "2026/12/01",
+      code: "2382",
+    });
+    assert.equal(synNoNow.synthesized, false);
+    assert.equal(synNoNow.reason, "data_time_not_today");
+
+    // 原因分類檢查
+    for (const r of [
+      "missing_quote",
+      "update_time_not_today",
+      "update_time_before_1330",
+      "data_time_not_today",
+      "data_time_before_1330",
+      "ohlc_non_positive",
+      "ohlc_out_of_range",
+      "invalid_volume",
+    ]) {
+      assert.equal(ctxPure.shouldFallbackToRealtimeQuote_({ hasTodayBar: false, reason: r }, "2382"), true, `reason=${r} 應列入補抓`);
+    }
+    for (const r of ["missing_prev_trading_day", "index_no_synthesis", "already_has_today", "invalid_today_key", "empty_bars"]) {
+      assert.equal(ctxPure.shouldFallbackToRealtimeQuote_({ hasTodayBar: false, reason: r }, "2382"), false, `reason=${r} 不得列入補抓`);
+    }
+    assert.equal(ctxPure.shouldFallbackToRealtimeQuote_({ hasTodayBar: false, reason: "missing_quote" }, "TSE000"), false);
+    assert.equal(ctxPure.shouldFallbackToRealtimeQuote_({ hasTodayBar: false, reason: "missing_quote" }, "OTC000"), false);
+  }
+
+  // 1, 2, 3, 5, 6, 7：綜合測試
+  // 目標清單：
+  // - 2330 (持股)：在 list 有合法 13:35 報價 → list 補成功 (quoteSource="list分頁")，不抓即時報價
+  // - 2454 (持股)：旺得富日 K 已有今日 (2026/12/02) → 日 K 直接成功 (barSource="旺得富日K", quoteSource="")，不抓即時報價
+  // - 2317 (持股)：在 list 但更新時間早於 13:30 (13:10) → 列入即時報價補抓 → 即時報價合法補成功 (quoteSource="即時報價")
+  // - 2382 (觀察股，不在 list)：即時報價合法 → 補成功 (barSource="盤中報價補值", quoteSource="即時報價")，指標用到今天 K 棒 (收 120, MA20 = 101)
+  // - 3008 (觀察股，不在 list)：日 K 缺前一交易日 (missing_prev_trading_day) → 不抓即時報價，列入 unupdatedCodes
+  // - 3017 (觀察股，不在 list)：即時報價 NowDate 是昨天 (2026-12-01) → 不補，列入 unupdatedCodes
+  // - 3231 (觀察股，不在 list)：即時報價 NowDate 早於 13:30 (13:25) → 不補，列入 unupdatedCodes
+  // - 2308 (觀察股，不在 list)：即時報價缺 NowDate → 不補，列入 unupdatedCodes
+  // - 2357 (觀察股，不在 list)：即時報價 OHLC 不合理 (LowPrice > OpenPrice) → 不補，列入 unupdatedCodes
+  // - 2603 (觀察股，不在 list)：即時報價成交量為 0 (TotalVolume: 0) → 不補，列入 unupdatedCodes
+  {
+    const listRow = (code, name, updateTime, dataTime, close, open, high, low, vol) => {
+      const r = new Array(30).fill("");
+      r[10] = code;
+      r[11] = code;
+      r[12] = name;
+      r[14] = updateTime;
+      r[16] = dataTime;
+      r[17] = "上市";
+      r[18] = close;
+      r[21] = open;
+      r[22] = high;
+      r[23] = low;
+      r[27] = vol;
+      return r;
+    };
+
+    const rtFetchBatches = [];
+    const { ctx, cacheStore } = loadBackend({
+      sheets: {
+        list: [
+          new Array(30).fill("表頭"),
+          listRow("2330", "台積電", "2026/12/02 13:35:00", "12/02 13:30", 110, 108, 112, 107, 15000),
+          listRow("2317", "鴻海", "2026/12/02 13:10:00", "12/02 13:10", 105, 104, 106, 103, 8000),
+        ],
+        持股: [
+          ["表頭1"],
+          ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+          ["2330", "台積電", 100000, 1000, 100, 110, 10000, 0.1],
+          ["2454", "聯發科", 100000, 1000, 100, 108, 8000, 0.08],
+          ["2317", "鴻海", 100000, 1000, 100, 105, 5000, 0.05],
+        ],
+        觀察清單: [
+          ["代號", "名稱", "加入日", "加入理由", "所屬題材", "預計進場價", "備註", "啟用"],
+          ["2382", "廣達", "2026/11/10", "AI", "AI", 110, "", "Y"],
+          ["3008", "大立光", "2026/11/10", "光學", "光學", 100, "", "Y"],
+          ["3017", "奇鋐", "2026/11/10", "散熱", "AI", 100, "", "Y"],
+          ["3231", "緯創", "2026/11/10", "AI", "AI", 100, "", "Y"],
+          ["2308", "台達電", "2026/11/10", "電源", "AI", 100, "", "Y"],
+          ["2357", "華碩", "2026/11/10", "PC", "AI", 100, "", "Y"],
+          ["2603", "長榮", "2026/11/10", "航運", "航運", 100, "", "Y"],
+        ],
+      },
+      fetch: (url) => {
+        if (url.includes("/api/stock_rt/")) {
+          const code = decodeURIComponent(url.split("/api/stock_rt/")[1]);
+          const rtPayloads = {
+            "2317": {
+              NowDate: "2026-12-02T13:30:00.000+08:00",
+              OpenPrice: 104,
+              HighPrice: 107,
+              LowPrice: 103,
+              Price: 106,
+              TotalVolume: 9400,
+            },
+            "2382": {
+              NowDate: "2026-12-02T13:30:00.000+08:00",
+              OpenPrice: 115,
+              HighPrice: 122,
+              LowPrice: 114,
+              Price: 120,
+              TotalVolume: 18600,
+            },
+            "3017": {
+              NowDate: "2026-12-01T13:30:00.000+08:00", // 昨天
+              OpenPrice: 101,
+              HighPrice: 103,
+              LowPrice: 100,
+              Price: 102,
+              TotalVolume: 5000,
+            },
+            "3231": {
+              NowDate: "2026-12-02T13:25:00.000+08:00", // 早於 13:30
+              OpenPrice: 101,
+              HighPrice: 103,
+              LowPrice: 100,
+              Price: 102,
+              TotalVolume: 5000,
+            },
+            "2308": {
+              // 缺 NowDate
+              OpenPrice: 101,
+              HighPrice: 103,
+              LowPrice: 100,
+              Price: 102,
+              TotalVolume: 5000,
+            },
+            "2357": {
+              NowDate: "2026-12-02T13:30:00.000+08:00",
+              OpenPrice: 100,
+              HighPrice: 103,
+              LowPrice: 102, // Low > Open 不合理
+              Price: 102,
+              TotalVolume: 5000,
+            },
+            "2603": {
+              NowDate: "2026-12-02T13:30:00.000+08:00",
+              OpenPrice: 101,
+              HighPrice: 103,
+              LowPrice: 100,
+              Price: 102,
+              TotalVolume: 0, // 成交量為 0
+            },
+          };
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify(rtPayloads[code] || {}),
+          };
+        }
+        // 日 K 請求
+        if (url.includes("/2454/") || url.includes("/TSE000/")) return makeKlineResp(barsToToday);
+        if (url.includes("/3008/")) return makeKlineResp(barsMissingPrevDay);
+        return makeKlineResp(barsToYesterday);
+      },
+    });
+
+    // 攔截 UrlFetchApp.fetchAll 記錄即時報價批次呼叫次數、請求檔數與 headers
+    const origFetchAll = ctx.UrlFetchApp.fetchAll.bind(ctx.UrlFetchApp);
+    ctx.UrlFetchApp.fetchAll = (reqs) => {
+      const hostReqs = Array.from(reqs || []);
+      if (hostReqs.some((r) => String(r.url || "").includes("/api/stock_rt/"))) {
+        rtFetchBatches.push(hostReqs.map((r) => ({ url: r.url, muteHttpExceptions: r.muteHttpExceptions, headers: r.headers })));
+      }
+      return origFetchAll(reqs);
+    };
+
+    const runRes = ctx.runDailyTechnicalDiagnosis(false, new Date("2026-12-02T15:05:00+08:00"));
+    assert.equal(runRes.ok, true);
+
+    // #7：只呼叫一次即時報價 fetchAll，請求數等於補抓清單檔數 (7 檔：2317 + 6 檔觀察股；不含 2330、2454、3008、TSE000、OTC000)
+    assert.equal(rtFetchBatches.length, 1, "即時報價補抓只能呼叫一次 fetchAll");
+    const rtUrls = rtFetchBatches[0].map((r) => r.url);
+    const expectedRtCodes = ["2317", "2382", "3017", "3231", "2308", "2357", "2603"];
+    assert.equal(rtUrls.length, expectedRtCodes.length, "請求數必須等於補抓清單檔數");
+    assert.deepEqual(
+      rtUrls.map((u) => decodeURIComponent(u.split("/api/stock_rt/")[1])),
+      expectedRtCodes,
+      "2330(list已補)、2454(日K已有今日)、3008(缺前一日)、TSE000/OTC000(大盤) 皆不可出現在補抓請求中"
+    );
+    for (const reqObj of rtFetchBatches[0]) {
+      assert.equal(reqObj.muteHttpExceptions, true);
+      assert.equal(reqObj.headers, undefined, "請求不得帶有自訂 User-Agent 或瀏覽器標頭");
+    }
+
+    // timings 驗證 (#8)
+    assert.equal(runRes.timings.realtimeRequested, 7);
+    assert.equal(runRes.timings.realtimeSynthesized, 2); // 2317 與 2382
+    assert.ok(typeof runRes.timings.realtimeFetchMs === "number" && runRes.timings.realtimeFetchMs >= 0);
+
+    // 補成功與未更新清單驗證
+    assert.deepEqual(Array.from(runRes.synthesizedCodes), ["2330", "2317", "2382"]);
+    assert.deepEqual(Array.from(runRes.unupdatedCodes), ["3008", "3017", "3231", "2308", "2357", "2603"]);
+    assert.equal(runRes.retryScheduled, true, "仍有未更新股票時照舊安排 30 分鐘重跑");
+
+    // 補值後的 K 線不寫入快取
+    assert.equal(cacheStore["OHLCV_2382_20261202_post"], undefined, "即時報價補值後的 K 線不得寫入快取");
+
+    // API 輸出與指標驗證 (#1 & #5)
+    const apiData = ctx.getMobileWatchlistData(true, "", "1");
+    const d2330 = apiData.diagnosis.holdings["2330"];
+    const d2454 = apiData.diagnosis.holdings["2454"];
+    const d2317 = apiData.diagnosis.holdings["2317"];
+    const d2382 = apiData.diagnosis.watchlist["2382"];
+    const d3017 = apiData.diagnosis.watchlist["3017"];
+
+    assert.equal(d2330.barSource, "盤中報價補值");
+    assert.equal(d2330.quoteSource, "list分頁", "用 list 補的維持 list分頁");
+    assert.equal(d2454.barSource, "旺得富日K");
+    assert.equal(d2454.quoteSource, "");
+    assert.equal(d2317.barSource, "盤中報價補值");
+    assert.equal(d2317.quoteSource, "即時報價", "list 過期退路改用即時報價補成功應標示即時報價");
+    assert.equal(d2317.close, 106);
+
+    assert.equal(d2382.date, "2026/12/02");
+    assert.equal(d2382.barSource, "盤中報價補值");
+    assert.equal(d2382.quoteSource, "即時報價");
+    assert.equal(d2382.close, 120);
+    assert.equal(d2382.volume, 19); // Math.round(18600 / 1000) = 19 張
+    assert.equal(d2382.ma20, 101, "MA20 應使用補進去的今日收盤 120 計算：(19*100 + 120)/20 = 101");
+
+    assert.equal(d3017.barSource, "資料未更新");
+    assert.equal(d3017.quoteSource, "");
+  }
+
+  // 4. HTTP 非 200、JSON 壞掉、fetchAll 拋錯 → 不補、不拋錯，重跑照常安排
+  {
+    let throwRtFetchAll = false;
+    const { ctx, logs } = loadBackend({
+      sheets: {
+        觀察清單: [
+          ["代號", "名稱", "加入日", "加入理由", "所屬題材", "預計進場價", "備註", "啟用"],
+          ["2382", "廣達", "2026/11/10", "AI", "AI", 110, "", "Y"],
+          ["3017", "奇鋐", "2026/11/10", "散熱", "AI", 100, "", "Y"],
+        ],
+      },
+      fetch: (url) => {
+        if (url.includes("/api/stock_rt/2382")) {
+          return { getResponseCode: () => 503, getContentText: () => "Service Unavailable" };
+        }
+        if (url.includes("/api/stock_rt/3017")) {
+          return { getResponseCode: () => 200, getContentText: () => "{corrupted_json" };
+        }
+        return makeKlineResp(barsToYesterday);
+      },
+    });
+
+    const origFetchAll = ctx.UrlFetchApp.fetchAll.bind(ctx.UrlFetchApp);
+    ctx.UrlFetchApp.fetchAll = (reqs) => {
+      const hostReqs = Array.from(reqs || []);
+      if (throwRtFetchAll && hostReqs.some((r) => String(r.url || "").includes("/api/stock_rt/"))) {
+        throw new Error("Simulated stock_rt timeout");
+      }
+      return origFetchAll(reqs);
+    };
+
+    // (4a) HTTP 503 與 JSON 壞掉
+    const resHttpAndJsonErr = ctx.runDailyTechnicalDiagnosis(false, new Date("2026-12-02T15:05:00+08:00"));
+    assert.equal(resHttpAndJsonErr.timings.realtimeRequested, 2);
+    assert.equal(resHttpAndJsonErr.timings.realtimeSynthesized, 0);
+    assert.deepEqual(Array.from(resHttpAndJsonErr.unupdatedCodes), ["2382", "3017"]);
+    assert.equal(resHttpAndJsonErr.retryScheduled, true);
+
+    // (4b) fetchAll 拋錯：記一行日誌，不拋錯，重跑照常安排
+    throwRtFetchAll = true;
+    const resFetchAllThrow = ctx.runDailyTechnicalDiagnosisRetry(new Date("2026-12-02T15:35:00+08:00"));
+    assert.equal(resFetchAllThrow.timings.realtimeRequested, 2);
+    assert.equal(resFetchAllThrow.timings.realtimeSynthesized, 0);
+    assert.deepEqual(Array.from(resFetchAllThrow.unupdatedCodes), ["2382", "3017"]);
+    assert.equal(resFetchAllThrow.retryScheduled, true);
+    assert.equal(resFetchAllThrow.retryCount, 2);
+    assert.ok(
+      logs.some((l) => l.includes("技術體檢即時報價補抓 fetchAll 失敗") && l.includes("Simulated stock_rt timeout")),
+      "fetchAll 拋錯時應記錄一行日誌"
+    );
+  }
+
+  // 8. 13:30 前執行不抓即時報價
+  {
+    let rtCalledBeforeClose = false;
+    const { ctx } = loadBackend({
+      sheets: {
+        觀察清單: [
+          ["代號", "名稱", "加入日", "加入理由", "所屬題材", "預計進場價", "備註", "啟用"],
+          ["2382", "廣達", "2026/11/10", "AI", "AI", 110, "", "Y"],
+        ],
+      },
+      fetch: (url) => {
+        if (url.includes("/api/stock_rt/")) {
+          rtCalledBeforeClose = true;
+        }
+        return makeKlineResp(barsToYesterday);
+      },
+    });
+
+    const preCloseRes = ctx.runDailyTechnicalDiagnosis(true, new Date("2026-12-02T13:20:00+08:00"));
+    assert.equal(rtCalledBeforeClose, false, "13:30 前執行不得抓取即時報價");
+    assert.equal(preCloseRes.timings.realtimeRequested, 0);
+    assert.equal(preCloseRes.timings.realtimeSynthesized, 0);
+  }
+});
+
+test("s21b 修正：NowDate 嚴格 ISO 與台北完整日期核對、單檔 try/catch 失敗邊界、第 45 欄 JSON 精簡為空時 quoteSource 標示未知", () => {
+  const { ctx: ctxPure } = loadBackend();
+  const prev130Days = ctxPure.alertTradingDays_("2026/12/02", 130).slice().reverse();
+  const barsToYesterday = prev130Days.map((d) => [d, 100, 102, 98, 100, 1000]);
+  const fetchedAt = "2026/12/03 15:00:00";
+
+  // =========================================================================
+  // 1. NowDate 只接受完整、可驗證的 ISO 日期時間，並以 Asia/Taipei 核對完整 yyyy/MM/dd
+  // =========================================================================
+  {
+    const baseQuotePayload = {
+      OpenPrice: 110,
+      HighPrice: 115,
+      LowPrice: 109,
+      Price: 114,
+      TotalVolume: 12000,
+    };
+
+    // (1a) 去年同月日加尾碼 (2025-12-03T14:30garbage) -> 無效
+    const qGarbage = ctxPure.buildDiagQuoteFromRealtime_(
+      Object.assign({}, baseQuotePayload, { NowDate: "2025-12-03T14:30garbage" }),
+      fetchedAt
+    );
+    assert.equal(qGarbage.dataTime, "-", "含尾碼的非標準字串必須視為無效，不得用部分正規式抽取月日");
+    assert.equal(qGarbage.reason, "data_time_not_today");
+    const synGarbage = ctxPure.synthesizeTodayBar_(barsToYesterday, qGarbage, "2026/12/03", {
+      prevTradingDay: "2026/12/02",
+      code: "2382",
+    });
+    assert.equal(synGarbage.synthesized, false);
+    assert.equal(synGarbage.reason, "data_time_not_today");
+
+    // (1b) 非法日曆日期 (2026-02-31T14:30:00+08:00) -> 無效
+    const qInvalidCal = ctxPure.buildDiagQuoteFromRealtime_(
+      Object.assign({}, baseQuotePayload, { NowDate: "2026-02-31T14:30:00+08:00" }),
+      "2026/03/03 15:00:00"
+    );
+    assert.equal(qInvalidCal.dataTime, "-", "非法日曆日期 2026-02-31 必須視為無效（不可溢位成 03/03）");
+    assert.equal(qInvalidCal.reason, "data_time_not_today");
+
+    // (1c) 去年同月日的合法 ISO (2025-12-03T14:30:00+08:00) -> 不同日、無效
+    const qLastYear = ctxPure.buildDiagQuoteFromRealtime_(
+      Object.assign({}, baseQuotePayload, { NowDate: "2025-12-03T14:30:00+08:00" }),
+      fetchedAt
+    );
+    assert.equal(qLastYear.dataTime, "-", "去年同月日的合法 ISO 因年份不同，必須視為不同日無效");
+    assert.equal(qLastYear.reason, "data_time_not_today");
+
+    // (1d) 時區跨日：UTC 字串換算到台北後是隔天或前一天 -> 依台北日期判斷
+    // - 2026-12-03T16:30:00Z = 台北 2026/12/04 00:30 (隔天) -> 與抓取日 2026/12/03 不同日、無效
+    const qUtcNextDay = ctxPure.buildDiagQuoteFromRealtime_(
+      Object.assign({}, baseQuotePayload, { NowDate: "2026-12-03T16:30:00Z" }),
+      fetchedAt
+    );
+    assert.equal(qUtcNextDay.dataTime, "-", "UTC 換算台北為隔天 (2026/12/04) 時必須視為不同日無效");
+    assert.equal(qUtcNextDay.reason, "data_time_not_today");
+
+    // - 2026-12-02T15:30:00Z = 台北 2026/12/02 23:30 (前一天) -> 與抓取日 2026/12/03 不同日、無效
+    const qUtcPrevDay = ctxPure.buildDiagQuoteFromRealtime_(
+      Object.assign({}, baseQuotePayload, { NowDate: "2026-12-02T15:30:00Z" }),
+      fetchedAt
+    );
+    assert.equal(qUtcPrevDay.dataTime, "-", "UTC 換算台北為前一天 (2026/12/02) 時必須視為不同日無效");
+    assert.equal(qUtcPrevDay.reason, "data_time_not_today");
+
+    // - 2026-12-03T06:30:00Z = 台北 2026/12/03 14:30 (同一天) -> 有效
+    const qUtcSameDay = ctxPure.buildDiagQuoteFromRealtime_(
+      Object.assign({}, baseQuotePayload, { NowDate: "2026-12-03T06:30:00Z" }),
+      fetchedAt
+    );
+    assert.equal(qUtcSameDay.dataTime, "12/03 14:30", "UTC 換算台北為同一天 14:30 應有效");
+    assert.equal(qUtcSameDay.reason, undefined);
+
+    // (1e) 今天 14:30 的合法 ISO -> 有效
+    const qValidToday = ctxPure.buildDiagQuoteFromRealtime_(
+      Object.assign({}, baseQuotePayload, { NowDate: "2026-12-03T14:30:00+08:00" }),
+      fetchedAt
+    );
+    assert.equal(qValidToday.dataTime, "12/03 14:30");
+    assert.equal(qValidToday.reason, undefined);
+    const synValid = ctxPure.synthesizeTodayBar_(barsToYesterday, qValidToday, "2026/12/03", {
+      prevTradingDay: "2026/12/02",
+      code: "2382",
+    });
+    assert.equal(synValid.synthesized, true);
+    assert.equal(synValid.reason, "ok");
+  }
+
+  // =========================================================================
+  // 2. 每一檔的處理包在自己的失敗邊界內 (getResponseCode() 拋錯 / 不同日不呼叫 synthesizeTodayBar_)
+  // =========================================================================
+  {
+    const makeKlineResp = (bars) => ({
+      getResponseCode: () => 200,
+      getContentText: () =>
+        JSON.stringify({
+          chart: {
+            data: [
+              {
+                _ItemName: ["日期", "開", "高", "低", "收", "量"],
+                DataPrice: bars.map((b) => [b[0].replace(/\//g, ""), b[1], b[2], b[3], b[4], b[5]]),
+              },
+            ],
+          },
+        }),
+    });
+
+    const synthCalledInLoop = [];
+    const { ctx, logs } = loadBackend({
+      sheets: {
+        觀察清單: [
+          ["代號", "名稱", "加入日", "加入理由", "所屬題材", "預計進場價", "備註", "啟用"],
+          ["2382", "廣達", "2026/11/10", "AI", "AI", 110, "", "Y"],
+          ["3017", "奇鋐", "2026/11/10", "散熱", "AI", 100, "", "Y"],
+          ["3231", "緯創", "2026/11/10", "AI", "AI", 100, "", "Y"],
+        ],
+      },
+      fetch: (url) => {
+        if (url.includes("/api/stock_rt/2382")) {
+          // 模擬 getResponseCode() 直接拋錯
+          return {
+            getResponseCode: () => {
+              throw new Error("Simulated getResponseCode exception");
+            },
+            getContentText: () => "{}",
+          };
+        }
+        if (url.includes("/api/stock_rt/3017")) {
+          // 模擬去年同月日 NowDate (不同日，不交給 synthesizeTodayBar_)
+          return {
+            getResponseCode: () => 200,
+            getContentText: () =>
+              JSON.stringify({
+                NowDate: "2025-12-03T14:30:00+08:00",
+                OpenPrice: 105,
+                HighPrice: 110,
+                LowPrice: 104,
+                Price: 108,
+                TotalVolume: 9000,
+              }),
+          };
+        }
+        if (url.includes("/api/stock_rt/3231")) {
+          // 合法今日即時報價
+          return {
+            getResponseCode: () => 200,
+            getContentText: () =>
+              JSON.stringify({
+                NowDate: "2026-12-03T14:30:00.000+08:00",
+                OpenPrice: 110,
+                HighPrice: 116,
+                LowPrice: 109,
+                Price: 115,
+                TotalVolume: 15000,
+              }),
+          };
+        }
+        return makeKlineResp(barsToYesterday);
+      },
+    });
+
+    // 攔截 synthesizeTodayBar_ 確認即時報價階段 (第 2 階段 quote 非 undefined) 時，不同日的 3017 不會交給 synthesizeTodayBar_
+    const origSynth = ctx.synthesizeTodayBar_;
+    ctx.synthesizeTodayBar_ = (bars, quote, todayKey, opts) => {
+      if (quote && typeof quote === "object") {
+        synthCalledInLoop.push(opts && opts.code);
+      }
+      return origSynth(bars, quote, todayKey, opts);
+    };
+
+    const runRes = ctx.runDailyTechnicalDiagnosis(false, new Date("2026-12-03T15:05:00+08:00"));
+    assert.equal(runRes.ok, true, "單檔 getResponseCode() 拋錯時不得中斷體檢，整體仍應回傳 ok: true");
+    assert.equal(runRes.timings.realtimeRequested, 3);
+    assert.equal(runRes.timings.realtimeSynthesized, 1, "3231 應照常補值成功");
+    assert.deepEqual(Array.from(runRes.synthesizedCodes), ["3231"]);
+    assert.deepEqual(Array.from(runRes.unupdatedCodes), ["2382", "3017"], "拋錯的 2382 與不同日的 3017 皆列入 unupdatedCodes");
+    assert.equal(runRes.retryScheduled, true, "重跑照常安排");
+    assert.deepEqual(synthCalledInLoop, ["3231"], "NowDate 不同日的 3017 不交給 synthesizeTodayBar_");
+    assert.ok(
+      logs.some((l) => l.includes("code=2382") && l.includes("error_type=status_read_error") && !l.includes("Simulated")),
+      "單檔拋錯應記一行只含代號與錯誤類型的日誌"
+    );
+  }
+
+  // =========================================================================
+  // 3. 建議項：第 45 欄 JSON 若因過長而精簡成空字串，讀回時 quoteSource 標示為「未知」，不得誤標為 list分頁
+  // =========================================================================
+  {
+    const diagRt = ctxPure.computeStockDiagnosis_(
+      "2382",
+      { name: "廣達", scopeType: "觀察", market: "上市", barSource: "盤中報價補值", quoteSource: "即時報價" },
+      barsToYesterday.concat([["2026/12/03", 110, 116, 109, 115, 15]]),
+      barsToYesterday.concat([["2026/12/03", 110, 116, 109, 115, 15]])
+    );
+    assert.equal(diagRt.quoteSource, "即時報價");
+
+    // 驗證 serializeNextDayForSheet_ 在極小 maxLen 下回傳空字串 ""
+    const emptyJson = ctxPure.serializeNextDayForSheet_(diagRt.nextDay, 10, "即時報價");
+    assert.equal(emptyJson, "");
+
+    const rowWithEmptyJson = ctxPure.diagnosisToSheetRow_(diagRt, "2026/12/03 15:05:00");
+    rowWithEmptyJson[44] = ""; // 模擬第 45 欄 JSON 因超長精簡為空字串
+
+    const { ctx: ctxRead } = loadBackend({
+      sheets: {
+        技術體檢: [Array.from(ctxPure.DIAGNOSIS_HEADERS), rowWithEmptyJson],
+      },
+    });
+    const apiDiag = ctxRead.readDiagnosisForApi_(
+      ctxRead.SpreadsheetApp.getActiveSpreadsheet(),
+      [],
+      [{ code: "2382" }]
+    );
+    assert.equal(apiDiag.watchlist["2382"].barSource, "盤中報價補值");
+    assert.equal(
+      apiDiag.watchlist["2382"].quoteSource,
+      "未知",
+      "第 45 欄 JSON 為空字串時，讀回不得誤標為 list分頁，應標示為『未知』"
+    );
+  }
+});

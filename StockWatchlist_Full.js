@@ -10837,6 +10837,170 @@ function readIntradayQuotesForDiagnosis_(ss, preloadedListVals) {
 }
 
 /**
+ * s21：屬於「報價問題」而可列入收盤後旺得富即時報價 (stock_rt) 補抓清單之原因
+ * - 列入：missing_quote、update_time_not_today、update_time_before_1330、data_time_not_today、data_time_before_1330、ohlc_non_positive、ohlc_out_of_range、invalid_volume
+ * - 不列入：missing_prev_trading_day、index_no_synthesis、already_has_today、invalid_today_key、empty_bars
+ */
+var DIAG_REALTIME_FALLBACK_REASONS = {
+  missing_quote: true,
+  update_time_not_today: true,
+  update_time_before_1330: true,
+  data_time_not_today: true,
+  data_time_before_1330: true,
+  ohlc_non_positive: true,
+  ohlc_out_of_range: true,
+  invalid_volume: true
+};
+
+function shouldFallbackToRealtimeQuote_(synResult, code) {
+  var codeCheck = String(code || "").trim().toUpperCase();
+  if (!codeCheck || codeCheck === "TSE000" || codeCheck === "OTC000") return false;
+  if (!synResult || typeof synResult !== "object" || synResult.hasTodayBar) return false;
+  return Boolean(DIAG_REALTIME_FALLBACK_REASONS[String(synResult.reason || "")]);
+}
+
+/**
+ * s21 & s21b 純函式：將旺得富即時報價 (stock_rt) JSON 轉為與 list 分頁相同結構之 quote 物件
+ * - updateTime：本次抓取時間（台北時區完整日期時間）
+ * - dataTime：NowDate 必須完整符合 ISO 格式 ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?$ 且 new Date() 可解析，
+ *   並以 Asia/Taipei 換算完整 yyyy/MM/dd 核對必須等於抓取日 (fetchedAt 的台北日期)；不符合或不同日一律視為無效 (dataTime = "-"、reason = "data_time_not_today")，通過後才轉為 MM/dd HH:mm
+ * - open = OpenPrice、high = HighPrice、low = LowPrice、close = Price
+ * - volume = TotalVolume / 1000（張）
+ */
+function buildDiagQuoteFromRealtime_(json, fetchedAt) {
+  var d = json;
+  if (typeof d === "string") {
+    try {
+      d = JSON.parse(d);
+    } catch (eParse) {
+      return null;
+    }
+  }
+  if (!d || typeof d !== "object" || Array.isArray(d)) return null;
+
+  var updateTime = "";
+  var fetchedDateStr = "";
+  if (fetchedAt instanceof Date) {
+    if (!isNaN(fetchedAt.getTime())) {
+      var tpFetch = formatEpochToTaipei_(fetchedAt.getTime());
+      if (tpFetch) {
+        var fSec = ("0" + new Date(fetchedAt.getTime() + 8 * 3600000).getUTCSeconds()).slice(-2);
+        var fHh = ("0" + Math.floor(tpFetch.hhmm / 100)).slice(-2);
+        var fMm = ("0" + (tpFetch.hhmm % 100)).slice(-2);
+        updateTime = tpFetch.dateStr + " " + fHh + ":" + fMm + ":" + fSec;
+        fetchedDateStr = tpFetch.dateStr;
+      }
+    }
+  } else if (typeof fetchedAt === "string" && fetchedAt.trim()) {
+    updateTime = fetchedAt.trim();
+    var mUpLocal = updateTime.match(/^(\d{4})[\/\-](\d{2})[\/\-](\d{2})(?: (\d{2}):(\d{2})(?::(\d{2}))?)?$/);
+    if (mUpLocal) {
+      var uy = parseInt(mUpLocal[1], 10);
+      var umo = parseInt(mUpLocal[2], 10);
+      var uda = parseInt(mUpLocal[3], 10);
+      var uhh = mUpLocal[4] !== undefined ? parseInt(mUpLocal[4], 10) : 0;
+      var umm = mUpLocal[5] !== undefined ? parseInt(mUpLocal[5], 10) : 0;
+      var uss = mUpLocal[6] !== undefined ? parseInt(mUpLocal[6], 10) : 0;
+      if (isValidCalendarYmd_(uy, umo, uda) && uhh >= 0 && uhh <= 23 && umm >= 0 && umm <= 59 && uss >= 0 && uss <= 59) {
+        fetchedDateStr = mUpLocal[1] + "/" + mUpLocal[2] + "/" + mUpLocal[3];
+      }
+    } else {
+      var mUpIso = updateTime.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|([+-])(\d{2}):(\d{2}))$/);
+      if (mUpIso) {
+        var uiy = parseInt(mUpIso[1], 10);
+        var uimo = parseInt(mUpIso[2], 10);
+        var uida = parseInt(mUpIso[3], 10);
+        var uihh = parseInt(mUpIso[4], 10);
+        var uimm = parseInt(mUpIso[5], 10);
+        var uiss = mUpIso[6] !== undefined ? parseInt(mUpIso[6], 10) : 0;
+        var uOffOk = true;
+        if (mUpIso[8] !== "Z") {
+          var uOffH = parseInt(mUpIso[10], 10);
+          var uOffM = parseInt(mUpIso[11], 10);
+          if (uOffH > 14 || uOffM > 59) uOffOk = false;
+        }
+        if (uOffOk && isValidCalendarYmd_(uiy, uimo, uida) && uihh >= 0 && uihh <= 23 && uimm >= 0 && uimm <= 59 && uiss >= 0 && uiss <= 59) {
+          var dtUp = new Date(updateTime);
+          if (!isNaN(dtUp.getTime())) {
+            var tpUp = formatEpochToTaipei_(dtUp.getTime());
+            if (tpUp) fetchedDateStr = tpUp.dateStr;
+          }
+        }
+      }
+    }
+  }
+
+  var dataTime = "-";
+  var dataTimeReason = "data_time_not_today";
+  if (typeof d.NowDate === "string") {
+    var rawNowStr = d.NowDate.trim();
+    var mIso = rawNowStr.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|([+-])(\d{2}):(\d{2}))?$/);
+    if (mIso) {
+      var iy = parseInt(mIso[1], 10);
+      var imo = parseInt(mIso[2], 10);
+      var ida = parseInt(mIso[3], 10);
+      var ihh = parseInt(mIso[4], 10);
+      var imm = parseInt(mIso[5], 10);
+      var iss = mIso[6] !== undefined ? parseInt(mIso[6], 10) : 0;
+      var tzValid = true;
+      if (mIso[8] && mIso[8] !== "Z") {
+        var offH = parseInt(mIso[10], 10);
+        var offM = parseInt(mIso[11], 10);
+        if (offH > 14 || offM > 59) tzValid = false;
+      }
+      if (tzValid && isValidCalendarYmd_(iy, imo, ida) && ihh >= 0 && ihh <= 23 && imm >= 0 && imm <= 59 && iss >= 0 && iss <= 59) {
+        var isoToParse = mIso[8] ? rawNowStr : (rawNowStr + "+08:00");
+        var parsedDt = new Date(isoToParse);
+        if (!isNaN(parsedDt.getTime())) {
+          var nowTaipeiDate = "";
+          var nowTaipeiMdHm = "";
+          try {
+            nowTaipeiDate = Utilities.formatDate(parsedDt, "Asia/Taipei", "yyyy/MM/dd");
+            nowTaipeiMdHm = Utilities.formatDate(parsedDt, "Asia/Taipei", "MM/dd HH:mm");
+          } catch (eFmt) {
+            var tpFallback = formatEpochToTaipei_(parsedDt.getTime());
+            if (tpFallback) {
+              nowTaipeiDate = tpFallback.dateStr;
+              var fbHh = ("0" + Math.floor(tpFallback.hhmm / 100)).slice(-2);
+              var fbMm = ("0" + (tpFallback.hhmm % 100)).slice(-2);
+              nowTaipeiMdHm = tpFallback.mdStr + " " + fbHh + ":" + fbMm;
+            }
+          }
+          if (fetchedDateStr && nowTaipeiDate === fetchedDateStr && /^\d{2}\/\d{2} \d{2}:\d{2}$/.test(nowTaipeiMdHm)) {
+            dataTime = nowTaipeiMdHm;
+            dataTimeReason = "";
+          }
+        }
+      }
+    }
+  }
+
+  var parseRtVolNum_ = function(v) {
+    if (v === null || v === undefined || v === "" || v === "-" || typeof v === "boolean") return NaN;
+    if (typeof v === "number") return isFinite(v) ? v : NaN;
+    if (typeof v !== "string") return NaN;
+    var clean = v.replace(/,/g, "").trim();
+    if (!/^[+-]?\d+(?:\.\d+)?$/.test(clean)) return NaN;
+    var n = Number(clean);
+    return isFinite(n) ? n : NaN;
+  };
+  var totalVol = parseRtVolNum_(d.TotalVolume);
+  var volumeInLots = isFinite(totalVol) ? (totalVol / 1000) : "-";
+
+  var outQuote = {
+    updateTime: updateTime,
+    dataTime: dataTime,
+    open: (d.OpenPrice !== undefined && d.OpenPrice !== null && d.OpenPrice !== "") ? d.OpenPrice : "-",
+    high: (d.HighPrice !== undefined && d.HighPrice !== null && d.HighPrice !== "") ? d.HighPrice : "-",
+    low: (d.LowPrice !== undefined && d.LowPrice !== null && d.LowPrice !== "") ? d.LowPrice : "-",
+    close: (d.Price !== undefined && d.Price !== null && d.Price !== "") ? d.Price : "-",
+    volume: volumeInLots
+  };
+  if (dataTimeReason) outQuote.reason = dataTimeReason;
+  return outQuote;
+}
+
+/**
  * 2-3 純函式：均線指標 (MA5 / 10 / 20 / 60、排列狀態、MA20/MA60 今日扣抵價与未來3日平均扣抵價、斜率方向、糾結度、BIAS20)
  */
 function computeMAIndicators_(bars) {
@@ -12276,6 +12440,9 @@ function computeStockDiagnosis_(code, meta, bars, benchBars, signalCfg) {
     defensePriceText: defPriceTxt,
     defenseDistText: defDistTxt,
     barSource: String(meta.barSource || "旺得富日K"),
+    quoteSource: (meta.quoteSource !== undefined && meta.quoteSource !== null && String(meta.quoteSource) !== "")
+      ? String(meta.quoteSource)
+      : (String(meta.barSource || "") === "盤中報價補值" ? "list分頁" : ""),
     nextBreakMaText: nextDay && nextDay.breakMa ? nextDay.breakMa.text : "不可用",
     nextStandMaText: nextDay && nextDay.standMa ? nextDay.standMa.text : "不可用",
     nextBreakVolLowText: nextDay && nextDay.breakVolLow ? nextDay.breakVolLow.text : "不可用",
@@ -12290,7 +12457,7 @@ function computeStockDiagnosis_(code, meta, bars, benchBars, signalCfg) {
 /**
  * s13b #2：將 nextDay 序列化為「技術體檢」第 45 欄 JSON 字串（限制上限 4000 字元，絕不字串截斷，寫入前執行往返解析驗證）
  */
-function serializeNextDayForSheet_(nd, maxLen) {
+function serializeNextDayForSheet_(nd, maxLen, quoteSource) {
   if (!nd || typeof nd !== "object") return "";
   var limit = (typeof maxLen === "number" && maxLen > 0) ? maxLen : 4000;
   var numOrNull = function(v) { return (typeof v === "number" && isFinite(v)) ? v : null; };
@@ -12303,6 +12470,7 @@ function serializeNextDayForSheet_(nd, maxLen) {
   var ne = nd.nearestExit || {};
   var ni = nd.nearestEntry || {};
   var ep = nd.entryPriceDiff || {};
+  var qSrcVal = String(quoteSource !== undefined && quoteSource !== null ? quoteSource : (nd.quoteSource || "")).slice(0, 20);
 
   var payload = {
     isConditional: true,
@@ -12390,6 +12558,7 @@ function serializeNextDayForSheet_(nd, maxLen) {
     },
     summaryText: String(nd.summaryText || "明日 出場 -／入場 -")
   };
+  if (qSrcVal) payload.quoteSource = qSrcVal;
 
   var jsonStr = JSON.stringify(payload);
 
@@ -12493,7 +12662,8 @@ function diagnosisToSheetRow_(d, updatedAt) {
   var codeCell = /^\d+$/.test(d.code) ? ("'" + d.code) : intelStr_(d.code, 20);
   var normDate = normalizeDiagnosisDateCell_(d.date);
   var dateCell = /^\d{4}\/\d{2}\/\d{2}$/.test(normDate) ? ("'" + normDate) : intelStr_(normDate, 16);
-  var ndJson = d.nextDay ? serializeNextDayForSheet_(d.nextDay, 4000) : "";
+  var qSrcForRow = (d.barSource === "盤中報價補值") ? String(d.quoteSource || "list分頁") : String(d.quoteSource || "");
+  var ndJson = d.nextDay ? serializeNextDayForSheet_(d.nextDay, 4000, qSrcForRow) : "";
   return [
     codeCell,
     intelStr_(d.name, 40),
@@ -12655,6 +12825,18 @@ function readDiagnosisForApi_(ss, holdingsStocks, watchlistItems) {
         summaryText: unq(r[43]) || "明日 出場 -／入場 -"
       };
     }
+    var qSrc = "";
+    if (bSrc === "盤中報價補值") {
+      if (parsedNextDay && typeof parsedNextDay.quoteSource === "string" && parsedNextDay.quoteSource) {
+        qSrc = parsedNextDay.quoteSource;
+      } else if (!rawNdJson) {
+        qSrc = "未知";
+      } else {
+        qSrc = "list分頁";
+      }
+    } else if (bSrc !== "資料未更新" && bSrc !== "資料過期" && parsedNextDay && typeof parsedNextDay.quoteSource === "string" && parsedNextDay.quoteSource) {
+      qSrc = parsedNextDay.quoteSource;
+    }
     byCode[c] = {
       code: c,
       name: unq(r[1]),
@@ -12692,6 +12874,7 @@ function readDiagnosisForApi_(ss, holdingsStocks, watchlistItems) {
       defenseDistText: unq(r[33]),
       updatedAt: stamp,
       barSource: bSrc,
+      quoteSource: qSrc,
       nextDay: parsedNextDay
     };
   });
@@ -13275,6 +13458,9 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
     readQuotesMs: 0,
     fetchOhlcvMs: 0,
     ohlcvTimings: null,
+    realtimeFetchMs: 0,
+    realtimeRequested: 0,
+    realtimeSynthesized: 0,
     readExistingSheetMs: 0,
     computeIndicatorsMs: 0,
     writeSheetMs: 0,
@@ -13333,6 +13519,105 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
   }
 
   var stamp = Utilities.formatDate(now, "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
+
+  // s21：收盤後先以 list 分頁報價 (quotesByCode) 呼叫 synthesizeTodayBar_；
+  // 若仍缺今日 K 棒且原因屬於報價問題，列入即時報價補抓清單，以一次 UrlFetchApp.fetchAll 平行抓取 stock_rt 再呼叫同一個 synthesizeTodayBar_
+  var synByCode = {};
+  if (isAfterClose) {
+    var rtFallbackCodes = [];
+    var rtFallbackSeen = {};
+    targets.forEach(function(t) {
+      var rawBars1 = ohlcvRes.ohlcv[t.code] || [];
+      var syn1 = synthesizeTodayBar_(rawBars1, quotesByCode[t.code], todayKey, {
+        prevTradingDay: prevTradingDay,
+        code: t.code
+      });
+      synByCode[t.code] = {
+        syn: syn1,
+        quoteSource: syn1.synthesized ? "list分頁" : ""
+      };
+      if (shouldFallbackToRealtimeQuote_(syn1, t.code) && !rtFallbackSeen[t.code]) {
+        rtFallbackSeen[t.code] = true;
+        rtFallbackCodes.push(t.code);
+      }
+    });
+
+    if (rtFallbackCodes.length > 0) {
+      timings.realtimeRequested = rtFallbackCodes.length;
+      var rtRequests = rtFallbackCodes.map(function(c) {
+        return {
+          url: "https://wantrich.chinatimes.com/api/stock_rt/" + encodeURIComponent(c),
+          muteHttpExceptions: true
+        };
+      });
+      var rtResps = null;
+      var tRt0 = Date.now();
+      try {
+        rtResps = UrlFetchApp.fetchAll(rtRequests);
+      } catch (eRtAll) {
+        Logger.log("技術體檢即時報價補抓 fetchAll 失敗: " + ((eRtAll && eRtAll.message) || eRtAll));
+        rtResps = null;
+      }
+      timings.realtimeFetchMs = Date.now() - tRt0;
+
+      if (Array.isArray(rtResps)) {
+        for (var rti = 0; rti < rtFallbackCodes.length; rti++) {
+          var rtCode = rtFallbackCodes[rti];
+          var rtErrType = "response_error";
+          try {
+            var rtRes = rtResps[rti];
+            rtErrType = "status_read_error";
+            if (!rtRes || typeof rtRes.getResponseCode !== "function") {
+              continue;
+            }
+            var rtStatus = rtRes.getResponseCode();
+            if (rtStatus !== 200) {
+              continue;
+            }
+            rtErrType = "content_read_error";
+            var rtRawText = rtRes.getContentText();
+            rtErrType = "json_parse_error";
+            var rtParsed = JSON.parse(rtRawText);
+            rtErrType = "quote_build_error";
+            var rtQuote = buildDiagQuoteFromRealtime_(rtParsed, stamp);
+            if (!rtQuote || rtQuote.dataTime === "-") {
+              synByCode[rtCode] = {
+                syn: {
+                  bars: (ohlcvRes.ohlcv[rtCode] || []).slice(),
+                  synthesized: false,
+                  hasTodayBar: false,
+                  barSource: "資料未更新",
+                  reason: (rtQuote && rtQuote.reason) || "data_time_not_today"
+                },
+                quoteSource: ""
+              };
+              continue;
+            }
+            rtErrType = "synthesize_error";
+            var syn2 = synthesizeTodayBar_(ohlcvRes.ohlcv[rtCode] || [], rtQuote, todayKey, {
+              prevTradingDay: prevTradingDay,
+              code: rtCode
+            });
+            if (syn2 && syn2.synthesized) {
+              synByCode[rtCode] = {
+                syn: syn2,
+                quoteSource: "即時報價"
+              };
+              timings.realtimeSynthesized++;
+            } else if (syn2) {
+              synByCode[rtCode] = {
+                syn: syn2,
+                quoteSource: ""
+              };
+            }
+          } catch (eRtItem) {
+            Logger.log("技術體檢即時報價單檔處理失敗: code=" + rtCode + " error_type=" + rtErrType);
+          }
+        }
+      }
+    }
+  }
+
   var rowsOut = [];
   var freshCount = 0;
   var staleCount = 0;
@@ -13377,13 +13662,16 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
       var rawBars = ohlcvRes.ohlcv[t.code] || [];
       var bars = rawBars;
       var barSource = "旺得富日K";
+      var quoteSource = "";
       // s13d #3：「當日資料」的定義全天一致，freshCount 只計算最新 K 棒日期等於今天的股票（13:30 之前也一樣）
       var rawLastDate = rawBars.length ? String((rawBars[rawBars.length - 1] && rawBars[rawBars.length - 1][0]) || "").trim() : "";
       var isFreshToday = (rawLastDate === todayKey);
       if (isAfterClose) {
-        var syn = synthesizeTodayBar_(rawBars, quotesByCode[t.code], todayKey, { prevTradingDay: prevTradingDay, code: t.code });
+        var synEntry = synByCode[t.code];
+        var syn = synEntry ? synEntry.syn : synthesizeTodayBar_(rawBars, quotesByCode[t.code], todayKey, { prevTradingDay: prevTradingDay, code: t.code });
         bars = syn.bars;
         barSource = syn.barSource;
+        quoteSource = syn.synthesized ? ((synEntry && synEntry.quoteSource) || "list分頁") : "";
         isFreshToday = Boolean(syn.hasTodayBar);
         if (syn.synthesized) {
           synthesizedCodes.push(t.code);
@@ -13398,7 +13686,7 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
       if (bars.length) {
         // R1-7 (s4 #4) & F-DIAG #5：大盤指數缺失或無當天資料時不得以另一市場指數或昨天資料替代，使 RS 標記為「不可用」
         var bench = t.market === "上櫃" ? otcBars : tseBars;
-        var metaWithSource = Object.assign({}, t, { barSource: barSource });
+        var metaWithSource = Object.assign({}, t, { barSource: barSource, quoteSource: quoteSource });
         try {
           d = computeStockDiagnosis_(t.code, metaWithSource, bars, bench, CONFIG.SIGNAL);
           if (d) {
@@ -13408,6 +13696,7 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
               // s12b #6：舊資料列要標示過期，不得算進當日成功 (freshCount)
               var staleStamp = "資料過期（原資料日 " + (d.date || "未知") + "）";
               d.barSource = "資料未更新";
+              d.quoteSource = "";
               d.updatedAt = staleStamp;
               rowForSheet = diagnosisToSheetRow_(d, staleStamp);
             }
