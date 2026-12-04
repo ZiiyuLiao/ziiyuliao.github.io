@@ -193,7 +193,7 @@ function getQuoteDataDate_(d) {
  * 股號正規化：純數字且不足 4 碼者補 0 (例如 50 -> 0050)，去除 ".0"，轉大寫
  */
 function normalizeCode_(val) {
-  var s = String(val === null || val === undefined ? "" : val).replace(/\.0$/, "").trim().toUpperCase();
+  var s = String(val === null || val === undefined ? "" : val).trim().replace(/^'+/, "").replace(/\.0$/, "").trim().toUpperCase();
   if (/^\d{1,3}$/.test(s)) s = ("0000" + s).slice(-4);
   return s;
 }
@@ -9057,7 +9057,10 @@ var ALERT_CFG_DEFAULTS = [
 ];
 
 function alertPad_(n) { return ("0" + n).slice(-2); }
-function alertTodayKey_() { return Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd"); }
+function alertTodayKey_(optNow) {
+  var d = (optNow && typeof optNow.getTime === "function" && !isNaN(optNow.getTime())) ? optNow : new Date();
+  return Utilities.formatDate(d, "Asia/Taipei", "yyyy/MM/dd");
+}
 
 /** 各種日期寫法統一成 yyyy/MM/dd：民國 1151124、115/11/24、西元 2026/11/24、20261124。看不懂回傳空字串。 */
 function alertDate_(raw) {
@@ -9103,7 +9106,16 @@ function alertFetch_(url, options) {
   if (options) Object.keys(options).forEach(function (k) { opt[k] = options[k]; });
   var res = UrlFetchApp.fetch(url, opt);
   var status = res.getResponseCode();
-  if (status !== 200) return { ok: false, status: status, json: null };
+  if (status !== 200) {
+    var loc = "";
+    if (status >= 300 && status < 400 && options && options.followRedirects === false) {
+      try {
+        var h = res.getAllHeaders ? res.getAllHeaders() : {};
+        loc = String((h && (h.Location || h.location)) || "").slice(0, 120);
+      } catch (eH) {}
+    }
+    return { ok: false, status: status, json: null, location: loc };
+  }
   try { return { ok: true, status: status, json: JSON.parse(res.getContentText()) }; }
   catch (e) { return { ok: false, status: status, json: null, error: "not_json" }; }
 }
@@ -9197,10 +9209,170 @@ function alertParseTpex_(json, type, today) {
   }).filter(Boolean);
 }
 
+/**
+ * s26 §1 & §2 & s26b §1：以白名單驗證證交所 RWD 日期區間端點回應格式是否合法
+ * 只在下列情況回傳 true：
+ * 1. stat 完全等於 "OK"，且 fields 為陣列並包含該類型必要欄位（注意：證券代號、證券名稱、注意交易資訊、日期；處置：公布日期、證券代號、證券名稱、處置起迄時間），且 data 為陣列（空陣列代表合法的「查無資料」）。
+ * 2. 或 stat 完全等於白名單中的查無資料訊息（"很抱歉，沒有符合條件的資料!" 或 "查無資料"）。
+ */
+var ALERT_TWSE_NO_DATA_STATS_ = [
+  "很抱歉，沒有符合條件的資料!",
+  "查無資料"
+];
+
+function alertIsValidTwseWebJson_(json, kind) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return false;
+  if (typeof json.stat !== "string") return false;
+  var stat = json.stat.trim();
+  if (ALERT_TWSE_NO_DATA_STATS_.indexOf(stat) >= 0) {
+    if (json.data !== undefined && !Array.isArray(json.data)) return false;
+    return true;
+  }
+  if (stat !== "OK") return false;
+  if (!Array.isArray(json.fields) || !Array.isArray(json.data)) return false;
+  var fieldSet = {};
+  for (var i = 0; i < json.fields.length; i++) {
+    fieldSet[String(json.fields[i]).trim()] = true;
+  }
+  var requiredFields = (kind === "punish" || kind === "處置")
+    ? ["公布日期", "證券代號", "證券名稱", "處置起迄時間"]
+    : ["證券代號", "證券名稱", "注意交易資訊", "日期"];
+  for (var j = 0; j < requiredFields.length; j++) {
+    if (!fieldSet[requiredFields[j]]) return false;
+  }
+  return true;
+}
+
+/**
+ * s26c §2：驗證 yyyy/MM/dd 字串是否為真實存在的日曆日期
+ * - 年份在 2000–2100 之間
+ * - 月份 1–12
+ * - 日期不超過該月天數（考慮閏年）
+ */
+function alertIsRealDateKey_(key) {
+  var m = String(key === null || key === undefined ? "" : key).match(/^(\d{4})\/(\d{2})\/(\d{2})$/);
+  if (!m) return false;
+  var y = parseInt(m[1], 10);
+  var mo = parseInt(m[2], 10);
+  var d = parseInt(m[3], 10);
+  if (y < 2000 || y > 2100) return false;
+  if (mo < 1 || mo > 12) return false;
+  if (d < 1) return false;
+  var daysInMonths = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  var isLeap = (y % 4 === 0 && y % 100 !== 0) || (y % 400 === 0);
+  var maxDay = (mo === 2 && isLeap) ? 29 : daysInMonths[mo - 1];
+  return d <= maxDay;
+}
+
+/**
+ * s26c §2：每日主要來源逐列嚴格檢查（通過 alertIsValidTwseWebJson_ 之後、解析之前執行）
+ * - 任何一列不合格即整份視為 invalid_rows 走備援，只回傳第一個不合格的原因代碼（不含原文）
+ */
+function alertValidateTwseWebRows_(json, kind, fromKey, toKey) {
+  if (!json || !Array.isArray(json.data) || json.data.length === 0) {
+    return { ok: true, reason: "" };
+  }
+  if (!Array.isArray(json.fields)) {
+    return { ok: false, reason: "missing_fields" };
+  }
+  var isPunish = (kind === "punish" || kind === "處置");
+  var fields = json.fields.map(function (f) { return String(f === null || f === undefined ? "" : f).trim(); });
+  var codeIdx = fields.indexOf("證券代號");
+  var dateIdx = isPunish ? fields.indexOf("公布日期") : fields.indexOf("日期");
+  var periodIdx = isPunish ? fields.indexOf("處置起迄時間") : -1;
+  if (codeIdx < 0 || dateIdx < 0 || (isPunish && periodIdx < 0)) {
+    return { ok: false, reason: "missing_required_field_index" };
+  }
+
+  for (var i = 0; i < json.data.length; i++) {
+    var row = json.data[i];
+    if (!Array.isArray(row)) {
+      return { ok: false, reason: "row_not_array" };
+    }
+    var code = normalizeCode_(row[codeIdx]);
+    if (!code) {
+      return { ok: false, reason: "empty_code" };
+    }
+    var dateKey = alertDate_(row[dateIdx]);
+    if (!alertIsRealDateKey_(dateKey)) {
+      return { ok: false, reason: "invalid_date" };
+    }
+    if ((fromKey && dateKey < fromKey) || (toKey && dateKey > toKey)) {
+      return { ok: false, reason: "date_out_of_range" };
+    }
+    if (isPunish) {
+      var per = alertSplitPeriod_(row[periodIdx]);
+      if (!alertIsRealDateKey_(per.start) || !alertIsRealDateKey_(per.end) || per.start > per.end) {
+        return { ok: false, reason: "invalid_disposition_period" };
+      }
+    }
+  }
+  return { ok: true, reason: "" };
+}
+
+/**
+ * s26 §1 & §2、s26b §1–§2、s26c §2：上市注意與上市處置主要來源改用證交所 RWD 日期區間端點，主要來源失敗時備援 OpenAPI
+ * - 主要來源傳入 { followRedirects: false }，不自動跟隨 3xx 轉址
+ * - 通過結構白名單後逐列檢查代號、真實日曆日期（且在查詢區間內）與處置起迄真實日期；任何一列不合格即整份視為 invalid_rows 走備援
+ */
+function alertFetchTwseWithFallback_(kind, today) {
+  var isPunish = kind === "punish";
+  var type = isPunish ? "處置" : "注意";
+  var daysBack = isPunish ? -40 : -6;
+  var fromKey = alertShiftDays_(today, daysBack);
+  var startDate = fromKey.replace(/\//g, "");
+  var endDate = today.replace(/\//g, "");
+  var rwdPath = isPunish ? "punish" : "notice";
+  var rwdUrl = "https://www.twse.com.tw/rwd/zh/announcement/" + rwdPath + "?startDate=" + startDate + "&endDate=" + endDate + "&response=json";
+
+  var f = alertFetchRetry_(rwdUrl, 3, { followRedirects: false });
+  var rwdRowFailReason = "";
+  if (f && f.ok && alertIsValidTwseWebJson_(f.json, rwdPath)) {
+    var rowCheck = alertValidateTwseWebRows_(f.json, rwdPath, fromKey, today);
+    if (rowCheck.ok) {
+      return {
+        rows: alertParseTwseWeb_(f.json, type, today),
+        url: rwdUrl,
+        source: "rwd_range",
+        ok: true
+      };
+    }
+    rwdRowFailReason = rowCheck.reason || "invalid_rows";
+    Logger.log("alertFetchTwseWithFallback_ 主要來源資料列驗證未通過 (" + rwdPath + "): reason=" + rwdRowFailReason);
+  }
+
+  var rwdFailReason = !f
+    ? "no_response"
+    : (!f.ok ? ("HTTP_" + f.status) : (rwdRowFailReason ? "invalid_rows" : "invalid_format"));
+  var openApiUrl = ALERT_TWSE_BASE + "/" + rwdPath;
+  var fb = alertFetch_(openApiUrl);
+  if (!fb.ok) {
+    throw new Error("主要來源(" + rwdFailReason + ")與備援OpenAPI(HTTP " + fb.status + ")皆失敗");
+  }
+  var openApiParser = isPunish ? alertParseTwsePunish_ : alertParseTwseNotice_;
+  var fbRows = openApiParser(fb.json, today);
+  if (!isPunish && fbRows.length === 0) {
+    return {
+      rows: [],
+      url: openApiUrl,
+      source: "openapi_placeholder_empty",
+      ok: false,
+      fallbackNote: "備援OpenAPI僅回占位或空資料(主要來源:" + rwdFailReason + ")"
+    };
+  }
+  return {
+    rows: fbRows,
+    url: openApiUrl,
+    source: "openapi_fallback",
+    ok: true,
+    fallbackNote: "備援OpenAPI(主要來源:" + rwdFailReason + ")"
+  };
+}
+
 function alertFetchTwse_(path, parser, today) {
   var f = alertFetch_(ALERT_TWSE_BASE + "/" + path);
   if (!f.ok) throw new Error("HTTP " + f.status);
-  return { rows: parser(f.json, today), url: ALERT_TWSE_BASE + "/" + path };
+  return { rows: parser(f.json, today), url: ALERT_TWSE_BASE + "/" + path, source: "openapi", ok: true };
 }
 function alertFetchTpex_(kind, type, today) {
   var s = type === "處置" ? alertShiftDays_(today, -40) : today;
@@ -9515,11 +9687,12 @@ function alertReadLogRows_(ss) {
 }
 
 /** 重新計算所有代號的風險等級，寫入「注意處置狀態」 */
-function alertRecomputeStatus_(ss) {
+function alertRecomputeStatus_(ss, optTodayKey) {
   var props = PropertiesService.getScriptProperties();
   var anchor = props.getProperty("ALERT_LAST_FETCH_DATE") || "";
   if (!anchor) return { ok: false, error: "no_anchor" };
-  var res = alertComputeStatus_(alertReadLogRows_(ss), alertReadCfg_(ss), anchor, alertTodayKey_(), props.getProperty("ALERT_FIRST_DATE") || "");
+  var todayKey = optTodayKey || alertTodayKey_();
+  var res = alertComputeStatus_(alertReadLogRows_(ss), alertReadCfg_(ss), anchor, todayKey, props.getProperty("ALERT_FIRST_DATE") || "");
   var sh = alertGetSheet_(ss, ALERT_STATUS_SHEET, ALERT_STATUS_HEADERS);
   sh.getRange("A:O").setNumberFormat("@");
   var last = sh.getLastRow();
@@ -9613,26 +9786,33 @@ function readAlertStatus_(ss, stocks) {
 }
 
 // ---- 每日抓取 ----
-function collectAttentionDisposition() {
-  var now = new Date();
-  var today = alertTodayKey_();
+function collectAttentionDisposition(nowOverride) {
+  var now = (nowOverride && typeof nowOverride.getTime === "function" && !isNaN(nowOverride.getTime())) ? nowOverride : new Date();
+  var today = alertTodayKey_(now);
   var hhmm = parseInt(Utilities.formatDate(now, "Asia/Taipei", "HHmm"), 10);
-  var report = [], all = [], twseNoticeOk = false;
+  var report = [], all = [], twseNoticeOk = false, twseNoticeSource = "failed";
 
   function run(label, fn) {
     try {
       var r = fn();
       (r.rows || []).forEach(function (x) { all.push(x); });
-      report.push(label + "：" + (r.rows || []).length + " 筆" + (r.url ? " [" + r.url + "]" : ""));
+      var srcTag = r.source ? ("來源=" + r.source + (r.fallbackNote ? "(" + r.fallbackNote + ")" : "")) : "";
+      var urlTag = r.url ? (" [" + r.url + (srcTag ? " | " + srcTag : "") + "]") : (srcTag ? " [" + srcTag + "]" : "");
+      if (label === "上市注意" && r.source) twseNoticeSource = r.source;
+      if (r.ok === false) {
+        report.push(label + "：0 筆（占位/無有效資料）" + urlTag);
+        return false;
+      }
+      report.push(label + "：" + (r.rows || []).length + " 筆" + urlTag);
       return true;
     } catch (e) {
       report.push(label + " 失敗：" + ((e && e.message) || e));
       return false;
     }
   }
-  twseNoticeOk = run("上市注意", function () { return alertFetchTwse_("notice", alertParseTwseNotice_, today); });
+  twseNoticeOk = run("上市注意", function () { return alertFetchTwseWithFallback_("notice", today); });
   run("上市預警", function () { return alertFetchTwse_("notetrans", alertParseTwseWarn_, today); });
-  run("上市處置", function () { return alertFetchTwse_("punish", alertParseTwsePunish_, today); });
+  run("上市處置", function () { return alertFetchTwseWithFallback_("punish", today); });
   run("上櫃注意", function () { return alertFetchTpex_("notice", "注意", today); });
   run("上櫃預警", function () { return alertFetchTpex_("warn", "預警", today); });
   run("上櫃處置", function () { return alertFetchTpex_("disposal", "處置", today); });
@@ -9641,6 +9821,7 @@ function collectAttentionDisposition() {
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(20000)) { Logger.log("注意處置：系統忙碌，稍後再試"); return { ok: false, error: "busy" }; }
   var added = 0, pruned = 0;
+  var pendingAlertNotices = [];
   try {
     var sh = alertGetSheet_(ss, ALERT_LOG_SHEET, ALERT_LOG_HEADERS);
     sh.getRange("A:I").setNumberFormat("@");
@@ -9680,15 +9861,77 @@ function collectAttentionDisposition() {
       if (!props.getProperty("ALERT_FIRST_DATE")) props.setProperty("ALERT_FIRST_DATE", today);
     }
     var st;
-    try { st = alertRetry_(function () { return alertRecomputeStatus_(ss); }, 3); }
+    try { st = alertRetry_(function () { return alertRecomputeStatus_(ss, today); }, 3); }
     catch (eSt) { st = { ok: false, error: String((eSt && eSt.message) || eSt) }; }   // 資料已寫入，狀態可稍後用 recomputeAlertStatus() 重算
     report.push("新增 " + added + " 筆、清除過期 " + pruned + " 筆；狀態重算：" + JSON.stringify(st));
+
+    // s26 §3：只在交易日且為當天最後一次執行（hhmm >= 2030，即 21:00 那次）時檢查來源異常
+    if (isTradingDay_(now) && hhmm >= 2030) {
+      var safeNoticeSrc = String(twseNoticeSource || "failed").replace(/[^0-9A-Za-z_-]/g, "_").slice(0, 40);
+      if (!twseNoticeOk) {
+        pendingAlertNotices.push({
+          cat: "待查證",
+          code: "",
+          name: "",
+          title: "【通知】注意處置：上市注意資料抓取失敗（" + today + "）",
+          summary: "日期 " + today + " 上市注意資料抓取失敗（source=" + safeNoticeSrc + ", count=0），基準日未推進，請確認證交所資料來源。",
+          value: "來源異常",
+          url: "",
+          src: "注意處置監控",
+          level: "官方",
+          tc: "",
+          verify: true
+        });
+      }
+      var recent2Days = alertTradingDays_(today, 2);
+      if (recent2Days.length >= 2) {
+        var countDay0 = 0, countDay1 = 0;
+        var allLogRows = keep.concat(fresh);
+        for (var li = 0; li < allLogRows.length; li++) {
+          var lr = allLogRows[li];
+          if (String(lr[1]) === "上市" && String(lr[2]) === "注意") {
+            var rowDate = String(lr[0]);
+            if (rowDate === recent2Days[0]) countDay0++;
+            else if (rowDate === recent2Days[1]) countDay1++;
+          }
+        }
+        if (countDay0 === 0 && countDay1 === 0) {
+          pendingAlertNotices.push({
+            cat: "待查證",
+            code: "",
+            name: "",
+            title: "【通知】注意處置：上市注意連續 2 個交易日 0 筆，請確認資料來源",
+            summary: "最近 2 個交易日（" + recent2Days[1] + "、" + recent2Days[0] + "）於注意處置紀錄中之上市注意皆為 0 筆（source=" + safeNoticeSrc + ", " + recent2Days[1] + "=0, " + recent2Days[0] + "=0），請確認資料來源。",
+            value: "連續0筆異常",
+            url: "",
+            src: "注意處置監控",
+            level: "官方",
+            tc: "",
+            verify: true
+          });
+        }
+      }
+    }
   } finally {
     lock.releaseLock();
   }
+
+  // s26 §3：全域鎖放開之後，再用一般方式呼叫 writeIntelPart_ 寫入【通知】（不附 url，失敗只記日誌）
+  if (pendingAlertNotices.length > 0) {
+    try {
+      var alertNoticeRes = writeIntelPart_("通知", today, "盤後", pendingAlertNotices);
+      if (!alertNoticeRes || alertNoticeRes.ok !== true) {
+        var safeAlertNoticeErr = String((alertNoticeRes && alertNoticeRes.error) || "unknown").replace(/[^0-9A-Za-z_:-]/g, "_").slice(0, 60);
+        Logger.log("⚠️ 注意處置寫入【通知】未成功: error=" + safeAlertNoticeErr);
+      }
+    } catch (eAlertNotice) {
+      Logger.log("⚠️ 注意處置寫入【通知】失敗: " + String((eAlertNotice && eAlertNotice.message) || eAlertNotice));
+    }
+  }
+
   Logger.log("注意/處置資料更新\n" + report.join("\n"));
   try { ss.toast("新增 " + added + " 筆，細節請看「執行紀錄」", "注意處置", 6); } catch (e) {}
-  return { ok: true, added: added, report: report };
+  return { ok: true, added: added, twseNoticeOk: twseNoticeOk, twseNoticeSource: twseNoticeSource, report: report };
 }
 
 /** 只測試各來源抓不抓得到、格式對不對，不寫入任何資料。第一次使用請先跑這個，看「執行紀錄」。 */
@@ -9698,14 +9941,14 @@ function testAttentionFetch() {
   function t(label, fn) {
     try {
       var r = fn();
-      lines.push("✅ " + label + "：" + r.rows.length + " 筆；來源 " + (r.url || ""));
+      lines.push("✅ " + label + "：" + r.rows.length + " 筆；來源 " + (r.url || "") + (r.source ? " (" + r.source + ")" : ""));
       if (r.rows.length) lines.push("   範例：" + JSON.stringify(r.rows[0]));
       if (r.tried) lines.push("   嘗試過：" + r.tried.join(" | "));
     } catch (e) { lines.push("❌ " + label + "：" + ((e && e.message) || e)); }
   }
-  t("上市注意", function () { return alertFetchTwse_("notice", alertParseTwseNotice_, today); });
+  t("上市注意", function () { return alertFetchTwseWithFallback_("notice", today); });
   t("上市預警", function () { return alertFetchTwse_("notetrans", alertParseTwseWarn_, today); });
-  t("上市處置", function () { return alertFetchTwse_("punish", alertParseTwsePunish_, today); });
+  t("上市處置", function () { return alertFetchTwseWithFallback_("punish", today); });
   t("上櫃注意", function () { return alertFetchTpex_("notice", "注意", today); });
   t("上櫃預警", function () { return alertFetchTpex_("warn", "預警", today); });
   t("上櫃處置", function () { return alertFetchTpex_("disposal", "處置", today); });
@@ -9804,20 +10047,26 @@ function alertChunks_(from, to, span) {
 }
 
 /** 帶重試的查詢：證交所偶爾回 307/429/5xx (防爬或暫時性)，等一下再試。回傳 alertFetch_ 同格式 */
-function alertFetchRetry_(url, tries) {
+function alertFetchRetry_(url, tries, options) {
   var last = null;
   for (var i = 0; i < (tries || 3); i++) {
     if (i > 0) Utilities.sleep(1500 * i);
-    try { last = alertFetch_(url); } catch (e) { last = { ok: false, status: 0, json: null, error: String((e && e.message) || e) }; }
+    try { last = alertFetch_(url, options); } catch (e) { last = { ok: false, status: 0, json: null, error: String((e && e.message) || e) }; }
     if (last.ok) return last;
     if (last.status === 404 || last.status === 400) break;   // 網址本身有問題，重試沒有用
   }
   if (last && last.status >= 300 && last.status < 400) {      // 把轉址目的地記下來，方便判斷是不是被導到驗證頁
-    try {
-      var r = UrlFetchApp.fetch(url, { muteHttpExceptions: true, followRedirects: false });
-      var h = r.getAllHeaders ? r.getAllHeaders() : {};
-      last.error = "redirect→" + String(h.Location || h.location || "").slice(0, 120);
-    } catch (e2) {}
+    if (options && options.followRedirects === false) {
+      if (last.location) {
+        Logger.log("alertFetchRetry_ 轉址診斷 (" + last.status + "): redirect→" + String(last.location).slice(0, 120));
+      }
+    } else {
+      try {
+        var r = UrlFetchApp.fetch(url, { muteHttpExceptions: true, followRedirects: false });
+        var h = r.getAllHeaders ? r.getAllHeaders() : {};
+        last.error = "redirect→" + String(h.Location || h.location || "").slice(0, 120);
+      } catch (e2) {}
+    }
   }
   return last;
 }

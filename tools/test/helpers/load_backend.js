@@ -106,6 +106,9 @@ function createMockSheet(name, rows = [], formulas = null) {
       return rangeObj;
     },
     setFrozenRows() {},
+    setColumnWidth() {
+      return this;
+    },
     hideSheet() {
       this._hidden = true;
       return this;

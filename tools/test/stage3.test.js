@@ -5857,3 +5857,858 @@ test("s25b 修正驗證：除錯日誌只寫固定文字與白名單代碼（fet
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("s26 上市注意與處置改用證交所日期區間端點、備援 OpenAPI 占位資料不算成功、華通端到端（高風險->即將處置->處置中）與 21:00 來源異常鎖外通知（涵蓋 1~5 項）", () => {
+  const s26Fixtures = JSON.parse(
+    fs.readFileSync(path.resolve(__dirname, "fixtures", "s26_twse_rwd_fixtures.json"), "utf8")
+  );
+
+  // =========================================================================
+  // 1. 主要來源回 3 天的上市注意 -> 全部寫入；同一份資料再跑一次 -> 0 筆新增（去重）
+  // =========================================================================
+  {
+    const requestedUrls = [];
+    const { ctx, sheetMap } = loadBackend({
+      fetch: (url) => {
+        requestedUrls.push(url);
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/notice")) {
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify(s26Fixtures.noticeRange3Days),
+          };
+        }
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/punish")) {
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify(s26Fixtures.noticeEmpty),
+          };
+        }
+        return { getResponseCode: () => 200, getContentText: () => "[]" };
+      },
+    });
+
+    const runTime = new Date("2026-12-03T19:05:00+08:00");
+    const res1 = ctx.collectAttentionDisposition(runTime);
+    assert.equal(res1.ok, true);
+    assert.equal(res1.twseNoticeOk, true);
+    assert.equal(res1.twseNoticeSource, "rwd_range");
+    assert.equal(res1.added, 5, "3 天共 5 筆上市注意應全部寫入");
+    assert.ok(
+      requestedUrls.some((u) =>
+        u.includes("https://www.twse.com.tw/rwd/zh/announcement/notice?startDate=20261127&endDate=20261203&response=json")
+      ),
+      "上市注意主要來源應查詢往前 6 個日曆日（共 7 天）區間"
+    );
+    assert.ok(
+      requestedUrls.some((u) =>
+        u.includes("https://www.twse.com.tw/rwd/zh/announcement/punish?startDate=20261024&endDate=20261203&response=json")
+      ),
+      "上市處置主要來源應查詢往前 40 個日曆日區間"
+    );
+    assert.ok(
+      Array.from(res1.report).some((line) => line.includes("上市注意：5 筆") && line.includes("來源=rwd_range")),
+      "回報字串必須記錄使用的是 rwd_range 主要來源"
+    );
+
+    const logSh = sheetMap["注意處置紀錄"];
+    assert.equal(logSh.getLastRow(), 6, "表頭 1 列 + 5 筆注意資料列 = 6 列");
+    const props = ctx.PropertiesService.getScriptProperties();
+    assert.equal(props.getProperty("ALERT_LAST_FETCH_DATE"), "2026/12/03", "基準日應推進至 2026/12/03");
+
+    // 同一份資料再跑一次 -> 0 筆新增（去重）
+    const resDup = ctx.collectAttentionDisposition(runTime);
+    assert.equal(resDup.ok, true);
+    assert.equal(resDup.added, 0, "同一份資料再跑一次必須為 0 筆新增");
+    assert.equal(logSh.getLastRow(), 6, "總列數維持不變");
+  }
+
+  // =========================================================================
+  // 2. 主要來源回 307（重試後仍失敗）-> 改用 OpenAPI：
+  //   (2a) OpenAPI 只有占位資料 -> twseNoticeOk = false、基準日不前進
+  //   (2b) OpenAPI 有真實資料 -> twseNoticeOk = true、基準日前進
+  // =========================================================================
+  {
+    let openApiMode = "placeholder";
+    let rwdNoticeCalls = 0;
+    const { ctx } = loadBackend({
+      properties: {
+        ALERT_LAST_FETCH_DATE: "2026/12/01",
+      },
+      fetch: (url) => {
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/notice")) {
+          rwdNoticeCalls++;
+          return {
+            getResponseCode: () => 307,
+            getContentText: () => "",
+            getAllHeaders: () => ({ Location: "https://www.twse.com.tw/security_block" }),
+          };
+        }
+        if (url.includes("openapi.twse.com.tw/v1/announcement/notice")) {
+          const payload =
+            openApiMode === "placeholder"
+              ? s26Fixtures.openApiNoticePlaceholder
+              : s26Fixtures.openApiNoticeReal;
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify(payload),
+          };
+        }
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/punish")) {
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify(s26Fixtures.noticeEmpty),
+          };
+        }
+        return { getResponseCode: () => 200, getContentText: () => "[]" };
+      },
+    });
+
+    const props = ctx.PropertiesService.getScriptProperties();
+
+    // (2a) OpenAPI 只有占位資料 -> twseNoticeOk = false、基準日維持 2026/12/01 不前進
+    const resPlaceholder = ctx.collectAttentionDisposition(new Date("2026-12-03T19:05:00+08:00"));
+    assert.equal(resPlaceholder.ok, true);
+    assert.equal(resPlaceholder.twseNoticeOk, false, "OpenAPI 僅回占位資料時 twseNoticeOk 必須為 false");
+    assert.equal(resPlaceholder.twseNoticeSource, "openapi_placeholder_empty");
+    assert.equal(
+      props.getProperty("ALERT_LAST_FETCH_DATE"),
+      "2026/12/01",
+      "OpenAPI 僅回占位資料時基準日不得前進"
+    );
+    assert.ok(rwdNoticeCalls >= 3, "主要來源應先重試 3 次");
+    assert.ok(
+      Array.from(resPlaceholder.report).some((line) => line.includes("openapi_placeholder_empty")),
+      "回報字串應記錄備援 OpenAPI 僅回占位資料"
+    );
+
+    // (2b) OpenAPI 有真實資料 -> twseNoticeOk = true、基準日前進至 2026/12/03
+    openApiMode = "real";
+    const resReal = ctx.collectAttentionDisposition(new Date("2026-12-03T19:10:00+08:00"));
+    assert.equal(resReal.ok, true);
+    assert.equal(resReal.twseNoticeOk, true, "OpenAPI 解析出至少 1 筆真實資料時 twseNoticeOk 應為 true");
+    assert.equal(resReal.twseNoticeSource, "openapi_fallback");
+    assert.equal(resReal.added, 1);
+    assert.equal(
+      props.getProperty("ALERT_LAST_FETCH_DATE"),
+      "2026/12/03",
+      "OpenAPI 有真實資料時基準日應前進至 2026/12/03"
+    );
+    assert.ok(
+      Array.from(resReal.report).some((line) => line.includes("openapi_fallback")),
+      "回報字串應記錄使用的是備援 OpenAPI"
+    );
+  }
+
+  // =========================================================================
+  // 3. 主要來源回「查無資料」的正常格式 -> 0 筆、twseNoticeOk = true
+  // =========================================================================
+  {
+    const { ctx } = loadBackend({
+      properties: {
+        ALERT_LAST_FETCH_DATE: "2026/12/02",
+      },
+      fetch: (url) => {
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/")) {
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify(s26Fixtures.noticeEmpty),
+          };
+        }
+        return { getResponseCode: () => 200, getContentText: () => "[]" };
+      },
+    });
+    const resEmpty = ctx.collectAttentionDisposition(new Date("2026-12-03T19:05:00+08:00"));
+    assert.equal(resEmpty.ok, true);
+    assert.equal(resEmpty.added, 0);
+    assert.equal(resEmpty.twseNoticeOk, true, "主要來源回查無資料的正常格式時 twseNoticeOk 應為 true");
+    assert.equal(resEmpty.twseNoticeSource, "rwd_range");
+    assert.equal(
+      ctx.PropertiesService.getScriptProperties().getProperty("ALERT_LAST_FETCH_DATE"),
+      "2026/12/03",
+      "主要來源正常回應 0 筆時基準日仍應推進"
+    );
+  }
+
+  // =========================================================================
+  // 4. 華通 (2313) 情境端到端：
+  //   - Step A (12/02 晚上)：12/01、12/02 第一款注意 -> 狀態為 high，原因含「最快再被注意 1 天即達處置條件」
+  //   - Step B (12/03 晚上)：12/03 再一次注意，加上同日公告、12/04 起的處置 -> 狀態為 disposed，標籤「即將處置」
+  //   - Step C (12/04 重算)：狀態為 disposed，標籤「處置中」
+  // =========================================================================
+  {
+    let currentStep = "1202";
+    const notice1201_1202 = Object.assign({}, s26Fixtures.noticeRange3Days, {
+      data: s26Fixtures.noticeRange3Days.data.filter((r) => r[1] === "2313" && (r[5] === "115.12.01" || r[5] === "115.12.02")),
+      count: 2,
+      total: 2,
+    });
+    const notice1201_1203 = Object.assign({}, s26Fixtures.noticeRange3Days, {
+      data: s26Fixtures.noticeRange3Days.data.filter((r) => r[1] === "2313"),
+      count: 3,
+      total: 3,
+    });
+    const punish1203 = Object.assign({}, s26Fixtures.punishRange, {
+      data: s26Fixtures.punishRange.data.filter((r) => r[2] === "2313"),
+      count: 1,
+      total: 1,
+    });
+
+    const { ctx, sheetMap } = loadBackend({
+      fetch: (url) => {
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/notice")) {
+          const payload = currentStep === "1202" ? notice1201_1202 : notice1201_1203;
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(payload) };
+        }
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/punish")) {
+          const payload = currentStep === "1202" ? s26Fixtures.noticeEmpty : punish1203;
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(payload) };
+        }
+        return { getResponseCode: () => 200, getContentText: () => "[]" };
+      },
+    });
+
+    const ss = ctx.SpreadsheetApp.getActiveSpreadsheet();
+
+    // Step A: 2026/12/02 19:00 執行
+    currentStep = "1202";
+    const res1202 = ctx.collectAttentionDisposition(new Date("2026-12-02T19:05:00+08:00"));
+    assert.equal(res1202.ok, true);
+    assert.equal(res1202.added, 2);
+    const alert1202 = ctx.readAlertStatus_(ss, [{ code: "2313", name: "華通" }]);
+    assert.ok(alert1202 && alert1202.items["2313"], "12/02 晚上應產出 2313 華通的風險狀態");
+    assert.equal(alert1202.items["2313"].level, "high", "12/01、12/02 連續 2 天第一款注意，12/02 晚上狀態應為 high");
+    assert.equal(alert1202.items["2313"].label, "高風險");
+    assert.ok(
+      alert1202.items["2313"].reasons.some((r) => r.includes("最快再被注意 1 天即達處置條件")),
+      `原因必須含『最快再被注意 1 天即達處置條件』(實際: ${alert1202.items["2313"].reasons.join(" | ")})`
+    );
+
+    // Step B: 2026/12/03 19:00 執行（12/03 再一次注意 + 同日公告 12/04~12/10 處置）
+    currentStep = "1203";
+    const res1203 = ctx.collectAttentionDisposition(new Date("2026-12-03T19:05:00+08:00"));
+    assert.equal(res1203.ok, true);
+    assert.equal(res1203.added, 2, "新增 12/03 注意 1 筆 + 12/03 處置 1 筆 = 2 筆");
+    // 鎖定 ALERT_STATUS_DAY 為 2026/12/03 讀取 12/03 當晚狀態
+    ctx.PropertiesService.getScriptProperties().setProperty("ALERT_STATUS_DAY", ctx.alertTodayKey_());
+    const statusRows1203 = sheetMap["注意處置狀態"].getRange(2, 1, 1, 15).getValues()[0];
+    assert.equal(ctx.normalizeCode_(statusRows1203[0]), "2313");
+    assert.equal(String(statusRows1203[3]), "disposed", "12/03 晚上狀態應為 disposed");
+    assert.equal(String(statusRows1203[4]), "即將處置", "處置起日 2026/12/04 > 2026/12/03，標籤必須為『即將處置』");
+
+    // Step C: 2026/12/04 重算 -> 標籤變為「處置中」
+    const recompute1204 = ctx.alertRecomputeStatus_(ss, "2026/12/04");
+    assert.equal(recompute1204.ok, true);
+    const statusRows1204 = sheetMap["注意處置狀態"].getRange(2, 1, 1, 15).getValues()[0];
+    assert.equal(String(statusRows1204[3]), "disposed");
+    assert.equal(String(statusRows1204[4]), "處置中", "12/04 起進入處置期間，重算後標籤必須為『處置中』");
+  }
+
+  // =========================================================================
+  // 5. 來源異常通知：
+  //   - 19:00 那次不寫通知
+  //   - 21:00 那次來源失敗 -> 寫 (a) 【通知】注意處置：上市注意資料抓取失敗（yyyy/MM/dd）
+  //   - 連續 2 個交易日 0 筆 -> 寫 (b) 【通知】注意處置：上市注意連續 2 個交易日 0 筆，請確認資料來源
+  //   - 通知在鎖放開之後才寫：mock 的鎖記錄證明寫通知時沒有巢狀持鎖
+  // =========================================================================
+  {
+    let lockDepth = 0;
+    let maxLockDepth = 0;
+    const lockDepthOnWriteIntel = [];
+    let noticeShouldFail = true;
+
+    const { ctx, sheetMap } = loadBackend({
+      fetch: (url) => {
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/notice")) {
+          if (noticeShouldFail) {
+            return { getResponseCode: () => 503, getContentText: () => "Service Unavailable" };
+          }
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify(s26Fixtures.noticeEmpty),
+          };
+        }
+        if (url.includes("openapi.twse.com.tw/v1/announcement/notice")) {
+          // 備援 OpenAPI 只回占位資料 -> 視為失敗 (twseNoticeOk = false)
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify(s26Fixtures.openApiNoticePlaceholder),
+          };
+        }
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/punish")) {
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify(s26Fixtures.noticeEmpty),
+          };
+        }
+        return { getResponseCode: () => 200, getContentText: () => "[]" };
+      },
+    });
+
+    // 非重入 mock 鎖 + 深度追蹤
+    ctx.LockService.getScriptLock = () => ({
+      tryLock: () => {
+        lockDepth++;
+        if (lockDepth > maxLockDepth) maxLockDepth = lockDepth;
+        if (lockDepth > 1) return false;
+        return true;
+      },
+      releaseLock: () => {
+        lockDepth = Math.max(0, lockDepth - 1);
+      },
+    });
+
+    const origWriteIntelPart = ctx.writeIntelPart_;
+    const capturedNoticeItems = [];
+    ctx.writeIntelPart_ = function (part, date, session, items, podcastEp, opts) {
+      lockDepthOnWriteIntel.push(lockDepth);
+      if (part === "通知" && Array.isArray(items)) {
+        items.forEach((it) => capturedNoticeItems.push(it));
+      }
+      return origWriteIntelPart(part, date, session, items, podcastEp, opts);
+    };
+
+    // (5a) 19:00 那次執行：即使來源失敗且近 2 日 0 筆，也不寫通知
+    const res1900 = ctx.collectAttentionDisposition(new Date("2026-12-03T19:05:00+08:00"));
+    assert.equal(res1900.ok, true);
+    assert.equal(res1900.twseNoticeOk, false);
+    assert.equal(capturedNoticeItems.length, 0, "19:00 執行不得寫入任何來源異常通知");
+    assert.equal(sheetMap["每日情報"], undefined);
+
+    // (5b) 21:00 那次執行（來源失敗 + 最近 2 個交易日 12/02、12/03 上市注意都是 0 筆）-> 同時觸發 (a) 與 (b)
+    const res2100 = ctx.collectAttentionDisposition(new Date("2026-12-03T21:05:00+08:00"));
+    assert.equal(res2100.ok, true);
+    assert.equal(res2100.twseNoticeOk, false);
+    assert.equal(capturedNoticeItems.length, 2, "21:00 來源失敗且連續 2 交易日 0 筆時應寫入 (a) 與 (b) 兩則通知");
+    assert.equal(
+      capturedNoticeItems[0].title,
+      "【通知】注意處置：上市注意資料抓取失敗（2026/12/03）",
+      "(a) 標題必須完全符合規格"
+    );
+    assert.equal(capturedNoticeItems[0].cat, "待查證");
+    assert.equal(capturedNoticeItems[0].url, "");
+    assert.equal(
+      capturedNoticeItems[1].title,
+      "【通知】注意處置：上市注意連續 2 個交易日 0 筆，請確認資料來源",
+      "(b) 標題必須完全符合規格"
+    );
+    assert.ok(capturedNoticeItems[1].summary.includes("2026/12/02") && capturedNoticeItems[1].summary.includes("2026/12/03"));
+
+    // 驗證鎖已放開後才寫通知（無巢狀持鎖）
+    assert.deepEqual(lockDepthOnWriteIntel, [0], "呼叫 writeIntelPart_ 時全域鎖必須已經放開 (lockDepth === 0)");
+    assert.equal(maxLockDepth, 1, "全程最大持鎖深度必須為 1，證明無任何巢狀持鎖");
+    assert.equal(lockDepth, 0);
+
+    // (5c) 21:00 來源成功但回傳 0 筆（且前一日也 0 筆）-> 不寫 (a)，只寫 (b)
+    capturedNoticeItems.length = 0;
+    noticeShouldFail = false;
+    const res2100EmptyOk = ctx.collectAttentionDisposition(new Date("2026-12-04T21:05:00+08:00"));
+    assert.equal(res2100EmptyOk.ok, true);
+    assert.equal(res2100EmptyOk.twseNoticeOk, true);
+    assert.equal(capturedNoticeItems.length, 1, "來源成功但連續 2 個交易日 0 筆時，只寫 (b)");
+    assert.equal(
+      capturedNoticeItems[0].title,
+      "【通知】注意處置：上市注意連續 2 個交易日 0 筆，請確認資料來源"
+    );
+  }
+});
+
+test("s26b 修正驗證：主要來源格式驗證白名單（6 種情境走備援與基準日推進檢查）、主要來源 followRedirects:false 不自動轉址且不發第 4 次診斷請求、backfill 選項不變、normalizeCode_ 先 trim 再去單引號", () => {
+  const s26Fixtures = JSON.parse(
+    fs.readFileSync(path.resolve(__dirname, "fixtures", "s26_twse_rwd_fixtures.json"), "utf8")
+  );
+
+  // =========================================================================
+  // 1. 主要來源格式驗證白名單（6 種情境）：每種情況皆驗證是否走備援，以及基準日有無前進
+  // =========================================================================
+  {
+    const runNoticeScenario = (rwdNoticePayload, openApiNoticePayload) => {
+      let openApiCalled = false;
+      const { ctx } = loadBackend({
+        properties: {
+          ALERT_LAST_FETCH_DATE: "2026/12/01",
+        },
+        fetch: (url) => {
+          if (url.includes("www.twse.com.tw/rwd/zh/announcement/notice")) {
+            return {
+              getResponseCode: () => 200,
+              getContentText: () => JSON.stringify(rwdNoticePayload),
+            };
+          }
+          if (url.includes("openapi.twse.com.tw/v1/announcement/notice")) {
+            openApiCalled = true;
+            return {
+              getResponseCode: () => 200,
+              getContentText: () => JSON.stringify(openApiNoticePayload),
+            };
+          }
+          if (url.includes("www.twse.com.tw/rwd/zh/announcement/punish")) {
+            return {
+              getResponseCode: () => 200,
+              getContentText: () => JSON.stringify(s26Fixtures.noticeEmpty),
+            };
+          }
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        },
+      });
+      const res = ctx.collectAttentionDisposition(new Date("2026-12-03T19:05:00+08:00"));
+      const anchor = ctx.PropertiesService.getScriptProperties().getProperty("ALERT_LAST_FETCH_DATE");
+      return { res, openApiCalled, anchor, ctx };
+    };
+
+    // (1a) stat 為「系統錯誤：查無資料庫連線」（包含「查無資料」字樣但非白名單完全相等） -> 必須走備援！
+    {
+      const badStatPayload = {
+        stat: "系統錯誤：查無資料庫連線",
+        fields: ["編號", "證券代號", "證券名稱", "累計次數", "注意交易資訊", "日期", "收盤價", "本益比"],
+        data: [],
+      };
+      // 備援回占位 -> 不推進基準日
+      const r1 = runNoticeScenario(badStatPayload, s26Fixtures.openApiNoticePlaceholder);
+      assert.equal(r1.openApiCalled, true, "stat 為『系統錯誤：查無資料庫連線』必須走備援 OpenAPI");
+      assert.equal(r1.res.twseNoticeOk, false);
+      assert.equal(r1.anchor, "2026/12/01", "備援僅回占位資料時基準日不得前進");
+
+      // 備援回真實資料 -> 推進基準日
+      const r1Real = runNoticeScenario(badStatPayload, s26Fixtures.openApiNoticeReal);
+      assert.equal(r1Real.openApiCalled, true);
+      assert.equal(r1Real.res.twseNoticeOk, true);
+      assert.equal(r1Real.anchor, "2026/12/03", "備援有真實資料時基準日前進");
+    }
+
+    // (1b) 缺 stat -> 必須走備援！
+    {
+      const missingStatPayload = {
+        fields: ["編號", "證券代號", "證券名稱", "累計次數", "注意交易資訊", "日期", "收盤價", "本益比"],
+        data: [],
+      };
+      const r2 = runNoticeScenario(missingStatPayload, s26Fixtures.openApiNoticePlaceholder);
+      assert.equal(r2.openApiCalled, true, "缺 stat 時必須走備援 OpenAPI");
+      assert.equal(r2.res.twseNoticeOk, false);
+      assert.equal(r2.anchor, "2026/12/01", "基準日不前進");
+    }
+
+    // (1c) 欄位名稱錯誤（缺必要欄位，如缺少『注意交易資訊』或處置缺少『處置起迄時間』） -> 必須走備援！
+    {
+      const wrongFieldsPayload = {
+        stat: "OK",
+        fields: ["編號", "證券代號", "證券名稱", "日期"], // 缺少「注意交易資訊」
+        data: [],
+      };
+      const r3 = runNoticeScenario(wrongFieldsPayload, s26Fixtures.openApiNoticePlaceholder);
+      assert.equal(r3.openApiCalled, true, "欄位名稱缺少必要欄位時必須走備援 OpenAPI");
+      assert.equal(r3.res.twseNoticeOk, false);
+      assert.equal(r3.anchor, "2026/12/01", "基準日不前進");
+      assert.equal(
+        r3.ctx.alertIsValidTwseWebJson_(
+          { stat: "OK", fields: ["編號", "公布日期", "證券代號", "證券名稱"], data: [] },
+          "punish"
+        ),
+        false,
+        "處置缺少『處置起迄時間』時應判定為不合法"
+      );
+      assert.equal(
+        r3.ctx.alertIsValidTwseWebJson_(
+          { stat: "OK", fields: ["編號", "公布日期", "證券代號", "證券名稱", "處置起迄時間"], data: [] },
+          "punish"
+        ),
+        true,
+        "處置包含 4 個必要欄位時應判定為合法"
+      );
+    }
+
+    // (1d) stat === "OK" 且欄位正確，但 data 非空卻只有占位或不合法的列（代號空或日期無法解析） -> 視為格式錯誤走備援！
+    {
+      const invalidRowsPayload = {
+        stat: "OK",
+        fields: ["編號", "證券代號", "證券名稱", "累計次數", "注意交易資訊", "日期", "收盤價", "本益比"],
+        data: [
+          [1, "", "", "", "", "", "", ""], // 空代號占位列
+          [2, "2313", "華通", "1", "第一款", "INVALID_DATE", "235.50", "38.99"], // 日期無法解析
+        ],
+      };
+      const r4 = runNoticeScenario(invalidRowsPayload, s26Fixtures.openApiNoticePlaceholder);
+      assert.equal(r4.openApiCalled, true, "data 非空但解析出 0 筆有效資料時，必須視為格式錯誤走備援");
+      assert.equal(r4.res.twseNoticeOk, false);
+      assert.equal(r4.anchor, "2026/12/01", "備援僅回占位時基準日不前進");
+
+      const r4Real = runNoticeScenario(invalidRowsPayload, s26Fixtures.openApiNoticeReal);
+      assert.equal(r4Real.openApiCalled, true);
+      assert.equal(r4Real.res.twseNoticeOk, true);
+      assert.equal(r4Real.anchor, "2026/12/03", "備援回真實資料時基準日前進");
+    }
+
+    // (1e) 合法的空陣列（stat === "OK"、必要欄位齊全、data: []） -> 不走備援、基準日前進！
+    {
+      const r5 = runNoticeScenario(s26Fixtures.noticeEmpty, s26Fixtures.openApiNoticePlaceholder);
+      assert.equal(r5.openApiCalled, false, "合法的空陣列代表查無資料，不得走備援 OpenAPI");
+      assert.equal(r5.res.twseNoticeOk, true);
+      assert.equal(r5.res.added, 0);
+      assert.equal(r5.anchor, "2026/12/03", "合法查無資料時基準日應前進");
+    }
+
+    // (1f) 白名單中的查無資料訊息（stat 完全等於 "很抱歉，沒有符合條件的資料!" 或 "查無資料"） -> 不走備援、基準日前進！
+    {
+      const r6a = runNoticeScenario(
+        { stat: "很抱歉，沒有符合條件的資料!" },
+        s26Fixtures.openApiNoticePlaceholder
+      );
+      assert.equal(r6a.openApiCalled, false, "白名單查無資料訊息不得走備援");
+      assert.equal(r6a.res.twseNoticeOk, true);
+      assert.equal(r6a.anchor, "2026/12/03", "基準日應前進");
+
+      const r6b = runNoticeScenario({ stat: "查無資料" }, s26Fixtures.openApiNoticePlaceholder);
+      assert.equal(r6b.openApiCalled, false, "白名單查無資料訊息不得走備援");
+      assert.equal(r6b.res.twseNoticeOk, true);
+      assert.equal(r6b.anchor, "2026/12/03", "基準日應前進");
+    }
+  }
+
+  // =========================================================================
+  // 2. 主要來源不自動跟隨轉址：
+  //   - 主要來源（上市注意、上市處置）每次請求都帶 followRedirects: false
+  //   - 307 時退避重試 3 次後走備援，不發第 4 次診斷請求，且絕不請求 Location 指向的網址
+  //   - backfillAttentionDisposition 的請求選項維持不變（不帶 followRedirects: false）
+  // =========================================================================
+  {
+    const fetchLog = [];
+    const sleepCalls = [];
+    const BLOCK_REDIRECT_URL = "https://www.twse.com.tw/security_challenge_page";
+
+    const { ctx, logs } = loadBackend({
+      fetch: (url, opt) => {
+        fetchLog.push({ url, opt: Object.assign({}, opt || {}) });
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/notice")) {
+          return {
+            getResponseCode: () => 307,
+            getContentText: () => "",
+            getAllHeaders: () => ({ Location: BLOCK_REDIRECT_URL }),
+          };
+        }
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/punish")) {
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify(s26Fixtures.punishRange),
+          };
+        }
+        if (url.includes("openapi.twse.com.tw/v1/announcement/notice")) {
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify(s26Fixtures.openApiNoticeReal),
+          };
+        }
+        return { getResponseCode: () => 200, getContentText: () => "[]" };
+      },
+    });
+    ctx.Utilities.sleep = (ms) => {
+      sleepCalls.push(ms);
+    };
+
+    const resRedirect = ctx.collectAttentionDisposition(new Date("2026-12-03T19:05:00+08:00"));
+    assert.equal(resRedirect.ok, true);
+    assert.equal(resRedirect.twseNoticeOk, true);
+    assert.equal(resRedirect.twseNoticeSource, "openapi_fallback");
+
+    const noticeRwdCalls = fetchLog.filter((c) => c.url.includes("www.twse.com.tw/rwd/zh/announcement/notice"));
+    const punishRwdCalls = fetchLog.filter((c) => c.url.includes("www.twse.com.tw/rwd/zh/announcement/punish"));
+    assert.equal(
+      noticeRwdCalls.length,
+      3,
+      "傳入 followRedirects:false 時，307 應只重試 3 次，不再發第 4 次額外轉址診斷請求"
+    );
+    assert.equal(punishRwdCalls.length, 1);
+    assert.ok(
+      noticeRwdCalls.every((c) => c.opt.followRedirects === false),
+      "上市注意主要來源每次請求都必須帶 followRedirects: false"
+    );
+    assert.ok(
+      punishRwdCalls.every((c) => c.opt.followRedirects === false),
+      "上市處置主要來源每次請求都必須帶 followRedirects: false"
+    );
+    assert.deepEqual(sleepCalls, [1500, 3000], "307 重試退避應為 1500ms、3000ms");
+    assert.ok(
+      !fetchLog.some((c) => c.url.includes("security_challenge_page")),
+      "絕不可訪問 Location 指向的轉址網址"
+    );
+    assert.ok(
+      logs.some((l) => l.includes("redirect→" + BLOCK_REDIRECT_URL)),
+      "轉址 Location 診斷資訊應直接從回應標頭取得並只記到日誌"
+    );
+
+    // 驗證 backfillAttentionDisposition 的請求選項維持不變（預設不傳 followRedirects: false）
+    fetchLog.length = 0;
+    const { ctx: ctxBackfill } = loadBackend({
+      fetch: (url, opt) => {
+        fetchLog.push({ url, opt: Object.assign({}, opt || {}) });
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/notice")) {
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(s26Fixtures.noticeEmpty) };
+        }
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/punish")) {
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(s26Fixtures.noticeEmpty) };
+        }
+        return { getResponseCode: () => 200, getContentText: () => "[]" };
+      },
+    });
+    ctxBackfill.backfillAttentionDisposition(5);
+    const backfillRwdCalls = fetchLog.filter((c) => c.url.includes("www.twse.com.tw/rwd/zh/announcement/"));
+    assert.ok(backfillRwdCalls.length >= 2);
+    assert.ok(
+      backfillRwdCalls.every((c) => c.opt.followRedirects === undefined),
+      "backfillAttentionDisposition 的請求選項維持不變（不傳 followRedirects）"
+    );
+  }
+
+  // =========================================================================
+  // 3. 建議 1：normalizeCode_ 先 trim 再去開頭單引號
+  // =========================================================================
+  {
+    const { ctx } = loadBackend();
+    assert.equal(ctx.normalizeCode_("  '2313  "), "2313", "先 trim 再去開頭單引號");
+    assert.equal(ctx.normalizeCode_(" '00881 "), "00881", "含空白與單引號的 ETF 代號應保留前導 0");
+    assert.equal(ctx.normalizeCode_(" ''2330.0 "), "2330");
+  }
+});
+
+test("s26c 修正驗證：alertParseTwseWeb_ 恢復 HEAD 原狀、alertIsRealDateKey_ 真實日曆日期與閏年驗證、每日主要來源逐列嚴格檢查（任何一列不合格即整份走備援且日誌只記原因代碼）", () => {
+  const s26Fixtures = JSON.parse(
+    fs.readFileSync(path.resolve(__dirname, "fixtures", "s26_twse_rwd_fixtures.json"), "utf8")
+  );
+  const { ctx } = loadBackend();
+
+  // =========================================================================
+  // 1. alertParseTwseWeb_ 恢復 HEAD 行為：日期解析失敗時退回 today
+  // =========================================================================
+  {
+    const rows = ctx.alertParseTwseWeb_(
+      {
+        fields: ["編號", "證券代號", "證券名稱", "注意交易資訊", "日期"],
+        data: [[1, "2313", "華通", "第一款", "無法解析的日期"]],
+      },
+      "注意",
+      "2026/12/03"
+    );
+    assert.equal(rows.length, 1, "alertParseTwseWeb_ 本身在日期解析失敗時應恢復退回 today");
+    assert.equal(rows[0].date, "2026/12/03");
+  }
+
+  // =========================================================================
+  // 2. alertIsRealDateKey_ 日曆驗證（115/99/99、115/02/30、2028/02/29 閏年合法等）
+  // =========================================================================
+  {
+    assert.equal(ctx.alertIsRealDateKey_(ctx.alertDate_("115/99/99")), false, "115/99/99 非真實日曆日期");
+    assert.equal(ctx.alertIsRealDateKey_(ctx.alertDate_("115/02/30")), false, "115/02/30 (2026/02/30) 非真實日曆日期");
+    assert.equal(ctx.alertIsRealDateKey_("2026/02/29"), false, "2026 非閏年，2 月 29 日不合法");
+    assert.equal(ctx.alertIsRealDateKey_("2028/02/29"), true, "2028 為閏年，2 月 29 日合法");
+    assert.equal(ctx.alertIsRealDateKey_(ctx.alertDate_("117.02.29")), true, "民國 117 年 (2028) 2 月 29 日合法");
+    assert.equal(ctx.alertIsRealDateKey_("2100/02/29"), false, "2100 非閏年，2 月 29 日不合法");
+    assert.equal(ctx.alertIsRealDateKey_("1999/12/31"), false, "小於 2000 年不合法");
+    assert.equal(ctx.alertIsRealDateKey_("2101/01/01"), false, "大於 2100 年不合法");
+  }
+
+  // =========================================================================
+  // 3. 每日主要來源逐列嚴格檢查：
+  //   - 115/99/99 -> invalid_date 走備援
+  //   - 115/02/30 -> invalid_date 走備援
+  //   - 2028/02/29 (閏年) 在區間內 -> 合法成功
+  //   - 區間外的日期 -> date_out_of_range 走備援
+  //   - 處置起迄時間無效 -> invalid_disposition_period 走備援
+  //   - 合法與不合法混合 -> 整份走備援、基準日不前進（備援僅回占位），日誌只記第一個不合格的原因代碼、不含原文
+  //   - 全部合法 -> 成功
+  // =========================================================================
+  {
+    const noticeFields = ["編號", "證券代號", "證券名稱", "累計次數", "注意交易資訊", "日期", "收盤價", "本益比"];
+    const punishFields = [
+      "編號", "公布日期", "證券代號", "證券名稱", "累計",
+      "處置條件", "處置起迄時間", "處置措施", "處置內容", "備註",
+    ];
+
+    // 直接測試 alertValidateTwseWebRows_ 各項原因代碼
+    assert.deepEqual(
+      JSON.parse(
+        JSON.stringify(
+          ctx.alertValidateTwseWebRows_(
+            { stat: "OK", fields: noticeFields, data: [[1, "2313", "華通", "1", "第一款", "115/99/99", "235", "38"]] },
+            "notice",
+            "2026/11/27",
+            "2026/12/03"
+          )
+        )
+      ),
+      { ok: false, reason: "invalid_date" }
+    );
+    assert.deepEqual(
+      JSON.parse(
+        JSON.stringify(
+          ctx.alertValidateTwseWebRows_(
+            { stat: "OK", fields: noticeFields, data: [[1, "2313", "華通", "1", "第一款", "115/02/30", "235", "38"]] },
+            "notice",
+            "2026/02/24",
+            "2026/03/02"
+          )
+        )
+      ),
+      { ok: false, reason: "invalid_date" }
+    );
+    assert.deepEqual(
+      JSON.parse(
+        JSON.stringify(
+          ctx.alertValidateTwseWebRows_(
+            { stat: "OK", fields: noticeFields, data: [[1, "2313", "華通", "1", "第一款", "117.02.29", "235", "38"]] },
+            "notice",
+            "2028/02/24",
+            "2028/03/01"
+          )
+        )
+      ),
+      { ok: true, reason: "" },
+      "2028 年 2 月 29 日（閏年）落在區間內應通過驗證"
+    );
+    assert.deepEqual(
+      JSON.parse(
+        JSON.stringify(
+          ctx.alertValidateTwseWebRows_(
+            { stat: "OK", fields: noticeFields, data: [[1, "2313", "華通", "1", "第一款", "115.11.20", "235", "38"]] },
+            "notice",
+            "2026/11/27",
+            "2026/12/03"
+          )
+        )
+      ),
+      { ok: false, reason: "date_out_of_range" },
+      "早於 startDate 的區間外日期應判定為 date_out_of_range"
+    );
+    assert.deepEqual(
+      JSON.parse(
+        JSON.stringify(
+          ctx.alertValidateTwseWebRows_(
+            { stat: "OK", fields: noticeFields, data: [[1, "2313", "華通", "1", "第一款", "115.12.05", "235", "38"]] },
+            "notice",
+            "2026/11/27",
+            "2026/12/03"
+          )
+        )
+      ),
+      { ok: false, reason: "date_out_of_range" },
+      "晚於 endDate 的區間外日期應判定為 date_out_of_range"
+    );
+    assert.deepEqual(
+      JSON.parse(
+        JSON.stringify(
+          ctx.alertValidateTwseWebRows_(
+            {
+              stat: "OK",
+              fields: punishFields,
+              data: [[1, "115/12/03", "2313", "華通", 1, "連續三次", "115/02/30～115/12/10", "第一次處置", "", ""]],
+            },
+            "punish",
+            "2026/10/24",
+            "2026/12/03"
+          )
+        )
+      ),
+      { ok: false, reason: "invalid_disposition_period" },
+      "處置起迄時間含無效日期時應判定為 invalid_disposition_period"
+    );
+
+    // 端到端驗證「合法與不合法混合」-> 整份走備援、基準日不前進、日誌只記第一個原因代碼且不記原文
+    let openApiNoticeCalls = 0;
+    let openApiPunishCalls = 0;
+    const SENSITIVE_BAD_CELL = "115/99/99_RAW_SECRET_CELL_TEXT";
+    const mixedNoticePayload = {
+      stat: "OK",
+      fields: noticeFields,
+      data: [
+        // 第 1 列完全合法
+        [1, "2313", "華通", "1", "第一款", "115.12.02", "226.00", "37.42"],
+        // 第 2 列日期不合法 (含敏感原文)
+        [2, "2485", "兆赫", "1", "第一款", SENSITIVE_BAD_CELL, "28.50", "-----"],
+        // 第 3 列代號為空
+        [3, "", "空代號", "1", "第一款", "115.12.03", "10.00", "10.00"],
+      ],
+    };
+    const mixedPunishPayload = {
+      stat: "OK",
+      fields: punishFields,
+      data: [
+        [1, "115/12/03", "2313", "華通", 1, "連續三次", "115/12/04～115/12/10", "第一次處置", "", ""],
+        [2, "115/12/03", "2485", "兆赫", 1, "連續三次", "115/12/04～115/02/30", "第一次處置", "", ""],
+      ],
+    };
+
+    const { ctx: ctxMix, sheetMap: smMix, logs: mixLogs } = loadBackend({
+      properties: {
+        ALERT_LAST_FETCH_DATE: "2026/12/01",
+      },
+      fetch: (url) => {
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/notice")) {
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(mixedNoticePayload) };
+        }
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/punish")) {
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(mixedPunishPayload) };
+        }
+        if (url.includes("openapi.twse.com.tw/v1/announcement/notice")) {
+          openApiNoticeCalls++;
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(s26Fixtures.openApiNoticePlaceholder) };
+        }
+        if (url.includes("openapi.twse.com.tw/v1/announcement/punish")) {
+          openApiPunishCalls++;
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => "[]" };
+      },
+    });
+
+    const resMix = ctxMix.collectAttentionDisposition(new Date("2026-12-03T19:05:00+08:00"));
+    assert.equal(resMix.ok, true);
+    assert.equal(openApiNoticeCalls, 1, "合法與不合法混合時，上市注意整份必須走備援 OpenAPI");
+    assert.equal(openApiPunishCalls, 1, "處置起迄無效與合法混合時，上市處置整份必須走備援 OpenAPI");
+    assert.equal(resMix.twseNoticeOk, false, "備援僅回占位時 twseNoticeOk 為 false");
+    assert.equal(resMix.added, 0, "主要來源整份作廢走備援後，主要來源中合法的第 1 列也不得寫入");
+    assert.equal(
+      ctxMix.PropertiesService.getScriptProperties().getProperty("ALERT_LAST_FETCH_DATE"),
+      "2026/12/01",
+      "基準日不得前進"
+    );
+    assert.ok(
+      mixLogs.some((l) => l.includes("(notice): reason=invalid_date")),
+      "日誌應記錄第一個不合格的原因代碼 invalid_date"
+    );
+    assert.ok(
+      mixLogs.some((l) => l.includes("(punish): reason=invalid_disposition_period")),
+      "日誌應記錄處置第一個不合格的原因代碼 invalid_disposition_period"
+    );
+    assert.ok(
+      mixLogs.every((l) => !l.includes("RAW_SECRET_CELL_TEXT")),
+      "日誌不得包含不合格儲存格的原文"
+    );
+
+    // 全部合法 -> 成功（不走備援、基準日前進）
+    let openApiCalledWhenValid = false;
+    const { ctx: ctxAllValid } = loadBackend({
+      properties: {
+        ALERT_LAST_FETCH_DATE: "2026/12/01",
+      },
+      fetch: (url) => {
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/notice")) {
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(s26Fixtures.noticeRange3Days) };
+        }
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/punish")) {
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(s26Fixtures.punishRange) };
+        }
+        if (url.includes("openapi.twse.com.tw/v1/announcement/notice") || url.includes("openapi.twse.com.tw/v1/announcement/punish")) {
+          openApiCalledWhenValid = true;
+        }
+        return { getResponseCode: () => 200, getContentText: () => "[]" };
+      },
+    });
+    const resAllValid = ctxAllValid.collectAttentionDisposition(new Date("2026-12-03T19:05:00+08:00"));
+    assert.equal(resAllValid.ok, true);
+    assert.equal(resAllValid.twseNoticeOk, true);
+    assert.equal(openApiCalledWhenValid, false, "全部合法時不得走備援 OpenAPI");
+    assert.equal(resAllValid.added, 7, "5 筆注意 + 2 筆處置 = 7 筆全部成功寫入");
+    assert.equal(
+      ctxAllValid.PropertiesService.getScriptProperties().getProperty("ALERT_LAST_FETCH_DATE"),
+      "2026/12/03",
+      "全部合法時基準日前進至 2026/12/03"
+    );
+  }
+});
