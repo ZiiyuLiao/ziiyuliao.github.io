@@ -15550,16 +15550,20 @@ function readRawNews_(ss, recentDays) {
     cutoff = Utilities.formatDate(new Date(Date.now() - recentDays * 86400000), "Asia/Taipei", "yyyy/MM/dd");
   }
   var out = [];
+  var seenUrls = {};
   vals.forEach(function(r) {
     var d = r[0] instanceof Date ? Utilities.formatDate(r[0], "Asia/Taipei", "yyyy/MM/dd") : unq(r[0]);
     if (cutoff && d && d < cutoff) return;
+    var title = unq(r[3]);
     var normUrl = validateAndNormalizeHttpsUrl_(unq(r[4]));
-    if (!normUrl) return;
+    if (!normUrl || !title) return;
+    if (seenUrls[normUrl]) return; // s24b §3：清尾失敗留有尾端重複列時，以先出現的新內容為準
+    seenUrls[normUrl] = true;
     out.push({
       date: d,
       code: normalizeCode_(unq(r[1])),
       theme: unq(r[2]),
-      title: unq(r[3]),
+      title: title,
       url: normUrl,
       src: unq(r[5]),
       level: unq(r[6]) === "官方" ? "官方" : "第三方",
@@ -15640,6 +15644,122 @@ function truncateIngestErrors_(arr, maxItems, maxItemLen) {
   return out;
 }
 
+var RAW_NEWS_INGEST_LEASE_PROP = "RAW_NEWS_INGEST_LEASE";
+var RAW_NEWS_LEASE_TTL_MS = 7 * 60 * 1000;
+var RSS_BATCH_SIZE = 5;
+var RSS_BATCH_PAUSE_MS = 2000;
+var RSS_RETRY_WAIT_MS = 60000;
+var RSS_RETRY_BATCH_SIZE = 3;
+var RSS_RETRY_BATCH_PAUSE_MS = 3000;
+var RSS_RETRY_ENTRY_MAX_MS = 120000;
+var RSS_SEND_DEADLINE_MS = 240000;
+
+function sanitizeRssStats_(st) {
+  if (!st || typeof st !== "object") return undefined;
+  var validRetry = ["ok", "blocked", "skipped_time", "time_budget", "failed", "none"];
+  var rr = String(st.retryResult || "none");
+  if (validRetry.indexOf(rr) < 0) rr = "none";
+  return {
+    requested: Math.max(0, parseInt(st.requested, 10) || 0),
+    ok: Math.max(0, parseInt(st.ok, 10) || 0),
+    failed: Math.max(0, parseInt(st.failed, 10) || 0),
+    blocked: Math.max(0, parseInt(st.blocked, 10) || 0),
+    timeBudget: Math.max(0, parseInt(st.timeBudget, 10) || 0),
+    blockedAt: intelStr_(st.blockedAt || "", 60),
+    retried: Boolean(st.retried),
+    retryResult: rr
+  };
+}
+
+function getRawNewsLeasePropKey_(sessionKey) {
+  var safe = String(sessionKey || "").replace(/[^0-9A-Za-z_\u4e00-\u9fa5]/g, "_");
+  return RAW_NEWS_INGEST_LEASE_PROP + "_" + safe;
+}
+
+function readRawNewsIngestLease_(props, leasePropKey) {
+  try {
+    props = props || PropertiesService.getScriptProperties();
+    var key = leasePropKey || RAW_NEWS_INGEST_LEASE_PROP;
+    var raw = props.getProperty(key);
+    if (!raw) return null;
+    var parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || !parsed.runId) return null;
+    return {
+      runId: String(parsed.runId),
+      sessionKey: String(parsed.sessionKey || ""),
+      startedAt: Number(parsed.startedAt) || 0,
+      expiresAt: Number(parsed.expiresAt) || 0
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+function deleteRawNewsLeaseIfMatchLocked_(props, leasePropKey, expectedRunId) {
+  if (!expectedRunId || !leasePropKey) return false;
+  try {
+    props = props || PropertiesService.getScriptProperties();
+    var cur = readRawNewsIngestLease_(props, leasePropKey);
+    if (!cur || cur.runId !== String(expectedRunId)) {
+      return true;
+    }
+    props.deleteProperty(leasePropKey);
+    return true;
+  } catch (e) {
+    Logger.log("⚠️ deleteRawNewsLeaseIfMatchLocked_ 失敗 (" + leasePropKey + "): " + String((e && e.message) || e));
+    return false;
+  }
+}
+
+function cleanupRawNewsLeaseWithShortLock_(leasePropKey, expectedRunId) {
+  if (!expectedRunId || !leasePropKey) return false;
+  var lock = null;
+  var locked = false;
+  try {
+    lock = LockService.getScriptLock();
+    if (lock && typeof lock.tryLock === "function") {
+      locked = Boolean(lock.tryLock(20000));
+    }
+    if (!locked) {
+      Logger.log("⚠️ cleanupRawNewsLeaseWithShortLock_ 無法取得鎖 (runId=" + expectedRunId + ")");
+      return false;
+    }
+    return deleteRawNewsLeaseIfMatchLocked_(null, leasePropKey, expectedRunId);
+  } catch (e) {
+    Logger.log("⚠️ cleanupRawNewsLeaseWithShortLock_ 異常: " + String((e && e.message) || e));
+    return false;
+  } finally {
+    if (locked && lock && typeof lock.releaseLock === "function") {
+      try { lock.releaseLock(); } catch (eRel) {}
+    }
+  }
+}
+
+function buildRawNewsIngestNoticeItem_(record) {
+  if (!record || record.status === "ok") return null;
+  var s = record.sources || {};
+  var safeVal = function(v) {
+    return /^(ok|failed|blocked|skipped)$/i.test(String(v || "")) ? String(v) : "unknown";
+  };
+  var srcSummary = "twseMops=" + safeVal(s.twseMops) + ",tpexMops=" + safeVal(s.tpexMops) + ",rss=" + safeVal(s.rss);
+  var retryNote = (record.rssStats && record.rssStats.retried && record.rssStats.retryResult === "blocked" && s.rss === "blocked")
+    ? "（已等待 60 秒重試 1 次仍被限流）"
+    : "";
+  return {
+    cat: "待查證",
+    code: "",
+    name: "",
+    title: "【通知】消息原始部分來源異常（" + (record.date || "") + " " + (record.session || "") + "）",
+    summary: "本次消息擷取有部分來源未完成或受阻（error_code=ingest_incomplete, " + srcSummary + "）" + retryNote + "，今日摘要已標註「（部分來源）」，本時段狀態記為 partial。",
+    value: "部分來源",
+    url: "",
+    src: "系統排程監控",
+    level: "官方",
+    tc: "",
+    verify: true
+  };
+}
+
 /**
  * C7 & G3：寫入消息擷取狀態前先以 UTF-8 位元組數控制大小（上限 8000 bytes），超過即截短錯誤清單直到 <= 8000 bytes；
  * 若寫入指令碼屬性失敗，記錄日誌並刪除舊狀態，避免把舊狀態誤認為今天的。
@@ -15660,9 +15780,11 @@ function writeRawNewsIngestStatus_(record) {
     Object.keys(oldBySession).forEach(function(k) {
       var v = oldBySession[k];
       if (v && typeof v === "object") {
-        bySession[k] = Object.assign({}, v, {
+        var oldCopy = Object.assign({}, v, {
           blockedOrFailed: truncateIngestErrors_(v.blockedOrFailed, 8, 80)
         });
+        if (v.rssStats) oldCopy.rssStats = sanitizeRssStats_(v.rssStats);
+        bySession[k] = oldCopy;
       }
     });
 
@@ -15671,6 +15793,9 @@ function writeRawNewsIngestStatus_(record) {
     var safeRecord = Object.assign({}, record, {
       blockedOrFailed: truncateIngestErrors_(record.blockedOrFailed, curMaxItems, curMaxLen)
     });
+    if (record.rssStats) {
+      safeRecord.rssStats = sanitizeRssStats_(record.rssStats);
+    }
     var key = safeRecord.date + "_" + safeRecord.session;
     bySession[key] = safeRecord;
 
@@ -15744,13 +15869,80 @@ function collectRawNews(isManual, nowOverride, scheduledSessionOverride) {
     return { ok: true, skipped: true };
   }
 
-  var lock = LockService.getScriptLock();
-  if (!lock.tryLock(20000)) {
+  // C7：狀態所屬的日期與時段依觸發器排程時段（或啟動當下時段）決定；completedAt 則取實際完成時間
+  var todayKey = Utilities.formatDate(now, "Asia/Taipei", "yyyy/MM/dd");
+  var hhmm = parseInt(Utilities.formatDate(now, "Asia/Taipei", "HHmm"), 10) || 0;
+  var sessionLabel = (scheduledSessionOverride === "早盤" || scheduledSessionOverride === "盤後")
+    ? scheduledSessionOverride
+    : (hhmm < 1400 ? "早盤" : "盤後");
+  var sessionKey = todayKey + "_" + sessionLabel;
+  var leasePropKey = getRawNewsLeasePropKey_(sessionKey);
+  var cutoffKey = Utilities.formatDate(new Date(now.getTime() - RAW_NEWS_KEEP_DAYS * 86400000), "Asia/Taipei", "yyyy/MM/dd");
+
+  var getActualCompletedStamp = function() {
+    var elapsedMs = Math.max(0, Date.now() - startedWallMs);
+    var finishDt = (nowOverride instanceof Date) ? new Date(now.getTime() + elapsedMs) : new Date();
+    return Utilities.formatDate(finishDt, "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
+  };
+
+  // =========================================================================
+  // A. 開始（短鎖）：檢查並建立 RAW_NEWS_INGEST_LEASE_<sessionKey> 租約
+  // =========================================================================
+  var lockA = LockService.getScriptLock();
+  if (!lockA.tryLock(20000)) {
     Logger.log("collectRawNews：系統忙碌，稍後再試");
     return { ok: false, error: "busy" };
   }
 
+  var runId = "";
+  var leaseCleared = false;
   try {
+    var propsA = PropertiesService.getScriptProperties();
+    // s24c §1：舊的單一屬性 RAW_NEWS_INGEST_LEASE 若存在，開始時順手刪除
+    try {
+      if (propsA.getProperty(RAW_NEWS_INGEST_LEASE_PROP)) {
+        propsA.deleteProperty(RAW_NEWS_INGEST_LEASE_PROP);
+      }
+    } catch (eLegacyLease) {}
+
+    var curLease = readRawNewsIngestLease_(propsA, leasePropKey);
+    var nowMsA = Date.now();
+    if (curLease && curLease.sessionKey === sessionKey && curLease.expiresAt > nowMsA) {
+      Logger.log("collectRawNews：同一時段 (" + sessionKey + ") 已有未過期擷取租約執行中 (runId=" + curLease.runId + ")，略過本次擷取");
+      leaseCleared = true;
+      return {
+        ok: false,
+        skipped: true,
+        error: "lease_active",
+        sessionKey: sessionKey,
+        activeRunId: curLease.runId
+      };
+    }
+    runId = (typeof Utilities !== "undefined" && Utilities && typeof Utilities.getUuid === "function")
+      ? String(Utilities.getUuid())
+      : ("run_" + nowMsA + "_" + Math.random().toString(36).slice(2, 10));
+    var newLease = {
+      runId: runId,
+      sessionKey: sessionKey,
+      startedAt: nowMsA,
+      expiresAt: nowMsA + RAW_NEWS_LEASE_TTL_MS
+    };
+    propsA.setProperty(leasePropKey, JSON.stringify(newLease));
+  } catch (eLeaseA) {
+    Logger.log("⚠️ collectRawNews 建立擷取租約失敗: " + String((eLeaseA && eLeaseA.message) || eLeaseA));
+    return { ok: false, error: "lease_init_failed" };
+  } finally {
+    lockA.releaseLock();
+  }
+
+  var pendingNoticeItem = null;
+  var finalReturnResult = null;
+
+  try {
+    // =========================================================================
+    // B. 抓取（鎖外）：官方重大訊息、RSS 初輪、60 秒冷卻、重試、解析，全部在鎖外執行
+    //    此階段不讀寫「消息原始」工作表，也不寫狀態屬性
+    // =========================================================================
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var targets = collectStage2TargetCodes_(ss);
     var targetMap = {};
@@ -15758,20 +15950,6 @@ function collectRawNews(isManual, nowOverride, scheduledSessionOverride) {
 
     var themeParsed = readThemeMapping_(ss);
     var confirmedThemes = themeParsed.confirmedThemes || [];
-
-    // C7：狀態所屬的日期與時段依觸發器排程時段（或啟動當下時段）決定；completedAt 則取實際完成時間
-    var todayKey = Utilities.formatDate(now, "Asia/Taipei", "yyyy/MM/dd");
-    var hhmm = parseInt(Utilities.formatDate(now, "Asia/Taipei", "HHmm"), 10) || 0;
-    var sessionLabel = (scheduledSessionOverride === "早盤" || scheduledSessionOverride === "盤後")
-      ? scheduledSessionOverride
-      : (hhmm < 1400 ? "早盤" : "盤後");
-    var cutoffKey = Utilities.formatDate(new Date(now.getTime() - RAW_NEWS_KEEP_DAYS * 86400000), "Asia/Taipei", "yyyy/MM/dd");
-
-    var getActualCompletedStamp = function() {
-      var elapsedMs = Math.max(0, Date.now() - startedWallMs);
-      var finishDt = (nowOverride instanceof Date) ? new Date(now.getTime() + elapsedMs) : new Date();
-      return Utilities.formatDate(finishDt, "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
-    };
 
     var collected = [];
     var fetchedCount = 0;
@@ -15785,14 +15963,18 @@ function collectRawNews(isManual, nowOverride, scheduledSessionOverride) {
 
     // 1. 官方每日重大訊息 OpenAPI (上市 + 上櫃全市場各 1 次請求，分別獨立解析容錯)
     var mResps = [];
-    try {
-      fetchedCount += 2;
-      mResps = UrlFetchApp.fetchAll([
-        { url: TWSE_MATERIAL_INFO_URL, muteHttpExceptions: true, followRedirects: false, headers: { "Accept": "application/json" } },
-        { url: TPEX_MATERIAL_INFO_URL, muteHttpExceptions: true, followRedirects: false, headers: { "Accept": "application/json" } }
-      ]);
-    } catch (eM) {
-      blockedOrFailed.push("官方重訊網路失敗(" + eM.message + ")");
+    if (Math.max(0, Date.now() - startedWallMs) >= RSS_SEND_DEADLINE_MS) {
+      blockedOrFailed.push("官方重訊(time_budget)");
+    } else {
+      try {
+        fetchedCount += 2;
+        mResps = UrlFetchApp.fetchAll([
+          { url: TWSE_MATERIAL_INFO_URL, muteHttpExceptions: true, followRedirects: false, headers: { "Accept": "application/json" } },
+          { url: TPEX_MATERIAL_INFO_URL, muteHttpExceptions: true, followRedirects: false, headers: { "Accept": "application/json" } }
+        ]);
+      } catch (eM) {
+        blockedOrFailed.push("官方重訊網路失敗(" + eM.message + ")");
+      }
     }
 
     var twseM = [], tpexM = [];
@@ -15851,7 +16033,12 @@ function collectRawNews(isManual, nowOverride, scheduledSessionOverride) {
         code: t.code,
         theme: "",
         label: t.code,
-        url: "https://news.google.com/rss/search?q=" + encodeURIComponent(q) + "&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
+        url: "https://news.google.com/rss/search?q=" + encodeURIComponent(q) + "&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
+        finalState: null,
+        finalReason: "",
+        firstBlocked: false,
+        inRetryQueue: false,
+        retryBlocked: false
       });
     });
     confirmedThemes.forEach(function(th) {
@@ -15860,20 +16047,56 @@ function collectRawNews(isManual, nowOverride, scheduledSessionOverride) {
         code: "",
         theme: th,
         label: "題材:" + th,
-        url: "https://news.google.com/rss/search?q=" + encodeURIComponent(q) + "&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
+        url: "https://news.google.com/rss/search?q=" + encodeURIComponent(q) + "&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
+        finalState: null,
+        finalReason: "",
+        firstBlocked: false,
+        inRetryQueue: false,
+        retryBlocked: false
       });
     });
+
+    var rssStats = {
+      requested: rssTasks.length,
+      ok: 0,
+      failed: 0,
+      blocked: 0,
+      timeBudget: 0,
+      blockedAt: "",
+      retried: false,
+      retryResult: "none"
+    };
 
     if (rssTasks.length === 0) {
       sourceStatus.rss = "skipped";
     } else {
-      var BATCH_SIZE = 15;
-      var rssBlocked = false;
-      var rssOkCount = 0;
-      var rssFailCount = 0;
-      for (var b = 0; b < rssTasks.length && !rssBlocked; b += BATCH_SIZE) {
-        if (b > 0) Utilities.sleep(800);
-        var batch = rssTasks.slice(b, b + BATCH_SIZE);
+      var rssInitialBlocked = false;
+      var firstBlockedLabelReason = "";
+      var unsentAfterInitialBlock = [];
+
+      for (var b = 0; b < rssTasks.length && !rssInitialBlocked; b += RSS_BATCH_SIZE) {
+        if (Math.max(0, Date.now() - startedWallMs) >= RSS_SEND_DEADLINE_MS) {
+          for (var tb0 = b; tb0 < rssTasks.length; tb0++) {
+            if (!rssTasks[tb0].finalState) {
+              rssTasks[tb0].finalState = "time_budget";
+              rssTasks[tb0].finalReason = "time_budget";
+            }
+          }
+          break;
+        }
+        if (b > 0) {
+          Utilities.sleep(RSS_BATCH_PAUSE_MS);
+          if (Math.max(0, Date.now() - startedWallMs) >= RSS_SEND_DEADLINE_MS) {
+            for (var tb1 = b; tb1 < rssTasks.length; tb1++) {
+              if (!rssTasks[tb1].finalState) {
+                rssTasks[tb1].finalState = "time_budget";
+                rssTasks[tb1].finalReason = "time_budget";
+              }
+            }
+            break;
+          }
+        }
+        var batch = rssTasks.slice(b, b + RSS_BATCH_SIZE);
         fetchedCount += batch.length;
         try {
           var rResps = UrlFetchApp.fetchAll(batch.map(function(tk) {
@@ -15884,35 +16107,218 @@ function collectRawNews(isManual, nowOverride, scheduledSessionOverride) {
               headers: { "Accept": "application/rss+xml, text/xml, */*" }
             };
           }));
-          for (var ri = 0; ri < rResps.length; ri++) {
+          var respsArr = Array.isArray(rResps) ? rResps : (rResps ? Array.from(rResps) : []);
+          var batchHadBlocked = false;
+          for (var ri = 0; ri < batch.length; ri++) {
             var tk = batch[ri];
-            var rCheck = readBoundedResponseText_(rResps[ri], "xml");
-            if (rCheck.blocked) {
-              blockedOrFailed.push("RSS擋頁/轉址/限流(" + tk.label + ":" + rCheck.reason + ")");
-              sourceStatus.rss = "blocked";
-              rssBlocked = true; // 依規遇 307 / 擋頁立即停止後續請求，不偽裝標頭
-              break;
-            }
-            if (!rCheck.ok) {
-              rssFailCount++;
-              blockedOrFailed.push("RSS(" + tk.label + ":" + rCheck.reason + ")");
+            if (ri >= respsArr.length || !respsArr[ri]) {
+              tk.finalState = "failed";
+              tk.finalReason = "no_response";
               continue;
             }
-            rssOkCount++;
+            var rCheck = readBoundedResponseText_(respsArr[ri], "xml");
+            if (rCheck.blocked) {
+              var bReason = rCheck.reason || "blocked";
+              if (!firstBlockedLabelReason) {
+                firstBlockedLabelReason = tk.label + ":" + bReason;
+              }
+              tk.firstBlocked = true;
+              tk.finalState = "blocked";
+              tk.finalReason = bReason;
+              batchHadBlocked = true;
+              continue;
+            }
+            if (!rCheck.ok) {
+              tk.finalState = "failed";
+              tk.finalReason = rCheck.reason || "failed";
+              continue;
+            }
             var parsedRss = parseGoogleNewsRss_(rCheck.text, { code: tk.code, theme: tk.theme }, 4, todayKey);
             collected = collected.concat(parsedRss);
+            tk.finalState = "ok";
+            tk.finalReason = "";
+          }
+          if (batchHadBlocked) {
+            rssInitialBlocked = true;
+            unsentAfterInitialBlock = rssTasks.slice(b + RSS_BATCH_SIZE);
           }
         } catch (eR) {
-          rssFailCount += batch.length;
-          sourceStatus.rss = "failed";
-          blockedOrFailed.push("RSS批次失敗(" + eR.message + ")");
+          var errMsgInit = String((eR && eR.message) || eR);
+          for (var ei = b; ei < rssTasks.length; ei++) {
+            if (!rssTasks[ei].finalState) {
+              rssTasks[ei].finalState = "failed";
+              rssTasks[ei].finalReason = "batch_exception:" + errMsgInit;
+            }
+          }
           break;
         }
       }
-      if (!rssBlocked) {
-        // C7：來源狀態僅限 ok / failed / blocked / skipped 四種
-        if (rssFailCount > 0 || rssOkCount === 0) sourceStatus.rss = "failed";
-        else sourceStatus.rss = "ok";
+
+      if (rssInitialBlocked) {
+        rssStats.blockedAt = intelStr_(firstBlockedLabelReason, 60);
+        var retryTasks = [];
+        rssTasks.forEach(function(tk) {
+          if (tk.finalState === "blocked") {
+            tk.inRetryQueue = true;
+            retryTasks.push(tk);
+          }
+        });
+        unsentAfterInitialBlock.forEach(function(tk) {
+          if (!tk.inRetryQueue) {
+            tk.inRetryQueue = true;
+            retryTasks.push(tk);
+          }
+        });
+
+        var elapsedBeforeRetryMs = Math.max(0, Date.now() - startedWallMs);
+        // s24b §3：要進入 60 秒冷卻前，若已執行超過 120 秒就不重試，retryResult = "skipped_time"
+        if (elapsedBeforeRetryMs >= RSS_RETRY_ENTRY_MAX_MS) {
+          rssStats.retried = false;
+          rssStats.retryResult = "skipped_time";
+          unsentAfterInitialBlock.forEach(function(tk) {
+            if (!tk.finalState) {
+              tk.finalState = "blocked";
+              tk.finalReason = "blocked_stopped";
+            }
+          });
+        } else {
+          // s24c §2：進入重試前，把所有重試任務的 finalState／finalReason 清空，改成 pending
+          retryTasks.forEach(function(rtk) {
+            rtk.finalState = "pending";
+            rtk.finalReason = "";
+            rtk.retryBlocked = false;
+          });
+
+          Utilities.sleep(RSS_RETRY_WAIT_MS);
+          rssStats.retried = true;
+          var retryTerminalMode = "";
+          var retryExceptionDetail = "";
+
+          for (var rb = 0; rb < retryTasks.length; rb += RSS_RETRY_BATCH_SIZE) {
+            if (Math.max(0, Date.now() - startedWallMs) >= RSS_SEND_DEADLINE_MS) {
+              retryTerminalMode = "time_budget";
+              break;
+            }
+            if (rb > 0) {
+              Utilities.sleep(RSS_RETRY_BATCH_PAUSE_MS);
+              if (Math.max(0, Date.now() - startedWallMs) >= RSS_SEND_DEADLINE_MS) {
+                retryTerminalMode = "time_budget";
+                break;
+              }
+            }
+
+            var rBatch = retryTasks.slice(rb, rb + RSS_RETRY_BATCH_SIZE);
+            fetchedCount += rBatch.length;
+            try {
+              var retryResps = UrlFetchApp.fetchAll(rBatch.map(function(tk) {
+                return {
+                  url: tk.url,
+                  muteHttpExceptions: true,
+                  followRedirects: false,
+                  headers: { "Accept": "application/rss+xml, text/xml, */*" }
+                };
+              }));
+              var rRespsArr = Array.isArray(retryResps) ? retryResps : (retryResps ? Array.from(retryResps) : []);
+              var retryBatchHadBlocked = false;
+              // s24b §2：重試批次遇到擋頁時，同批回應全部處理完，不中途 break
+              for (var rri = 0; rri < rBatch.length; rri++) {
+                var rtk = rBatch[rri];
+                if (rri >= rRespsArr.length || !rRespsArr[rri]) {
+                  rtk.finalState = "failed";
+                  rtk.finalReason = "no_response";
+                  continue;
+                }
+                var rrCheck = readBoundedResponseText_(rRespsArr[rri], "xml");
+                if (rrCheck.blocked) {
+                  rtk.finalState = "blocked";
+                  rtk.finalReason = rrCheck.reason || "blocked";
+                  rtk.retryBlocked = true;
+                  retryBatchHadBlocked = true;
+                  continue;
+                }
+                if (!rrCheck.ok) {
+                  rtk.finalState = "failed";
+                  rtk.finalReason = rrCheck.reason || "failed";
+                  continue;
+                }
+                var parsedRetry = parseGoogleNewsRss_(rrCheck.text, { code: rtk.code, theme: rtk.theme }, 4, todayKey);
+                collected = collected.concat(parsedRetry);
+                rtk.finalState = "ok";
+                rtk.finalReason = "";
+              }
+              if (retryBatchHadBlocked) {
+                retryTerminalMode = "blocked";
+                break;
+              }
+            } catch (eRetry) {
+              retryTerminalMode = "retry_exception";
+              retryExceptionDetail = String((eRetry && eRetry.message) || eRetry);
+              break;
+            }
+          }
+
+          // s24c §2：重試結束時，任何仍然是 pending 的任務都要依結束原因明確給最終狀態
+          retryTasks.forEach(function(rtk) {
+            if (rtk.finalState === "pending" || !rtk.finalState) {
+              if (retryTerminalMode === "blocked") {
+                rtk.finalState = "blocked";
+                rtk.finalReason = "blocked_stopped";
+              } else if (retryTerminalMode === "time_budget") {
+                rtk.finalState = "time_budget";
+                rtk.finalReason = "time_budget";
+              } else {
+                rtk.finalState = "failed";
+                rtk.finalReason = retryExceptionDetail ? ("retry_exception:" + retryExceptionDetail) : "retry_exception";
+              }
+            }
+          });
+
+          // s24b §4：retryResult 只看重試任務的最終狀態
+          var retryHasBlocked = retryTasks.some(function(tk) { return tk.finalState === "blocked"; });
+          var retryHasTimeBudget = retryTasks.some(function(tk) { return tk.finalState === "time_budget"; });
+          var retryHasFailed = retryTasks.some(function(tk) { return tk.finalState === "failed"; });
+          if (retryHasBlocked) {
+            rssStats.retryResult = "blocked";
+          } else if (retryHasTimeBudget) {
+            rssStats.retryResult = "time_budget";
+          } else if (retryHasFailed) {
+            rssStats.retryResult = "failed";
+          } else {
+            rssStats.retryResult = "ok";
+          }
+        }
+      }
+
+      // s24b §4 & s24c §2 & s24d §1：由每個任務的最終狀態推導統計與 blockedOrFailed（逐筆區分「重試時實際被擋」與「因重試遭限流而未送出」）
+      rssTasks.forEach(function(tk) {
+        var st = tk.finalState || "failed";
+        var rsn = tk.finalReason || "unknown";
+        if (st === "ok") {
+          rssStats.ok++;
+        } else if (st === "blocked") {
+          rssStats.blocked++;
+          if (tk.retryBlocked) {
+            blockedOrFailed.push("RSS擋頁/轉址/限流(" + tk.label + ":" + rsn + "，已等待 60 秒重試 1 次仍被限流)");
+          } else if (rssStats.retried) {
+            blockedOrFailed.push("RSS擋頁/轉址/限流(" + tk.label + ":" + rsn + "，因重試遭限流而未送出)");
+          } else {
+            blockedOrFailed.push("RSS擋頁/轉址/限流(" + tk.label + ":" + rsn + ")");
+          }
+        } else if (st === "time_budget") {
+          rssStats.timeBudget++;
+          blockedOrFailed.push("RSS(" + tk.label + ":time_budget)");
+        } else {
+          rssStats.failed++;
+          blockedOrFailed.push("RSS(" + tk.label + ":" + rsn + ")");
+        }
+      });
+
+      if (rssStats.blocked > 0) {
+        sourceStatus.rss = "blocked";
+      } else if (rssStats.failed > 0 || rssStats.timeBudget > 0 || rssStats.ok === 0) {
+        sourceStatus.rss = "failed";
+      } else {
+        sourceStatus.rss = "ok";
       }
     }
 
@@ -15927,78 +16333,174 @@ function collectRawNews(isManual, nowOverride, scheduledSessionOverride) {
     if (allSourcesFailed) overallStatus = "failed";
     else if (blockedOrFailed.length > 0) overallStatus = "partial";
 
-    var existingRows = [];
-    var sh = ss.getSheetByName(RAW_NEWS_SHEET_NAME);
-    if (sh) {
-      ensureSheetHeaders_(sh, RAW_NEWS_HEADERS);
-      if (sh.getLastRow() >= 1) {
-        existingRows = sh.getRange(1, 1, sh.getLastRow(), RAW_NEWS_HEADERS.length).getValues();
+    // =========================================================================
+    // C. 提交（短鎖）：重新取得鎖 -> 驗證自己時段租約 runId -> 重讀消息原始、合併、寫表（先覆寫再清尾）、寫狀態 -> 刪除租約並釋放鎖
+    // =========================================================================
+    var lockC = LockService.getScriptLock();
+    if (!lockC.tryLock(20000)) {
+      Logger.log("collectRawNews：提交階段系統忙碌，放棄提交");
+      return { ok: false, error: "busy" };
+    }
+
+    try {
+      var propsC = PropertiesService.getScriptProperties();
+      var verifyLease = readRawNewsIngestLease_(propsC, leasePropKey);
+      if (!verifyLease || verifyLease.runId !== runId) {
+        Logger.log("⚠️ collectRawNews：提交時租約 runId 不符或已失效，放棄寫入 (expected=" + runId + ", actual=" + (verifyLease ? verifyLease.runId : "none") + ")");
+        leaseCleared = true;
+        return { ok: false, error: "lease_mismatch" };
+      }
+
+      var existingRows = [];
+      var oldDataRowCount = 0;
+      var sh = ss.getSheetByName(RAW_NEWS_SHEET_NAME);
+      if (sh) {
+        ensureSheetHeaders_(sh, RAW_NEWS_HEADERS);
+        var lastRowBefore = sh.getLastRow();
+        if (lastRowBefore >= 1) {
+          existingRows = sh.getRange(1, 1, lastRowBefore, RAW_NEWS_HEADERS.length).getValues();
+          oldDataRowCount = Math.max(0, lastRowBefore - 1);
+        }
+      }
+
+      var completedStamp = getActualCompletedStamp();
+
+      // R1-5 & C7：若全部來源失敗（或兩官方來源皆失敗）且無新資料，保留舊表不清空
+      if (allSourcesFailed && collected.length === 0) {
+        var failRecord = {
+          date: todayKey,
+          session: sessionLabel,
+          completedAt: completedStamp,
+          status: "failed",
+          sources: sourceStatus,
+          rssStats: rssStats,
+          addedCount: 0,
+          totalCount: oldDataRowCount,
+          blockedOrFailed: truncateIngestErrors_(blockedOrFailed, 12, 100)
+        };
+        var writeFailRes = writeRawNewsIngestStatus_(failRecord);
+        var failSavedRec = writeFailRes.record || failRecord;
+        if (sourceStatus.rss === "blocked") {
+          pendingNoticeItem = buildRawNewsIngestNoticeItem_(failSavedRec);
+        }
+        leaseCleared = deleteRawNewsLeaseIfMatchLocked_(propsC, leasePropKey, runId);
+        Logger.log("⚠️ 消息原始擷取全部來源失敗，保留舊資料不覆寫：" + blockedOrFailed.join("、"));
+        finalReturnResult = {
+          ok: false,
+          error: "all_sources_failed",
+          addedCount: 0,
+          totalCount: oldDataRowCount,
+          fetchedCount: fetchedCount,
+          blockedOrFailed: failRecord.blockedOrFailed,
+          ingestStatus: failSavedRec,
+          rssStats: failSavedRec.rssStats || rssStats,
+          noticeText: pendingNoticeItem ? pendingNoticeItem.summary : "",
+          statusSaved: writeFailRes.ok
+        };
+      } else {
+        var merged = mergeAndDedupeRawNews_(existingRows, collected, completedStamp, cutoffKey);
+
+        sh = alertGetSheet_(ss, RAW_NEWS_SHEET_NAME, RAW_NEWS_HEADERS);
+        oldDataRowCount = Math.max(0, sh.getLastRow() - 1);
+        sh.getRange("A:H").setNumberFormat("@");
+
+        // s24b §3：先用新內容覆寫第 2 列起的範圍，再清除超出新長度的尾端列；不得先 clearContent 再寫入
+        try {
+          if (merged.rows.length > 0) {
+            sh.getRange(2, 1, merged.rows.length, RAW_NEWS_HEADERS.length).setValues(merged.rows);
+          }
+        } catch (eWrite) {
+          var writeErrMsg = String((eWrite && eWrite.message) || eWrite);
+          blockedOrFailed.push("消息原始寫入失敗(" + writeErrMsg + ")");
+          Logger.log("⚠️ 寫入 消息原始 失敗，保留舊資料不清空: error_type=write_error rows=" + merged.rows.length + " msg=" + writeErrMsg);
+          var writeErrRecord = {
+            date: todayKey,
+            session: sessionLabel,
+            completedAt: getActualCompletedStamp(),
+            status: "failed",
+            sources: sourceStatus,
+            rssStats: rssStats,
+            addedCount: 0,
+            totalCount: oldDataRowCount,
+            blockedOrFailed: truncateIngestErrors_(blockedOrFailed, 12, 100)
+          };
+          var writeErrStatusRes = writeRawNewsIngestStatus_(writeErrRecord);
+          leaseCleared = deleteRawNewsLeaseIfMatchLocked_(propsC, leasePropKey, runId);
+          return {
+            ok: false,
+            error: "sheet_write_failed",
+            addedCount: 0,
+            totalCount: oldDataRowCount,
+            fetchedCount: fetchedCount,
+            blockedOrFailed: writeErrRecord.blockedOrFailed,
+            ingestStatus: writeErrStatusRes.record || writeErrRecord,
+            rssStats: (writeErrStatusRes.record && writeErrStatusRes.record.rssStats) || rssStats,
+            noticeText: "",
+            statusSaved: writeErrStatusRes.ok
+          };
+        }
+
+        if (oldDataRowCount > merged.rows.length) {
+          var extraTailRows = oldDataRowCount - merged.rows.length;
+          try {
+            sh.getRange(2 + merged.rows.length, 1, extraTailRows, RAW_NEWS_HEADERS.length).clearContent();
+          } catch (eTail) {
+            Logger.log("⚠️ 清理 消息原始 尾端多餘列失敗: error_type=tail_clear_error rows=" + extraTailRows + " msg=" + String((eTail && eTail.message) || eTail));
+          }
+        }
+
+        var statusRecord = {
+          date: todayKey,
+          session: sessionLabel,
+          completedAt: getActualCompletedStamp(),
+          status: overallStatus,
+          sources: sourceStatus,
+          rssStats: rssStats,
+          addedCount: merged.addedCount,
+          totalCount: merged.totalCount,
+          blockedOrFailed: truncateIngestErrors_(blockedOrFailed, 12, 100)
+        };
+        var writeRes = writeRawNewsIngestStatus_(statusRecord);
+        var savedRec = writeRes.record || statusRecord;
+        if (sourceStatus.rss === "blocked") {
+          pendingNoticeItem = buildRawNewsIngestNoticeItem_(savedRec);
+        }
+
+        leaseCleared = deleteRawNewsLeaseIfMatchLocked_(propsC, leasePropKey, runId);
+        Logger.log("✅ 消息原始擷取完成：新增 " + merged.addedCount + " 筆，目前保留 " + merged.totalCount + " 筆，請求 " + fetchedCount + " 次");
+        finalReturnResult = {
+          ok: overallStatus !== "failed",
+          addedCount: merged.addedCount,
+          totalCount: merged.totalCount,
+          fetchedCount: fetchedCount,
+          blockedOrFailed: statusRecord.blockedOrFailed,
+          ingestStatus: savedRec,
+          rssStats: savedRec.rssStats || rssStats,
+          noticeText: pendingNoticeItem ? pendingNoticeItem.summary : "",
+          statusSaved: writeRes.ok
+        };
+      }
+    } finally {
+      lockC.releaseLock();
+    }
+
+    // s24c §3 & s24d §2：放開提交鎖之後，再用一般方式呼叫 writeIntelPart_ 寫【通知】（它自己會取鎖並觸發 Telegram 掛鉤）；回傳 ok !== true 時也記一行日誌（只記錯誤代碼，不含內容）
+    if (pendingNoticeItem) {
+      try {
+        var noticeWriteRes = writeIntelPart_("通知", todayKey, sessionLabel, [pendingNoticeItem]);
+        if (!noticeWriteRes || noticeWriteRes.ok !== true) {
+          var safeNoticeErr = String((noticeWriteRes && noticeWriteRes.error) || "unknown").replace(/[^0-9A-Za-z_:-]/g, "_").slice(0, 60);
+          Logger.log("⚠️ collectRawNews 寫入【通知】未成功: error=" + safeNoticeErr);
+        }
+      } catch (eNotice) {
+        Logger.log("⚠️ collectRawNews 寫入【通知】失敗: " + String((eNotice && eNotice.message) || eNotice));
       }
     }
-
-    var completedStamp = getActualCompletedStamp();
-
-    // R1-5 & C7：若全部來源失敗（或兩官方來源皆失敗）且無新資料，保留舊表不清空
-    if (allSourcesFailed && collected.length === 0) {
-      var failRecord = {
-        date: todayKey,
-        session: sessionLabel,
-        completedAt: completedStamp,
-        status: "failed",
-        sources: sourceStatus,
-        addedCount: 0,
-        totalCount: Math.max(0, existingRows.length - 1),
-        blockedOrFailed: truncateIngestErrors_(blockedOrFailed, 12, 100)
-      };
-      var writeFailRes = writeRawNewsIngestStatus_(failRecord);
-      Logger.log("⚠️ 消息原始擷取全部來源失敗，保留舊資料不覆寫：" + blockedOrFailed.join("、"));
-      return {
-        ok: false,
-        error: "all_sources_failed",
-        addedCount: 0,
-        totalCount: Math.max(0, existingRows.length - 1),
-        fetchedCount: fetchedCount,
-        blockedOrFailed: failRecord.blockedOrFailed,
-        ingestStatus: writeFailRes.record || failRecord,
-        statusSaved: writeFailRes.ok
-      };
-    }
-
-    var merged = mergeAndDedupeRawNews_(existingRows, collected, completedStamp, cutoffKey);
-
-    sh = alertGetSheet_(ss, RAW_NEWS_SHEET_NAME, RAW_NEWS_HEADERS);
-    sh.getRange("A:H").setNumberFormat("@");
-    if (sh.getLastRow() >= 2) {
-      sh.getRange(2, 1, sh.getLastRow() - 1, RAW_NEWS_HEADERS.length).clearContent();
-    }
-    if (merged.rows.length) {
-      sh.getRange(2, 1, merged.rows.length, RAW_NEWS_HEADERS.length).setValues(merged.rows);
-    }
-
-    var statusRecord = {
-      date: todayKey,
-      session: sessionLabel,
-      completedAt: getActualCompletedStamp(),
-      status: overallStatus,
-      sources: sourceStatus,
-      addedCount: merged.addedCount,
-      totalCount: merged.totalCount,
-      blockedOrFailed: truncateIngestErrors_(blockedOrFailed, 12, 100)
-    };
-    var writeRes = writeRawNewsIngestStatus_(statusRecord);
-
-    Logger.log("✅ 消息原始擷取完成：新增 " + merged.addedCount + " 筆，目前保留 " + merged.totalCount + " 筆，請求 " + fetchedCount + " 次");
-    return {
-      ok: overallStatus !== "failed",
-      addedCount: merged.addedCount,
-      totalCount: merged.totalCount,
-      fetchedCount: fetchedCount,
-      blockedOrFailed: statusRecord.blockedOrFailed,
-      ingestStatus: writeRes.record || statusRecord,
-      statusSaved: writeRes.ok
-    };
+    return finalReturnResult;
   } finally {
-    lock.releaseLock();
+    if (!leaseCleared && runId) {
+      leaseCleared = cleanupRawNewsLeaseWithShortLock_(leasePropKey, runId);
+    }
   }
 }
 

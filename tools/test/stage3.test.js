@@ -2075,10 +2075,22 @@ test("R1-1, R1-2, R1-3, R1-6 & D3 排程腳本驗證：AI_SUMMARY_TOKEN 強制�
       assert.ok(!debugLogText.includes(FAKE_TOKEN), "C6：除錯日誌必須遮罩權杖值");
       assert.ok(!debugLogText.includes(FAKE_WEBAPP_URL), "C6：除錯日誌必須遮罩 Web App URL");
       assert.ok(!debugLogText.includes(FAKE_HEX32), "C6：除錯日誌必須遮罩 >=32 字元 hex");
+      assert.ok(!debugLogText.includes(MALICIOUS_NEWS_TEXT), "s25b：除錯日誌不得含外部錯誤原文");
+      assert.ok(!debugLogText.includes(MALICIOUS_EXT_URL), "s25b：除錯日誌不得含外部網址");
       assert.ok(!debugLogText.includes("?steal=12345"), "C6：除錯日誌必須遮罩 URL query");
-      assert.ok(debugLogText.includes("[MASKED_TOKEN]"));
-      assert.ok(debugLogText.includes("[MASKED_HEX32]"));
-      assert.ok(debugLogText.includes("?[MASKED_QUERY]"));
+      assert.ok(
+        debugLogText.includes("Web App 回傳失敗 (intel/消息摘要): error=ai_validation_failed violations=2"),
+        "s25b：除錯日誌只寫固定文字與白名單代碼"
+      );
+      // 第二道防線 maskSensitiveDebugText 獨立驗證
+      const maskedSample = scheduleRunner.maskSensitiveDebugText(
+        `leaked ${FAKE_TOKEN} from ${FAKE_WEBAPP_URL}?token=${FAKE_TOKEN} hex=${FAKE_HEX32} url=${MALICIOUS_EXT_URL}`,
+        [FAKE_TOKEN],
+        FAKE_WEBAPP_URL
+      );
+      assert.ok(maskedSample.includes("[MASKED_TOKEN]"));
+      assert.ok(maskedSample.includes("[MASKED_HEX32]"));
+      assert.ok(maskedSample.includes("?[MASKED_QUERY]"));
     }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -3654,6 +3666,2192 @@ test("s18 AI 摘要標題超長處理（刪股名代號 → AI 縮短一次 → 
         logContent10.includes("titles: stripped=3 shortenedByAi=2 truncated=1"),
         "intel-*.log 成功時應記錄 titles: stripped=N shortenedByAi=N truncated=N"
       );
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("s24 Google 新聞 RSS 放慢請求、限流等待 60 秒重試一次、時間保護與 rssStats 驗證（涵蓋 1~7 項）", () => {
+  const makeXmlForLabel = (label) => `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>
+    <item>
+      <title>${label} 測試新聞標題 - 經濟日報</title>
+      <link>https://news.google.com/rss/articles/ART_${encodeURIComponent(label)}</link>
+      <pubDate>Thu, 03 Dec 2026 08:00:00 GMT</pubDate>
+      <source>經濟日報</source>
+    </item>
+  </channel></rss>`;
+
+  // 建立 12 個 RSS 任務：10 檔持股 + 2 個已確認題材
+  const baseSheets = {
+    持股: [
+      ["表頭1"],
+      ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+      ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+      ["2317", "鴻海", 200000, 1000, 200, 210, 10000, 0.05],
+      ["2454", "聯發科", 1200000, 1000, 1200, 1300, 100000, 0.08],
+      ["2382", "廣達", 300000, 1000, 300, 310, 10000, 0.03],
+      ["3017", "奇鋐", 600000, 1000, 600, 650, 50000, 0.08],
+      ["3231", "緯創", 100000, 1000, 100, 110, 10000, 0.1],
+      ["2360", "致茂", 400000, 1000, 400, 420, 20000, 0.05],
+      ["6669", "緯穎", 2000000, 1000, 2000, 2200, 200000, 0.1],
+      ["2308", "台達電", 350000, 1000, 350, 370, 20000, 0.05],
+      ["3661", "世芯", 2500000, 1000, 2500, 2700, 200000, 0.08],
+    ],
+    題材對照: [
+      ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日"],
+      ["2330", "台積電", "上市", "半導體業", "CoWoS、AI散熱", "使用者", "已確認", "2026/12/01"],
+    ],
+  };
+
+  const extractTaskKeyFromUrl = (u) => {
+    const m = String(u).match(/[?&]q=([^&]+)/);
+    if (!m) return u;
+    const decoded = decodeURIComponent(m[1]);
+    for (const code of ["2330", "2317", "2454", "2382", "3017", "3231", "2360", "6669", "2308", "3661"]) {
+      if (decoded.includes(code)) return code;
+    }
+    if (decoded.includes("CoWoS")) return "題材:CoWoS";
+    if (decoded.includes("AI散熱")) return "題材:AI散熱";
+    return decoded;
+  };
+
+  // =========================================================================
+  // 1 & 7. 正常情況：每批不超過 5 個請求，批次之間呼叫 sleep(2000)；全部成功 -> rss = "ok"、retryResult = "none"；無自訂 User-Agent
+  // =========================================================================
+  {
+    const rssFetchBatches = [];
+    const sleepCalls = [];
+    const allReqHeaders = [];
+    const { ctx } = loadBackend({
+      sheets: JSON.parse(JSON.stringify(baseSheets)),
+      fetch: (url, opt) => {
+        allReqHeaders.push({ url, headers: (opt && opt.headers) || {} });
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        const key = extractTaskKeyFromUrl(url);
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel(key) };
+      },
+    });
+    const origFetchAll = ctx.UrlFetchApp.fetchAll;
+    ctx.UrlFetchApp.fetchAll = (reqs) => {
+      const arr = Array.from(reqs);
+      if (arr.some((r) => String(r.url).includes("news.google.com"))) {
+        rssFetchBatches.push(arr.map((r) => extractTaskKeyFromUrl(r.url)));
+      }
+      return origFetchAll(reqs);
+    };
+    ctx.Utilities.sleep = (ms) => sleepCalls.push(ms);
+
+    const res1 = ctx.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.equal(res1.ok, true);
+    assert.deepEqual(
+      rssFetchBatches.map((b) => b.length),
+      [5, 5, 2],
+      "12 個 RSS 任務應切成 [5, 5, 2] 三批，每批不超過 5 個"
+    );
+    assert.deepEqual(sleepCalls, [2000, 2000], "3 個批次之間應呼叫 2 次 sleep(2000)");
+    assert.equal(res1.ingestStatus.sources.rss, "ok");
+    assert.equal(res1.ingestStatus.status, "ok");
+    assert.deepEqual(JSON.parse(JSON.stringify(res1.ingestStatus.rssStats)), {
+      requested: 12,
+      ok: 12,
+      failed: 0,
+      blocked: 0,
+      timeBudget: 0,
+      blockedAt: "",
+      retried: false,
+      retryResult: "none",
+    });
+    for (const h of allReqHeaders) {
+      assert.equal(h.headers["User-Agent"], undefined, "所有請求皆不得帶自訂 User-Agent");
+      if (h.url.includes("news.google.com")) {
+        assert.deepEqual(Object.keys(h.headers), ["Accept"], "RSS 請求只保留既有的 Accept 標頭");
+      }
+    }
+  }
+
+  // =========================================================================
+  // 2 & 6. 第 2 批中途 (2360) 回 429：
+  //   - 停止送出後續請求，呼叫 sleep(60000)
+  //   - 同一批中被擋之前 (3231) 與同批其他已成功回應被保留且不重抓
+  //   - 重試的請求是「被擋那個 (2360) + 未送出的全部 (題材:CoWoS, 題材:AI散熱)」，每批 <= 3 個、間隔 3 秒
+  //   - 重試全部成功 -> rss = "ok"、整體狀態為 "ok" (不是 partial)、blockedOrFailed 無第一次被擋那筆、retried = true
+  // =========================================================================
+  {
+    const rssFetchBatches = [];
+    const sleepCalls = [];
+    let blocked2360Once = false;
+    const { ctx, sheetMap } = loadBackend({
+      sheets: JSON.parse(JSON.stringify(baseSheets)),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        const key = extractTaskKeyFromUrl(url);
+        if (key === "2360" && !blocked2360Once) {
+          blocked2360Once = true;
+          return { getResponseCode: () => 429, getContentText: () => "Too Many Requests" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel(key) };
+      },
+    });
+    const origFetchAll = ctx.UrlFetchApp.fetchAll;
+    ctx.UrlFetchApp.fetchAll = (reqs) => {
+      const arr = Array.from(reqs);
+      if (arr.some((r) => String(r.url).includes("news.google.com"))) {
+        rssFetchBatches.push(arr.map((r) => extractTaskKeyFromUrl(r.url)));
+      }
+      return origFetchAll(reqs);
+    };
+    ctx.Utilities.sleep = (ms) => sleepCalls.push(ms);
+
+    // 額外再加 2 個已確認題材讓未送出數量達到 4 個，以驗證重試時每批 <= 3 個、間隔 3000ms
+    sheetMap["題材對照"]._data.push(
+      ["2382", "廣達", "上市", "電腦及週邊設備業", "GB200、水冷", "使用者", "已確認", "2026/12/01"]
+    );
+
+    const res2 = ctx.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.equal(res2.ok, true);
+    // 總共 10 檔個股 + 4 個題材 = 14 個任務：
+    // 第 1 批 (5 個): 2330, 2317, 2454, 2382, 3017
+    // 第 2 批 (5 個): 3231, 2360(429!), 6669, 2308, 3661 -> 停止送第 3 批 (4 個題材未送出)
+    // 重試佇列 = 被擋的 [2360] + 未送出的 4 個題材 = 共 5 個 -> 切成 [3, 2] 兩批！
+    assert.equal(rssFetchBatches.length, 4, "初輪送 2 批即停止 + 重試 2 批 (3+2) = 共 4 批");
+    assert.equal(rssFetchBatches[0].length, 5);
+    assert.equal(rssFetchBatches[1].length, 5);
+    assert.equal(rssFetchBatches[2].length, 3, "重試第 1 批為 3 個（不超過 3 個）");
+    assert.equal(rssFetchBatches[3].length, 2, "重試第 2 批為剩下的 2 個");
+    assert.equal(rssFetchBatches[2][0], "2360", "重試佇列第 1 個必須是被擋的 2360");
+    const retriedKeys = rssFetchBatches[2].concat(rssFetchBatches[3]);
+    assert.ok(!retriedKeys.includes("3231"), "同一批中被擋之前已成功的 3231 不得重抓");
+    assert.ok(!retriedKeys.includes("6669"), "同一批中已成功的其他項目不得重抓");
+    assert.deepEqual(
+      sleepCalls,
+      [2000, 60000, 3000],
+      "sleep 順序應為：初輪第 1->2 批 2000ms -> 被擋等待 60000ms -> 重試第 1->2 批 3000ms"
+    );
+    assert.equal(res2.ingestStatus.sources.rss, "ok", "重試全部成功後 rss 應為 ok");
+    assert.equal(res2.ingestStatus.status, "ok", "重試全部成功後整體狀態應為 ok（不是 partial）");
+    assert.deepEqual(Array.from(res2.blockedOrFailed), [], "blockedOrFailed 不得列出第一次被擋的那筆");
+    assert.deepEqual(JSON.parse(JSON.stringify(res2.ingestStatus.rssStats)), {
+      requested: 14,
+      ok: 14,
+      failed: 0,
+      blocked: 0,
+      timeBudget: 0,
+      blockedAt: "2360:HTTP_429",
+      retried: true,
+      retryResult: "ok",
+    });
+    const savedRows2 = ctx.readRawNews_(null, 30);
+    assert.equal(savedRows2.length, 14, "同一批已成功與重試成功的全部 14 筆皆須保留於消息原始");
+    assert.ok(savedRows2.some((r) => r.code === "3231"), "同一批中被擋之前已成功的 3231 有被保留");
+    assert.ok(savedRows2.some((r) => r.code === "2360"), "重試成功的 2360 有被保留");
+  }
+
+  // =========================================================================
+  // 3. 重試又遇到 429 -> 立即停止、rss = "blocked"、retryResult = "blocked"、【通知】文字含「重試 1 次」
+  // =========================================================================
+  {
+    const rssFetchBatches = [];
+    const sleepCalls = [];
+    const { ctx, sheetMap } = loadBackend({
+      sheets: JSON.parse(JSON.stringify(baseSheets)),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        const key = extractTaskKeyFromUrl(url);
+        if (key === "2360") {
+          return { getResponseCode: () => 429, getContentText: () => "Too Many Requests" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel(key) };
+      },
+    });
+    const origFetchAll = ctx.UrlFetchApp.fetchAll;
+    ctx.UrlFetchApp.fetchAll = (reqs) => {
+      const arr = Array.from(reqs);
+      if (arr.some((r) => String(r.url).includes("news.google.com"))) {
+        rssFetchBatches.push(arr.map((r) => extractTaskKeyFromUrl(r.url)));
+      }
+      return origFetchAll(reqs);
+    };
+    ctx.Utilities.sleep = (ms) => sleepCalls.push(ms);
+
+    const res3 = ctx.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.equal(res3.ingestStatus.sources.rss, "blocked");
+    assert.equal(res3.ingestStatus.status, "partial");
+    assert.equal(res3.ingestStatus.rssStats.retried, true);
+    assert.equal(res3.ingestStatus.rssStats.retryResult, "blocked");
+    assert.equal(res3.ingestStatus.rssStats.blockedAt, "2360:HTTP_429");
+    assert.deepEqual(sleepCalls, [2000, 60000], "重試第 1 批即再遇 429 應立即停止，不再送重試第 2 批");
+    assert.ok(res3.noticeText.includes("已等待 60 秒重試 1 次仍被限流"), "noticeText 應含『已等待 60 秒重試 1 次仍被限流』");
+    assert.ok(res3.noticeText.includes("重試 1 次"), "【通知】文字應含『重試 1 次』");
+    const intelRows = sheetMap["每日情報"]._data;
+    assert.ok(
+      intelRows.some((r) => String(r[5]).startsWith("【通知】") && String(r[6]).includes("已等待 60 秒重試 1 次仍被限流")),
+      "每日情報工作表應寫入含『已等待 60 秒重試 1 次仍被限流』之【通知】列"
+    );
+  }
+
+  // =========================================================================
+  // 4. 302、403、HTML 擋頁也走同一條重試路徑
+  // =========================================================================
+  for (const blockScenario of [
+    { name: "302", code: 302, body: "", expectedReason: "2360:HTTP_302" },
+    { name: "403", code: 403, body: "Forbidden", expectedReason: "2360:HTTP_403" },
+    {
+      name: "HTML擋頁",
+      code: 200,
+      body: "<!DOCTYPE html><html><body>unusual traffic from your computer network g-recaptcha</body></html>",
+      expectedReason: "2360:html_block_page",
+    },
+  ]) {
+    let blockedOnce = false;
+    const sleepCalls = [];
+    const { ctx } = loadBackend({
+      sheets: JSON.parse(JSON.stringify(baseSheets)),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        const key = extractTaskKeyFromUrl(url);
+        if (key === "2360" && !blockedOnce) {
+          blockedOnce = true;
+          return { getResponseCode: () => blockScenario.code, getContentText: () => blockScenario.body };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel(key) };
+      },
+    });
+    ctx.Utilities.sleep = (ms) => sleepCalls.push(ms);
+    const resBlock = ctx.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.ok(sleepCalls.includes(60000), `${blockScenario.name} 應走同一條等待 60 秒重試路徑`);
+    assert.equal(resBlock.ingestStatus.sources.rss, "ok", `${blockScenario.name} 重試成功後 rss 應為 ok`);
+    assert.equal(resBlock.ingestStatus.rssStats.retried, true);
+    assert.equal(resBlock.ingestStatus.rssStats.retryResult, "ok");
+    assert.equal(resBlock.ingestStatus.rssStats.blockedAt, blockScenario.expectedReason);
+  }
+
+  // =========================================================================
+  // 5a. 執行已超過 120 秒才被擋 -> 不重試、retryResult = "skipped_time"
+  // =========================================================================
+  {
+    let fakeNowMs = 1700000000000;
+    const sleepCalls = [];
+    const { ctx } = loadBackend({
+      sheets: JSON.parse(JSON.stringify(baseSheets)),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        const key = extractTaskKeyFromUrl(url);
+        if (key === "2360") {
+          // 模擬遇到 2360 時已經執行超過 120 秒 (125 秒)
+          fakeNowMs += 125 * 1000;
+          return { getResponseCode: () => 429, getContentText: () => "Too Many Requests" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel(key) };
+      },
+    });
+    ctx.Date.now = () => fakeNowMs;
+    ctx.Utilities.sleep = (ms) => sleepCalls.push(ms);
+
+    const res5a = ctx.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.ok(!sleepCalls.includes(60000), "已執行超過 120 秒時不得呼叫 sleep(60000) 重試");
+    assert.equal(res5a.ingestStatus.sources.rss, "blocked");
+    assert.equal(res5a.ingestStatus.rssStats.retried, false);
+    assert.equal(res5a.ingestStatus.rssStats.retryResult, "skipped_time");
+    assert.equal(res5a.ingestStatus.rssStats.blockedAt, "2360:HTTP_429");
+    assert.equal(res5a.ingestStatus.rssStats.ok, 9);
+    assert.equal(res5a.ingestStatus.rssStats.blocked, 3, "被擋的 2360 與未送出的 2 個題材最終狀態為 blocked");
+  }
+
+  // =========================================================================
+  // 5b. 重試過程中超過 240 秒 -> 停止送出剩下的請求，剩下的記為 time_budget
+  // =========================================================================
+  {
+    let fakeNowMs = 1700000000000;
+    let blockedOnce = false;
+    const { ctx, sheetMap } = loadBackend({
+      sheets: JSON.parse(JSON.stringify(baseSheets)),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        const key = extractTaskKeyFromUrl(url);
+        if (key === "2360" && !blockedOnce) {
+          blockedOnce = true;
+          return { getResponseCode: () => 429, getContentText: () => "Too Many Requests" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel(key) };
+      },
+    });
+    sheetMap["題材對照"]._data.push(
+      ["2382", "廣達", "上市", "電腦及週邊設備業", "GB200、水冷", "使用者", "已確認", "2026/12/01"]
+    );
+    ctx.Date.now = () => fakeNowMs;
+    ctx.Utilities.sleep = (ms) => {
+      if (ms === 60000) fakeNowMs += 60000;
+      if (ms === 3000) {
+        // 重試第 1 批完成後，進入第 2 批前模擬時間超過 240 秒 (245 秒)
+        fakeNowMs += 185 * 1000;
+      }
+    };
+
+    const res5b = ctx.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.equal(res5b.ingestStatus.rssStats.retried, true);
+    assert.equal(res5b.ingestStatus.rssStats.retryResult, "time_budget");
+    assert.equal(res5b.ingestStatus.rssStats.ok, 12, "初輪 9 筆 + 重試第 1 批 3 筆 = 12 筆成功");
+    assert.equal(res5b.ingestStatus.rssStats.timeBudget, 2, "重試第 2 批剩下的 2 筆應記為 timeBudget");
+    assert.equal(res5b.ingestStatus.rssStats.failed, 0);
+    assert.ok(
+      Array.from(res5b.blockedOrFailed).some((msg) => String(msg).includes(":time_budget)")),
+      "剩下的請求失敗原因必須寫 time_budget"
+    );
+  }
+});
+
+test("s24b 修正驗證：三階段短鎖與擷取租約、冷卻期間鎖競爭、重試混合回應、240s/120s 時間守門、先覆寫再清尾與 retryResult 推導（涵蓋 1~7 項）", () => {
+  const makeXmlForLabel = (label) => `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>
+    <item>
+      <title>${label} 快訊標題 - 工商時報</title>
+      <link>https://news.google.com/rss/articles/S24B_${encodeURIComponent(label)}</link>
+      <pubDate>Thu, 03 Dec 2026 09:00:00 GMT</pubDate>
+      <source>工商時報</source>
+    </item>
+  </channel></rss>`;
+
+  const sevenTaskSheets = {
+    持股: [
+      ["表頭1"],
+      ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+      ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+      ["2317", "鴻海", 200000, 1000, 200, 210, 10000, 0.05],
+      ["2454", "聯發科", 1200000, 1000, 1200, 1300, 100000, 0.08],
+      ["2382", "廣達", 300000, 1000, 300, 310, 10000, 0.03],
+      ["3017", "奇鋐", 600000, 1000, 600, 650, 50000, 0.08],
+    ],
+    題材對照: [
+      ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日"],
+      ["2330", "台積電", "上市", "半導體業", "CoWoS、AI散熱", "使用者", "已確認", "2026/12/01"],
+    ],
+  };
+
+  const extractKey = (u) => {
+    const m = String(u).match(/[?&]q=([^&]+)/);
+    if (!m) return u;
+    const dec = decodeURIComponent(m[1]);
+    for (const c of ["2330", "2317", "2454", "2382", "3017"]) {
+      if (dec.includes(c)) return c;
+    }
+    if (dec.includes("CoWoS")) return "題材:CoWoS";
+    if (dec.includes("AI散熱")) return "題材:AI散熱";
+    return dec;
+  };
+
+  // =========================================================================
+  // 1 & 3. 鎖的範圍與競爭情境：
+  //   - sleep(60000) 與所有 fetchAll 呼叫時，鎖都必須是「未持有」
+  //   - 提交時（寫入消息原始與 RAW_NEWS_INGEST_STATUS）有持有鎖
+  //   - 在 60 秒冷卻期間呼叫 collectAttentionDisposition 與 enqueueTelegramEvent_，兩者都能在 1 秒內取得鎖並完成
+  // =========================================================================
+  {
+    let isLockHeld = false;
+    let lockAcquireCount = 0;
+    let lockReleaseCount = 0;
+    const lockStateOnFetchAll = [];
+    const lockStateOnSleep = [];
+    let lockHeldDuringSheetWrite = false;
+    let lockHeldDuringStatusWrite = false;
+    let attentionResDuringCooldown = null;
+    let tgEnqueueResDuringCooldown = null;
+
+    let first2330Block = true;
+    const { ctx, sheetMap } = loadBackend({
+      properties: {
+        TELEGRAM_ENABLED: "Y",
+        TELEGRAM_BOT_TOKEN: "123456:ABCDEF_valid_mock_token_1234567890",
+        TELEGRAM_CHAT_ID: "-1009876543210",
+      },
+      sheets: Object.assign(JSON.parse(JSON.stringify(sevenTaskSheets)), {
+        TG佇列: [
+          ["佇列ID", "日期", "事件鍵", "序號", "HTML內容", "雜湊", "狀態", "送出時間", "重試次數", "最後錯誤", "建立時間", "已通知"],
+        ],
+      }),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        // 注意處置 API 端點回應
+        if (url.includes("announcement/notice") || url.includes("announcement/punish") || url.includes("trading_attention") || url.includes("disposal_information")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        const k = extractKey(url);
+        if (k === "2330" && first2330Block) {
+          first2330Block = false;
+          return { getResponseCode: () => 429, getContentText: () => "Rate limited" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel(k) };
+      },
+    });
+
+    // 非重入 mock 鎖：若鎖已被持有，tryLock 直接回傳 false！
+    ctx.LockService.getScriptLock = () => ({
+      tryLock: (_timeoutMs) => {
+        if (isLockHeld) return false;
+        isLockHeld = true;
+        lockAcquireCount++;
+        return true;
+      },
+      releaseLock: () => {
+        isLockHeld = false;
+        lockReleaseCount++;
+      },
+    });
+
+    const origFetchAll = ctx.UrlFetchApp.fetchAll;
+    ctx.UrlFetchApp.fetchAll = (reqs) => {
+      lockStateOnFetchAll.push(isLockHeld);
+      return origFetchAll(reqs);
+    };
+
+    const origProps = ctx.PropertiesService.getScriptProperties();
+    ctx.PropertiesService.getScriptProperties = () => ({
+      getProperty: (k) => origProps.getProperty(k),
+      getProperties: () => origProps.getProperties(),
+      setProperty: (k, v) => {
+        if (k === "RAW_NEWS_INGEST_STATUS") {
+          lockHeldDuringStatusWrite = isLockHeld;
+        }
+        return origProps.setProperty(k, v);
+      },
+      deleteProperty: (k) => origProps.deleteProperty(k),
+    });
+
+    let inCompetitor = false;
+    ctx.Utilities.sleep = (ms) => {
+      if (!inCompetitor) {
+        lockStateOnSleep.push({ ms, isLockHeld });
+      }
+      if (ms === 60000 && !inCompetitor) {
+        inCompetitor = true;
+        try {
+          // 在 60 秒冷卻期間，同步執行 collectAttentionDisposition 與 enqueueTelegramEvent_（必須能取得鎖並完成）
+          attentionResDuringCooldown = ctx.collectAttentionDisposition(true);
+          tgEnqueueResDuringCooldown = ctx.enqueueTelegramEvent_(
+            "cooldown_test_ev",
+            "🔔 冷卻期間並行入列測試",
+            ["測試內容"],
+            "2026/12/03"
+          );
+        } finally {
+          inCompetitor = false;
+        }
+      }
+    };
+
+    // 預先建立「消息原始」工作表以攔截 setValues 時的鎖持有狀態
+    ctx.setupRawNewsSheet();
+    const rawSheet = sheetMap["消息原始"];
+    const origGetRange = rawSheet.getRange.bind(rawSheet);
+    rawSheet.getRange = (row, col, numRows, numCols) => {
+      const rng = origGetRange(row, col, numRows, numCols);
+      return Object.assign({}, rng, {
+        setValues: (vals) => {
+          if (row >= 2) lockHeldDuringSheetWrite = isLockHeld;
+          return rng.setValues(vals);
+        },
+      });
+    };
+
+    const resLock = ctx.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.equal(resLock.ok, true);
+    assert.ok(lockStateOnFetchAll.length >= 3, "應有多次 fetchAll 呼叫");
+    assert.ok(lockStateOnFetchAll.every((held) => held === false), "所有 fetchAll 呼叫時鎖都必須是未持有 (false)");
+    assert.ok(lockStateOnSleep.some((s) => s.ms === 60000), "應呼叫 sleep(60000)");
+    assert.ok(lockStateOnSleep.every((s) => s.isLockHeld === false), "sleep(60000) 及所有批次間隔 sleep 時鎖都必須是未持有 (false)");
+    assert.equal(lockHeldDuringSheetWrite, true, "提交寫入消息原始時必須持有鎖");
+    assert.equal(lockHeldDuringStatusWrite, true, "提交寫入 RAW_NEWS_INGEST_STATUS 時必須持有鎖");
+    assert.equal(isLockHeld, false, "執行結束後鎖必須已釋放");
+    assert.equal(origProps.getProperty("RAW_NEWS_INGEST_LEASE_2026_12_03_盤後"), null, "正常完成後該時段租約必須已被刪除");
+
+    // 驗證冷卻期間競爭者皆成功取得鎖並完成
+    assert.ok(attentionResDuringCooldown && attentionResDuringCooldown.error !== "busy", "冷卻期間 collectAttentionDisposition 不得因鎖忙失敗");
+    assert.ok(tgEnqueueResDuringCooldown && tgEnqueueResDuringCooldown.ok === true, "冷卻期間 enqueueTelegramEvent_ 必須成功入列");
+    assert.equal(sheetMap["TG佇列"].getLastRow(), 2, "TG佇列應成功寫入 1 筆事件");
+  }
+
+  // =========================================================================
+  // 2. 租約 (RAW_NEWS_INGEST_LEASE_<sessionKey>) 5 種情境驗證：
+  //   (2a) 同時段已有未過期租約 -> 第二次執行不抓取
+  //   (2b) 租約過期 -> 可以接手
+  //   (2c) 提交時 runId 不符 -> 放棄寫入
+  //   (2d) 例外後租約被清除
+  //   (2e) 不同時段（早盤與盤後）互不阻擋
+  // =========================================================================
+  {
+    let fakeNowMs = Date.parse("2026-12-03T19:05:00+08:00");
+    let fetchCount = 0;
+    const { ctx, sheetMap } = loadBackend({
+      sheets: JSON.parse(JSON.stringify(sevenTaskSheets)),
+      fetch: (url) => {
+        fetchCount++;
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel(extractKey(url)) };
+      },
+    });
+    ctx.Date.now = () => fakeNowMs;
+    const props = ctx.PropertiesService.getScriptProperties();
+    const eveningPropKey = "RAW_NEWS_INGEST_LEASE_2026_12_03_盤後";
+
+    // (2a) 同時段已有未過期租約 -> 不抓取，且不刪除原租約
+    const activeLease = {
+      runId: "other_runner_uuid",
+      sessionKey: "2026/12/03_盤後",
+      startedAt: fakeNowMs - 30000,
+      expiresAt: fakeNowMs + 390000,
+    };
+    props.setProperty(eveningPropKey, JSON.stringify(activeLease));
+    fetchCount = 0;
+    const res2a = ctx.collectRawNews(true, new Date(fakeNowMs), "盤後");
+    assert.equal(res2a.ok, false);
+    assert.equal(res2a.skipped, true);
+    assert.equal(res2a.error, "lease_active");
+    assert.equal(fetchCount, 0, "同時段已有未過期租約時不得發送任何請求");
+    assert.equal(JSON.parse(props.getProperty(eveningPropKey)).runId, "other_runner_uuid", "不得刪除別人的有效租約");
+
+    // (2e) 不同時段（盤後租約未過期，執行早盤）互不阻擋，且盤後租約不會被早盤覆寫或刪除！
+    const res2e = ctx.collectRawNews(true, new Date(fakeNowMs), "早盤");
+    assert.equal(res2e.ok, true, "不同時段互不阻擋，應正常抓取完成");
+    assert.ok(fetchCount > 0);
+    assert.equal(props.getProperty("RAW_NEWS_INGEST_LEASE_2026_12_03_早盤"), null, "早盤完成後只刪除早盤租約");
+    assert.equal(JSON.parse(props.getProperty(eveningPropKey)).runId, "other_runner_uuid", "早盤執行不得覆寫或刪除盤後租約");
+
+    // (2b) 租約過期 -> 可以接手
+    props.setProperty(
+      eveningPropKey,
+      JSON.stringify({
+        runId: "expired_runner_uuid",
+        sessionKey: "2026/12/03_盤後",
+        startedAt: fakeNowMs - 500000,
+        expiresAt: fakeNowMs - 1000,
+      })
+    );
+    fetchCount = 0;
+    const res2b = ctx.collectRawNews(true, new Date(fakeNowMs), "盤後");
+    assert.equal(res2b.ok, true, "租約已過期時應可接手並完成");
+    assert.ok(fetchCount > 0);
+    assert.equal(props.getProperty(eveningPropKey), null);
+
+    // (2c) 提交時 runId 不符 -> 放棄寫入（且不刪掉新持有者的租約）
+    const rowsBeforeMismatch = sheetMap["消息原始"].getLastRow();
+    const origFetchAll = ctx.UrlFetchApp.fetchAll;
+    let tamperLeaseOnNextFetch = true;
+    ctx.UrlFetchApp.fetchAll = (reqs) => {
+      const r = origFetchAll(reqs);
+      if (tamperLeaseOnNextFetch) {
+        tamperLeaseOnNextFetch = false;
+        props.setProperty(
+          eveningPropKey,
+          JSON.stringify({
+            runId: "hijacked_by_newer_run",
+            sessionKey: "2026/12/03_盤後",
+            startedAt: fakeNowMs,
+            expiresAt: fakeNowMs + 420000,
+          })
+        );
+      }
+      return r;
+    };
+    const res2c = ctx.collectRawNews(true, new Date(fakeNowMs), "盤後");
+    assert.equal(res2c.ok, false);
+    assert.equal(res2c.error, "lease_mismatch", "提交時 runId 不符必須放棄提交");
+    assert.equal(sheetMap["消息原始"].getLastRow(), rowsBeforeMismatch, "放棄提交時不得寫入消息原始");
+    assert.equal(
+      JSON.parse(props.getProperty(eveningPropKey)).runId,
+      "hijacked_by_newer_run",
+      "runId 不符時不得刪掉新持有者的租約"
+    );
+    props.deleteProperty(eveningPropKey);
+    ctx.UrlFetchApp.fetchAll = origFetchAll;
+
+    // (2d) Stage B 發生未預期例外時，finally 必須短暫取鎖清除自己的租約
+    const origCollectTargets = ctx.collectStage2TargetCodes_;
+    ctx.collectStage2TargetCodes_ = () => {
+      throw new Error("Simulated unexpected Stage B crash");
+    };
+    assert.throws(() => ctx.collectRawNews(true, new Date(fakeNowMs), "盤後"), /Simulated unexpected Stage B crash/);
+    assert.equal(props.getProperty(eveningPropKey), null, "例外發生後 finally 必須清除自己的租約");
+    ctx.collectStage2TargetCodes_ = origCollectTargets;
+  }
+
+  // =========================================================================
+  // 4. 重試批次混合回應：
+  //   (4a) 7 個任務，初輪第 1 項 429、其餘 4 項成功；重試回 429、200、200 -> ok = 6、blocked = 1
+  //   (4b) 同批多個被擋項、被擋項前後都有成功的情況
+  // =========================================================================
+  {
+    // (4a) 7 個任務：初輪第 1 批 [2330(429), 2317(200), 2454(200), 2382(200), 3017(200)]，未送出 [題材:CoWoS, 題材:AI散熱]
+    //      重試第 1 批 [2330(429), 題材:CoWoS(200), 題材:AI散熱(200)] -> ok = 6, blocked = 1
+    const { ctx: ctx4a } = loadBackend({
+      sheets: JSON.parse(JSON.stringify(sevenTaskSheets)),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        const k = extractKey(url);
+        if (k === "2330") {
+          return { getResponseCode: () => 429, getContentText: () => "Rate limited" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel(k) };
+      },
+    });
+    const res4a = ctx4a.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.deepEqual(JSON.parse(JSON.stringify(res4a.ingestStatus.rssStats)), {
+      requested: 7,
+      ok: 6,
+      failed: 0,
+      blocked: 1,
+      timeBudget: 0,
+      blockedAt: "2330:HTTP_429",
+      retried: true,
+      retryResult: "blocked",
+    });
+    const saved4a = ctx4a.readRawNews_(null, 30);
+    assert.equal(saved4a.length, 6, "重試批次中 429 後面的 2 個 200 回應也必須被保留，共 6 筆成功");
+    assert.ok(saved4a.some((r) => r.theme === "CoWoS"), "重試同批 429 後面的 CoWoS 200 回應必須保留");
+    assert.ok(saved4a.some((r) => r.theme === "AI散熱"), "重試同批 429 後面的 AI散熱 200 回應必須保留");
+
+    // (4b) 同批多個被擋項、被擋項前後都有成功：
+    //      初輪第 1 批 [2330(200), 2317(429), 2454(200), 2382(403), 3017(200)] -> 2317 與 2382 被擋，前後 3 項成功
+    //      重試佇列為 [2317, 2382, 題材:CoWoS, 題材:AI散熱] 共 4 項：
+    //      重試第 1 批 [2317(200), 2382(429), 題材:CoWoS(200)] -> 2317 與 CoWoS 成功，2382 被擋，未送出的第 2 批 [題材:AI散熱] 標為 blocked
+    //      最終：ok = 5 (2330, 2454, 3017, 2317, CoWoS)，blocked = 2 (2382, AI散熱)
+    let call2317 = 0;
+    const { ctx: ctx4b } = loadBackend({
+      sheets: JSON.parse(JSON.stringify(sevenTaskSheets)),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        const k = extractKey(url);
+        if (k === "2317") {
+          call2317++;
+          if (call2317 === 1) return { getResponseCode: () => 429, getContentText: () => "429" };
+          return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel(k) };
+        }
+        if (k === "2382") {
+          return { getResponseCode: () => 403, getContentText: () => "403" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel(k) };
+      },
+    });
+    const res4b = ctx4b.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.deepEqual(JSON.parse(JSON.stringify(res4b.ingestStatus.rssStats)), {
+      requested: 7,
+      ok: 5,
+      failed: 0,
+      blocked: 2,
+      timeBudget: 0,
+      blockedAt: "2317:HTTP_429",
+      retried: true,
+      retryResult: "blocked",
+    });
+    const saved4b = ctx4b.readRawNews_(null, 30);
+    assert.equal(saved4b.length, 5);
+    assert.ok(saved4b.some((r) => r.code === "2317"), "重試第 1 批擋頁前的 2317(200) 應保留");
+    assert.ok(saved4b.some((r) => r.theme === "CoWoS"), "重試第 1 批擋頁後的 CoWoS(200) 應保留");
+  }
+
+  // =========================================================================
+  // 5. 時間守門（初輪慢回應跨過 240 秒 -> 後續不送，剩下的標成 time_budget）
+  // =========================================================================
+  {
+    let fakeNowMs = 1700000000000;
+    const rssBatches = [];
+    const { ctx: ctxSlowInit } = loadBackend({
+      sheets: JSON.parse(JSON.stringify(sevenTaskSheets)),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel(extractKey(url)) };
+      },
+    });
+    ctxSlowInit.Date.now = () => fakeNowMs;
+    const origFetchAll = ctxSlowInit.UrlFetchApp.fetchAll;
+    ctxSlowInit.UrlFetchApp.fetchAll = (reqs) => {
+      const arr = Array.from(reqs);
+      if (arr.some((r) => String(r.url).includes("news.google.com"))) {
+        rssBatches.push(arr.length);
+        // 模擬初輪第 1 批耗時 241 秒，跨過 240 秒門檻
+        fakeNowMs += 241 * 1000;
+      }
+      return origFetchAll(reqs);
+    };
+    const resSlow = ctxSlowInit.collectRawNews(true, new Date(fakeNowMs), "盤後");
+    assert.deepEqual(rssBatches, [5], "初輪第 1 批跨過 240 秒後，第 2 批不得送出");
+    assert.equal(resSlow.ingestStatus.rssStats.ok, 5);
+    assert.equal(resSlow.ingestStatus.rssStats.timeBudget, 2, "未送出的 2 個任務最終狀態必須為 time_budget");
+    assert.equal(resSlow.ingestStatus.sources.rss, "failed");
+    assert.equal(resSlow.ingestStatus.status, "partial");
+  }
+
+  // =========================================================================
+  // 6. 寫表（先覆寫、再清尾）：
+  //   (6a) 覆寫失敗時舊資料仍在（不先 clearContent）
+  //   (6b) 新資料較短時尾端被清除
+  //   (6c) 清尾失敗時記錄日誌，讀取時以新內容為準
+  // =========================================================================
+  {
+    const { ctx: ctxSheet, sheetMap: smSheet, logs: sheetLogs } = loadBackend({
+      sheets: {
+        持股: [
+          ["表頭1"],
+          ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+          ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+        ],
+        消息原始: [
+          ["日期", "代號", "題材", "標題", "連結", "來源名稱", "來源等級", "擷取時間"],
+          ["2026/09/01", "'2330", "", "過期舊聞1", "https://news.google.com/rss/articles/EXP_1", "經濟日報", "第三方", "2026/09/01 07:00:00"],
+          ["2026/09/02", "'2330", "", "過期舊聞2", "https://news.google.com/rss/articles/EXP_2", "經濟日報", "第三方", "2026/09/02 07:00:00"],
+          ["2026/12/02", "'2330", "", "昨日有效新聞", "https://news.google.com/rss/articles/VALID_OLD", "經濟日報", "第三方", "2026/12/02 07:00:00"],
+        ],
+      },
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel("2330") };
+      },
+    });
+
+    const rawSh = smSheet["消息原始"];
+    const origGetRange = rawSh.getRange.bind(rawSh);
+    const ops = [];
+    let failSetValues = true;
+    let failTailClear = false;
+    rawSh.getRange = (row, col, numRows, numCols) => {
+      const rng = origGetRange(row, col, numRows, numCols);
+      return Object.assign({}, rng, {
+        setValues: (vals) => {
+          ops.push(`setValues:${row}:${numRows}`);
+          if (failSetValues && row >= 2) throw new Error("Simulated setValues error");
+          return rng.setValues(vals);
+        },
+        clearContent: () => {
+          ops.push(`clearContent:${row}:${numRows}`);
+          if (failTailClear) throw new Error("Simulated tail clearContent error");
+          return rng.clearContent();
+        },
+      });
+    };
+
+    // (6a) 覆寫失敗時：未呼叫 clearContent，舊資料 3 列仍在
+    const resWriteFail = ctxSheet.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.equal(resWriteFail.ok, false);
+    assert.equal(resWriteFail.error, "sheet_write_failed");
+    assert.deepEqual(ops, ["setValues:2:2"], "不得先呼叫 clearContent");
+    assert.equal(rawSh._data[1][3], "過期舊聞1", "覆寫失敗時舊資料必須完好保留");
+    assert.equal(rawSh._data[3][3], "昨日有效新聞");
+
+    // (6b) 新資料較短時（舊表 3 列資料，過濾掉 2 列過期後 + 新增 1 列 = 共 2 列）：先 setValues:2:2，再 clearContent:4:1 清尾
+    failSetValues = false;
+    ops.length = 0;
+    const resShrinkOk = ctxSheet.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.equal(resShrinkOk.ok, true);
+    assert.deepEqual(ops, ["setValues:2:2", "clearContent:4:1"], "必須先覆寫第 2..3 列，再清除第 4 列尾端");
+    assert.equal(rawSh._data[3][4], "", "第 4 列尾端已被清除");
+
+    // (6c) 清尾失敗時：記錄日誌，且 readRawNews_ 讀取時去重以先出現的新內容為準
+    rawSh._data[3] = ["2026/12/02", "'2330", "", "尾端殘留重複URL舊標題", "https://news.google.com/rss/articles/VALID_OLD", "舊來源", "第三方", "2026/12/01 07:00:00"];
+    failTailClear = true;
+    ops.length = 0;
+    const resTailFail = ctxSheet.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.equal(resTailFail.ok, true, "清尾失敗時主寫入已完成，仍為成功");
+    assert.ok(sheetLogs.some((l) => l.includes("tail_clear_error")), "清尾失敗時必須記錄日誌");
+    const readAfterTailFail = ctxSheet.readRawNews_(null, 30);
+    assert.equal(readAfterTailFail.length, 2, "readRawNews_ 應忽略尾端未清掉的重複列");
+    assert.equal(
+      readAfterTailFail.find((r) => r.url.includes("VALID_OLD")).title,
+      "昨日有效新聞",
+      "資料應以前面先出現的新內容為準"
+    );
+  }
+
+  // =========================================================================
+  // 7. retryResult 各值與缺項 / 批次例外：
+  //   (7a) 重試回 500 -> retryResult = "failed"
+  //   (7b) 重試混合成功與失敗 (200, 500, 200) -> retryResult = "failed"
+  //   (7c) 初輪已有普通失敗、重試全部成功 -> retryResult = "ok"，但 sources.rss = "failed"
+  //   (7d) 回應陣列缺項 (no_response) 與批次中途例外不重複計算已成功項
+  // =========================================================================
+  {
+    // (7a & 7b) 初輪 2330 回 429，重試時 2330 回 500、其餘 2 個重試項回 200 -> retryResult = "failed"
+    let call2330 = 0;
+    const { ctx: ctx7ab } = loadBackend({
+      sheets: JSON.parse(JSON.stringify(sevenTaskSheets)),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        const k = extractKey(url);
+        if (k === "2330") {
+          call2330++;
+          if (call2330 === 1) return { getResponseCode: () => 429, getContentText: () => "429" };
+          return { getResponseCode: () => 500, getContentText: () => "Internal Server Error" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel(k) };
+      },
+    });
+    const res7ab = ctx7ab.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.equal(res7ab.ingestStatus.rssStats.retryResult, "failed", "重試含 HTTP 500 時 retryResult 必須為 failed");
+    assert.equal(res7ab.ingestStatus.sources.rss, "failed");
+    assert.equal(res7ab.ingestStatus.rssStats.ok, 6);
+    assert.equal(res7ab.ingestStatus.rssStats.failed, 1);
+
+    // (7c) 初輪已有普通失敗 (2330 回 500)，同批 2317 回 429 觸發重試，重試全部成功 -> retryResult = "ok"，但 sources.rss = "failed"
+    let call2317 = 0;
+    const { ctx: ctx7c } = loadBackend({
+      sheets: JSON.parse(JSON.stringify(sevenTaskSheets)),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        const k = extractKey(url);
+        if (k === "2330") {
+          return { getResponseCode: () => 500, getContentText: () => "500" };
+        }
+        if (k === "2317") {
+          call2317++;
+          if (call2317 === 1) return { getResponseCode: () => 429, getContentText: () => "429" };
+          return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel(k) };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel(k) };
+      },
+    });
+    const res7c = ctx7c.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.equal(res7c.ingestStatus.rssStats.retryResult, "ok", "重試任務全部成功時 retryResult 應為 ok");
+    assert.equal(res7c.ingestStatus.sources.rss, "failed", "初輪有普通失敗時 sources.rss 仍應為 failed");
+    assert.equal(res7c.ingestStatus.rssStats.ok, 6);
+    assert.equal(res7c.ingestStatus.rssStats.failed, 1);
+    assert.ok(Array.from(res7c.blockedOrFailed).some((m) => String(m).includes("2330:HTTP_500")));
+
+    // (7d) 回應陣列缺項 -> 標為 failed 且原因為 no_response
+    const { ctx: ctx7d } = loadBackend({
+      sheets: JSON.parse(JSON.stringify(sevenTaskSheets)),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel(extractKey(url)) };
+      },
+    });
+    const origFetchAll7d = ctx7d.UrlFetchApp.fetchAll;
+    let dropLastOnFirstRssBatch = true;
+    ctx7d.UrlFetchApp.fetchAll = (reqs) => {
+      const resps = origFetchAll7d(reqs);
+      const arr = Array.from(reqs);
+      if (dropLastOnFirstRssBatch && arr.some((r) => String(r.url).includes("news.google.com"))) {
+        dropLastOnFirstRssBatch = false;
+        return resps.slice(0, resps.length - 1); // 少回傳最後 1 項 (3017)
+      }
+      return resps;
+    };
+    const res7d = ctx7d.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.equal(res7d.ingestStatus.rssStats.ok, 6);
+    assert.equal(res7d.ingestStatus.rssStats.failed, 1);
+    assert.ok(
+      Array.from(res7d.blockedOrFailed).some((m) => String(m).includes("3017:no_response")),
+      "回應陣列缺項必須標成 failed 且原因為 no_response"
+    );
+
+    // (7e) 批次中途拋例外時，只把還沒有最終狀態的任務標成 failed，已成功的不重複計算
+    let rssBatchSeq = 0;
+    const { ctx: ctx7e } = loadBackend({
+      sheets: JSON.parse(JSON.stringify(sevenTaskSheets)),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForLabel(extractKey(url)) };
+      },
+    });
+    const origParseRss = ctx7e.parseGoogleNewsRss_;
+    let parsedCountInBatch = 0;
+    ctx7e.parseGoogleNewsRss_ = function (xmlText, meta, maxItems, fallbackDate) {
+      parsedCountInBatch++;
+      if (parsedCountInBatch === 3) {
+        throw new Error("Simulated parse exception on 3rd item");
+      }
+      return origParseRss(xmlText, meta, maxItems, fallbackDate);
+    };
+    const res7e = ctx7e.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.equal(res7e.ingestStatus.rssStats.ok, 2, "例外發生前已成功的 2 個任務維持 ok");
+    assert.equal(res7e.ingestStatus.rssStats.failed, 5, "只把尚未有最終狀態的 5 個任務標成 failed，已成功的不重複計算");
+    assert.equal(res7e.ingestStatus.rssStats.ok + res7e.ingestStatus.rssStats.failed, 7);
+  }
+});
+
+test("s24c 修正驗證：每時段獨立租約交錯 (A1->B->A2) 與刪除失敗重試、重試前 pending 重設與第一批重試拋例外、移除 alreadyLocked 與鎖外寫通知（涵蓋 1~3 項）", () => {
+  const makeXml = (tag) => `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>
+    <item>
+      <title>${tag} 測試標題 - 經濟日報</title>
+      <link>https://news.google.com/rss/articles/S24C_${encodeURIComponent(tag)}</link>
+      <pubDate>Thu, 03 Dec 2026 10:00:00 GMT</pubDate>
+      <source>經濟日報</source>
+    </item>
+  </channel></rss>`;
+
+  const fiveTaskSheets = {
+    持股: [
+      ["表頭1"],
+      ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+      ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+      ["2317", "鴻海", 200000, 1000, 200, 210, 10000, 0.05],
+      ["2454", "聯發科", 1200000, 1000, 1200, 1300, 100000, 0.08],
+      ["2382", "廣達", 300000, 1000, 300, 310, 10000, 0.03],
+      ["3017", "奇鋐", 600000, 1000, 600, 650, 50000, 0.08],
+    ],
+  };
+
+  // =========================================================================
+  // 1. 租約依時段分開：
+  //   (1a) A1（早盤）-> B（盤後）-> A2（早盤）交錯：A1、B 都能提交，A2 因 A1 的租約未過期而不抓取
+  //   (1b) 舊的單一屬性 RAW_NEWS_INGEST_LEASE 若存在，開始時順手刪除
+  //   (1c) 刪除失敗時 leaseCleared 不會誤設，交給 finally 再試一次
+  // =========================================================================
+  {
+    let fakeNowMs = Date.parse("2026-12-03T19:00:00+08:00");
+    let tagCounter = 1;
+    const { ctx, sheetMap } = loadBackend({
+      properties: {
+        RAW_NEWS_INGEST_LEASE: '{"runId":"old_legacy_single_prop"}',
+      },
+      sheets: JSON.parse(JSON.stringify(fiveTaskSheets)),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXml("ITEM_" + (tagCounter++)) };
+      },
+    });
+    ctx.Date.now = () => fakeNowMs;
+    const props = ctx.PropertiesService.getScriptProperties();
+
+    // 在 A1（早盤）進入 Stage B 的第一次 fetchAll 時，交錯啟動 B（盤後），並在 B 的 Stage B 內再啟動 A2（早盤）！
+    const origFetchAll = ctx.UrlFetchApp.fetchAll;
+    let inA1StageB = false;
+    let inBStageB = false;
+    let resB = null;
+    let resA2 = null;
+    ctx.UrlFetchApp.fetchAll = (reqs) => {
+      const r = origFetchAll(reqs);
+      if (inA1StageB && !resB) {
+        inA1StageB = false;
+        inBStageB = true;
+        // A1 抓取中啟動盤後 B
+        resB = ctx.collectRawNews(true, new Date(fakeNowMs), "盤後");
+      } else if (inBStageB && !resA2) {
+        inBStageB = false;
+        // B 抓取中再啟動早盤 A2 -> 必須因 A1 的早盤租約仍有效而被擋下！
+        resA2 = ctx.collectRawNews(true, new Date(fakeNowMs), "早盤");
+      }
+      return r;
+    };
+
+    inA1StageB = true;
+    const resA1 = ctx.collectRawNews(true, new Date(fakeNowMs), "早盤");
+    ctx.UrlFetchApp.fetchAll = origFetchAll;
+
+    // 驗證舊的單一屬性 RAW_NEWS_INGEST_LEASE 已被順手刪除
+    assert.equal(props.getProperty("RAW_NEWS_INGEST_LEASE"), null, "舊的單一屬性 RAW_NEWS_INGEST_LEASE 應在開始時被刪除");
+    // 驗證 A2 因 A1 的早盤租約未過期而不抓取
+    assert.ok(resA2, "應在交錯中執行 A2");
+    assert.equal(resA2.ok, false);
+    assert.equal(resA2.skipped, true);
+    assert.equal(resA2.error, "lease_active", "A2 必須因 A1 的早盤租約未過期而不抓取");
+    // 驗證 B（盤後）與 A1（早盤）都能成功提交！
+    assert.ok(resB && resB.ok === true, "盤後 B 必須成功提交，不被早盤 A1 或 A2 影響");
+    assert.equal(resA1.ok, true, "早盤 A1 必須成功提交，不被盤後 B 覆蓋租約");
+    assert.equal(props.getProperty("RAW_NEWS_INGEST_LEASE_2026_12_03_早盤"), null, "A1 提交後早盤租約已刪除");
+    assert.equal(props.getProperty("RAW_NEWS_INGEST_LEASE_2026_12_03_盤後"), null, "B 提交後盤後租約已刪除");
+    const statusBySession = ctx.readRawNewsIngestStatus_().bySession;
+    assert.equal(statusBySession["2026/12/03_早盤"].status, "ok");
+    assert.equal(statusBySession["2026/12/03_盤後"].status, "ok");
+    assert.equal(sheetMap["消息原始"].getLastRow(), 11, "A1 (5 筆) + B (5 筆) 共 10 筆資料列 + 1 表頭 = 11 列");
+
+    // (1c) 刪除失敗時 leaseCleared 不會誤設，交給 finally 再試一次並成功刪除
+    let deleteLeaseCallCount = 0;
+    const origGetScriptProps = ctx.PropertiesService.getScriptProperties;
+    ctx.PropertiesService.getScriptProperties = () => ({
+      getProperty: (k) => props.getProperty(k),
+      getProperties: () => props.getProperties(),
+      setProperty: (k, v) => props.setProperty(k, v),
+      deleteProperty: (k) => {
+        if (String(k).startsWith("RAW_NEWS_INGEST_LEASE_")) {
+          deleteLeaseCallCount++;
+          if (deleteLeaseCallCount === 1) {
+            throw new Error("Simulated transient deleteProperty error in Stage C");
+          }
+        }
+        return props.deleteProperty(k);
+      },
+    });
+    const resRetryDel = ctx.collectRawNews(true, new Date(fakeNowMs), "盤後");
+    assert.equal(resRetryDel.ok, true);
+    assert.equal(deleteLeaseCallCount, 2, "Stage C 刪除租約失敗時 leaseCleared 不會誤設為 true，會交給 finally 再試第 2 次");
+    assert.equal(props.getProperty("RAW_NEWS_INGEST_LEASE_2026_12_03_盤後"), null, "finally 第 2 次重試刪除應成功清除租約");
+    ctx.PropertiesService.getScriptProperties = origGetScriptProps;
+  }
+
+  // =========================================================================
+  // 2. 重試開始時重設重試任務狀態為 pending：
+  //   - 初輪 5 個全部 429，第一個重試批次 fetchAll 拋例外 -> 5 個都是 failed、retryResult = "failed"，通知不得出現「重試仍被限流」
+  // =========================================================================
+  {
+    const { ctx, sheetMap } = loadBackend({
+      sheets: JSON.parse(JSON.stringify(fiveTaskSheets)),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        return { getResponseCode: () => 429, getContentText: () => "Too Many Requests" };
+      },
+    });
+    const origFetchAll = ctx.UrlFetchApp.fetchAll;
+    let rssBatchCall = 0;
+    ctx.UrlFetchApp.fetchAll = (reqs) => {
+      const arr = Array.from(reqs);
+      if (arr.some((r) => String(r.url).includes("news.google.com"))) {
+        rssBatchCall++;
+        // 第 1 次是初輪 (5 個全部回 429)，第 2 次是第一個重試批次 (3 個) -> 模擬拋出網路例外
+        if (rssBatchCall === 2) {
+          throw new Error("Simulated network timeout on first retry batch");
+        }
+      }
+      return origFetchAll(reqs);
+    };
+
+    const resRetryEx = ctx.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.deepEqual(JSON.parse(JSON.stringify(resRetryEx.ingestStatus.rssStats)), {
+      requested: 5,
+      ok: 0,
+      failed: 5,
+      blocked: 0,
+      timeBudget: 0,
+      blockedAt: "2330:HTTP_429",
+      retried: true,
+      retryResult: "failed",
+    });
+    assert.equal(resRetryEx.ingestStatus.sources.rss, "failed", "5 個任務皆因重試例外標為 failed，sources.rss 應為 failed");
+    assert.equal(resRetryEx.noticeText, "", "非重試被擋時不產生『重試 1 次仍被限流』通知");
+    assert.ok(
+      Array.from(resRetryEx.blockedOrFailed).every((m) => !String(m).includes("重試 1 次仍被限流")),
+      "blockedOrFailed 不得出現『重試 1 次仍被限流』"
+    );
+    assert.ok(
+      Array.from(resRetryEx.blockedOrFailed).every((m) => String(m).includes("retry_exception:")),
+      "所有 5 個重試任務皆應明確標為 retry_exception"
+    );
+    assert.equal(sheetMap["每日情報"], undefined, "重試因例外失敗而非被擋時，不寫入『重試 1 次仍被限流』通知");
+  }
+
+  // =========================================================================
+  // 3. 移除 alreadyLocked，通知改在放開提交鎖之後寫：
+  //   - 三個函式 (writeIntelPart_, enqueueTelegramEvent_, dispatchTelegramIntelHook_) 簽名與本體不含 alreadyLocked
+  //   - 擷取被擋時，通知在提交鎖放開後才寫入；mock 鎖記錄證明寫通知時沒有巢狀持鎖
+  // =========================================================================
+  {
+    let lockDepth = 0;
+    let maxLockDepth = 0;
+    const lockTimeline = [];
+
+    const { ctx, sheetMap } = loadBackend({
+      properties: {
+        TELEGRAM_ENABLED: "Y",
+        TELEGRAM_BOT_TOKEN: "123456:ABCDEF_valid_mock_token_1234567890",
+        TELEGRAM_CHAT_ID: "-1009876543210",
+      },
+      sheets: Object.assign(JSON.parse(JSON.stringify(fiveTaskSheets)), {
+        TG佇列: [
+          ["佇列ID", "日期", "事件鍵", "序號", "HTML內容", "雜湊", "狀態", "送出時間", "重試次數", "最後錯誤", "建立時間", "已通知"],
+        ],
+      }),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        return { getResponseCode: () => 429, getContentText: () => "Too Many Requests" };
+      },
+    });
+
+    // 確認三個函式完全不含 alreadyLocked
+    assert.ok(!ctx.writeIntelPart_.toString().includes("alreadyLocked"), "writeIntelPart_ 不得含 alreadyLocked");
+    assert.ok(!ctx.enqueueTelegramEvent_.toString().includes("alreadyLocked"), "enqueueTelegramEvent_ 不得含 alreadyLocked");
+    assert.ok(!ctx.dispatchTelegramIntelHook_.toString().includes("alreadyLocked"), "dispatchTelegramIntelHook_ 不得含 alreadyLocked");
+
+    // 非重入 mock 鎖 + 深度追蹤：若發生巢狀 tryLock 會直接拋錯或回傳 false
+    ctx.LockService.getScriptLock = () => ({
+      tryLock: () => {
+        lockDepth++;
+        if (lockDepth > maxLockDepth) maxLockDepth = lockDepth;
+        lockTimeline.push(`acquire(depth=${lockDepth})`);
+        if (lockDepth > 1) return false;
+        return true;
+      },
+      releaseLock: () => {
+        lockTimeline.push(`release(depth=${lockDepth})`);
+        lockDepth = Math.max(0, lockDepth - 1);
+      },
+    });
+
+    const origWriteIntelPart = ctx.writeIntelPart_;
+    let lockDepthWhenCallingWriteIntelPart = -1;
+    ctx.writeIntelPart_ = function (part, date, session, items, podcastEp, opts) {
+      lockDepthWhenCallingWriteIntelPart = lockDepth;
+      lockTimeline.push(`call_writeIntelPart(depth=${lockDepth})`);
+      return origWriteIntelPart(part, date, session, items, podcastEp, opts);
+    };
+
+    const resBlocked = ctx.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.equal(resBlocked.ingestStatus.sources.rss, "blocked");
+    assert.equal(resBlocked.ingestStatus.rssStats.retryResult, "blocked");
+    assert.equal(lockDepthWhenCallingWriteIntelPart, 0, "呼叫 writeIntelPart_ 寫通知時，Stage C 提交鎖必須已經放開 (lockDepth === 0)");
+    assert.equal(maxLockDepth, 1, "全程最大持鎖深度必須為 1，證明無任何巢狀持鎖");
+    assert.equal(lockDepth, 0, "結束時鎖深度為 0");
+    assert.ok(sheetMap["每日情報"].getLastRow() >= 2, "通知應成功寫入每日情報");
+    assert.equal(sheetMap["TG佇列"].getLastRow(), 2, "通知應成功透過一般路徑觸發 Telegram 掛鉤入列");
+  }
+});
+
+test("s24d 修正驗證：逐筆區分「重試時實際被擋」與「因重試遭限流而未送出」說明，以及 writeIntelPart_ 回傳 ok:false / 拋例外時皆記日誌且不影響已提交結果（涵蓋 1~2 項）", () => {
+  const makeXmlForKey = (k) => `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>
+    <item>
+      <title>${k} 測試新聞 - 經濟日報</title>
+      <link>https://news.google.com/rss/articles/S24D_${encodeURIComponent(k)}</link>
+      <pubDate>Thu, 03 Dec 2026 11:00:00 GMT</pubDate>
+      <source>經濟日報</source>
+    </item>
+  </channel></rss>`;
+
+  const fiveTaskSheets = {
+    持股: [
+      ["表頭1"],
+      ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+      ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+      ["2317", "鴻海", 200000, 1000, 200, 210, 10000, 0.05],
+      ["2454", "聯發科", 1200000, 1000, 1200, 1300, 100000, 0.08],
+      ["2382", "廣達", 300000, 1000, 300, 310, 10000, 0.03],
+      ["3017", "奇鋐", 600000, 1000, 600, 650, 50000, 0.08],
+    ],
+  };
+
+  const extractKey = (u) => {
+    const m = String(u).match(/[?&]q=([^&]+)/);
+    if (!m) return u;
+    const dec = decodeURIComponent(m[1]);
+    for (const c of ["2330", "2317", "2454", "2382", "3017"]) {
+      if (dec.includes(c)) return c;
+    }
+    return dec;
+  };
+
+  // =========================================================================
+  // 1. 初輪 5 個任務全部 429；重試前 3 個回 429、200、200，後 2 個未送出：
+  //   - 第 1 個在 blockedOrFailed 顯示「已等待 60 秒重試 1 次仍被限流」
+  //   - 第 2、3 個成功（ok = 2）
+  //   - 第 4、5 個在 blockedOrFailed 顯示「因重試遭限流而未送出」
+  // =========================================================================
+  {
+    const callCounts = {};
+    const { ctx } = loadBackend({
+      sheets: JSON.parse(JSON.stringify(fiveTaskSheets)),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        const k = extractKey(url);
+        callCounts[k] = (callCounts[k] || 0) + 1;
+        // 初輪 (callCounts[k] === 1) 5 個全部回 429
+        if (callCounts[k] === 1) {
+          return { getResponseCode: () => 429, getContentText: () => "Too Many Requests" };
+        }
+        // 重試第 1 批 [2330, 2317, 2454]：第 1 個 (2330) 回 429，第 2、3 個 (2317, 2454) 回 200
+        if (k === "2330") {
+          return { getResponseCode: () => 429, getContentText: () => "Too Many Requests" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForKey(k) };
+      },
+    });
+
+    const res = ctx.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.deepEqual(JSON.parse(JSON.stringify(res.ingestStatus.rssStats)), {
+      requested: 5,
+      ok: 2,
+      failed: 0,
+      blocked: 3,
+      timeBudget: 0,
+      blockedAt: "2330:HTTP_429",
+      retried: true,
+      retryResult: "blocked",
+    });
+    assert.equal(callCounts["2382"], 1, "第 4 個任務 (2382) 在重試階段因第 1 批限流而未送出");
+    assert.equal(callCounts["3017"], 1, "第 5 個任務 (3017) 在重試階段因第 1 批限流而未送出");
+
+    const bf = Array.from(res.blockedOrFailed);
+    assert.deepEqual(bf, [
+      "RSS擋頁/轉址/限流(2330:HTTP_429，已等待 60 秒重試 1 次仍被限流)",
+      "RSS擋頁/轉址/限流(2382:blocked_stopped，因重試遭限流而未送出)",
+      "RSS擋頁/轉址/限流(3017:blocked_stopped，因重試遭限流而未送出)",
+    ]);
+    assert.ok(
+      res.noticeText.includes("已等待 60 秒重試 1 次仍被限流"),
+      "整體【通知】摘要仍保持不變"
+    );
+  }
+
+  // =========================================================================
+  // 2. writeIntelPart_ 回傳 { ok: false, error: "busy" } 與拋出例外時：
+  //   - 兩種情況都會記錄日誌（回傳 ok:false 時只記錯誤代碼，不含內容）
+  //   - 且已提交的擷取結果（消息原始、RAW_NEWS_INGEST_STATUS、回傳值）不受影響
+  // =========================================================================
+  {
+    const { ctx, sheetMap, logs } = loadBackend({
+      sheets: JSON.parse(JSON.stringify(fiveTaskSheets)),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        const k = extractKey(url);
+        if (k === "2330") {
+          return { getResponseCode: () => 429, getContentText: () => "Too Many Requests" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => makeXmlForKey(k) };
+      },
+    });
+
+    // (2a) writeIntelPart_ 回傳 { ok: false, error: "busy" }
+    ctx.writeIntelPart_ = () => ({ ok: false, error: "busy" });
+    logs.length = 0;
+    const resBusy = ctx.collectRawNews(true, new Date("2026-12-03T19:05:00+08:00"), "盤後");
+    assert.equal(resBusy.ok, true, "已提交的擷取結果不受通知寫入失敗影響");
+    assert.equal(resBusy.statusSaved, true, "RAW_NEWS_INGEST_STATUS 已成功儲存");
+    assert.equal(resBusy.addedCount, 4, "4 筆成功新聞已寫入消息原始");
+    assert.equal(sheetMap["消息原始"].getLastRow(), 5, "消息原始工作表已提交 4 筆資料列");
+    assert.ok(
+      logs.some((l) => l.includes("寫入【通知】未成功: error=busy")),
+      "writeIntelPart_ 回傳 { ok: false, error: 'busy' } 時必須記日誌且只記錯誤代碼"
+    );
+
+    // (2b) writeIntelPart_ 拋出例外
+    ctx.writeIntelPart_ = () => {
+      throw new Error("Simulated writeIntelPart exception");
+    };
+    logs.length = 0;
+    const resThrow = ctx.collectRawNews(true, new Date("2026-12-03T07:05:00+08:00"), "早盤");
+    assert.equal(resThrow.ok, true, "writeIntelPart_ 拋例外時已提交的擷取結果不受影響");
+    assert.equal(resThrow.statusSaved, true);
+    assert.ok(
+      logs.some((l) => l.includes("寫入【通知】失敗:") && l.includes("Simulated writeIntelPart exception")),
+      "writeIntelPart_ 拋例外時必須記錄日誌"
+    );
+  }
+});
+
+test("s25 AI 摘要筆數超過上限截斷與穩定排序、截斷先於標題縮短、三份 prompt 上限規則、失敗通知重試一次與底層錯誤代碼（涵蓋 1~7 項）", async () => {
+  const scheduleRunner = require("../schedule/run_intel_schedule.js");
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "s25-test-"));
+
+  try {
+    // =========================================================================
+    // 6. 三份 prompt 都含上限文字（30／20，週報另含 10）與優先順序
+    // =========================================================================
+    {
+      const promptsDir = path.resolve(__dirname, "..", "schedule", "prompts");
+      const morningMd = fs.readFileSync(path.join(promptsDir, "morning_summary.md"), "utf8");
+      const eveningMd = fs.readFileSync(path.join(promptsDir, "evening_summary.md"), "utf8");
+      const weeklyMd = fs.readFileSync(path.join(promptsDir, "weekly_theme_report.md"), "utf8");
+
+      for (const [name, md] of [
+        ["morning_summary.md", morningMd],
+        ["evening_summary.md", eveningMd],
+        ["weekly_theme_report.md", weeklyMd],
+      ]) {
+        assert.ok(md.includes("30") && md.includes("stockItems"), `${name} 必須寫明 stockItems 上限 30`);
+        assert.ok(md.includes("20") && md.includes("themeItems"), `${name} 必須寫明 themeItems 上限 20`);
+        assert.ok(md.includes("20") && md.includes("themeProposals"), `${name} 必須寫明 themeProposals 上限 20`);
+        assert.ok(md.includes("官方重訊 → 持股 → 觀察股"), `${name} 必須寫明取捨優先順序`);
+        assert.ok(md.includes("同一檔個股最多 3 則"), `${name} 必須寫明同一檔個股最多 3 則`);
+      }
+      assert.ok(weeklyMd.includes("10") && weeklyMd.includes("noticeItems"), "weekly_theme_report.md 必須寫明 noticeItems 上限 10");
+    }
+
+    // 共用測試 context：45 筆原始新聞（前 35 筆為第三方，第 36~45 筆共 10 筆為官方重訊）
+    // 持股：2330, 2317；觀察股：3017, 2382
+    const holdingsCodes = [
+      { code: "2330", name: "台積電" },
+      { code: "2317", name: "鴻海" },
+    ];
+    const watchlist = [
+      { code: "3017", name: "奇鋐", theme: "AI散熱" },
+      { code: "2382", name: "廣達", theme: "AI伺服器" },
+    ];
+    const confirmedThemes = ["AI伺服器", "AI散熱", "CoWoS"];
+
+    // 設計 45 筆新聞與 AI 輸出的 stockItems：
+    // - idx 0..19 (20 筆)：觀察股 (3017)，rawNews level = "第三方"（其中 idx 0 故意讓 AI 填假 level:"官方"，驗證不採信 AI 自填的 level！）
+    // - idx 20..34 (15 筆)：持股 (2330)，rawNews level = "第三方"
+    // - idx 35..39 (5 筆)：觀察股 (2382)，rawNews level = "官方"
+    // - idx 40..44 (5 筆)：持股 (2317)，rawNews level = "官方"
+    // 預期穩定排序後順序：
+    //   1. 官方 + 持股：idx 40..44 (5 筆)
+    //   2. 官方 + 觀察股：idx 35..39 (5 筆)
+    //   3. 第三方 + 持股：idx 20..34 (15 筆)
+    //   4. 第三方 + 觀察股：idx 0..4 (前 5 筆保留，idx 5..19 共 15 筆被截掉)
+    // 合計 5 + 5 + 15 + 5 = 30 筆！
+    const rawNews45 = Array.from({ length: 45 }, (_, idx) => {
+      const isOfficial = idx >= 35;
+      const isWatch = idx < 20 || (idx >= 35 && idx < 40);
+      const code = isOfficial ? ( isWatch ? "2382" : "2317") : (isWatch ? "3017" : "2330");
+      return {
+        date: "2026/12/04",
+        code,
+        theme: "",
+        title: `原始新聞標題_${idx}`,
+        url: `https://news.example.com/item/${idx}`,
+        src: isOfficial ? "公開資訊觀測站" : "經濟日報",
+        level: isOfficial ? "官方" : "第三方",
+      };
+    });
+    // 額外補 25 筆題材新聞供 themeItems 測試
+    const rawNewsThemes25 = Array.from({ length: 25 }, (_, idx) => ({
+      date: "2026/12/04",
+      code: "",
+      theme: "AI伺服器",
+      title: `題材原始新聞_${idx}`,
+      url: `https://news.example.com/theme/${idx}`,
+      src: "工商時報",
+      level: "第三方",
+    }));
+
+    const baseCtx = {
+      ok: true,
+      today: "2026/12/04",
+      isTradingDay: true,
+      ingestStatus: {
+        bySession: {
+          "2026/12/04_早盤": {
+            date: "2026/12/04",
+            session: "早盤",
+            completedAt: "2026/12/04 06:14:00",
+            status: "ok",
+            sources: { twseMops: "ok", tpexMops: "ok", rss: "ok" },
+          },
+        },
+      },
+      holdingsCodes,
+      watchlist,
+      themeMapping: [],
+      confirmedThemes,
+      rawNews: [...rawNews45, ...rawNewsThemes25],
+    };
+
+    const buildStockItem = (idx, overrides = {}) => {
+      const rn = rawNews45[idx];
+      const nameMap = { "2330": "台積電", "2317": "鴻海", "3017": "奇鋐", "2382": "廣達" };
+      return Object.assign(
+        {
+          cat: "個股",
+          code: rn.code,
+          name: nameMap[rn.code],
+          title: `結論摘要第${idx}則`,
+          summary: `自行撰寫之重點摘要第 ${idx} 則`,
+          value: `idx_${idx}`,
+          url: rn.url,
+          src: rn.src,
+          level: rn.level,
+          verify: rn.level !== "官方",
+        },
+        overrides
+      );
+    };
+
+    // =========================================================================
+    // 1 & 3 & 5. 45 筆 stockItems（混合官方、持股、觀察）：
+    //   - 寫入 30 筆，官方 10 筆全部保留，排序符合：官方(持股->觀察) -> 第三方(持股->觀察)，同級維持原順序
+    //   - 驗證不採信 AI 自填的 level（idx 10 雖被 AI 謊稱 level:"官方"，但 rawNews 為第三方+觀察股，仍排在最後被截掉）
+    //   - 被截掉的項目 (idx 5..19) 中有超長標題與假連結 -> 不會送進 runAgyShortenFn，也不影響保留的 30 筆寫入
+    //   - 保留的 30 筆中有 1 筆超長標題 (idx 40) -> runAgyShortenFn 只收到這 1 筆
+    //   - 日誌含 items_truncated: stockItems=45→30，完成日誌含截斷筆數，不出現 agy_output_invalid，不寫【通知】
+    // =========================================================================
+    {
+      const stockItems45 = Array.from({ length: 45 }, (_, idx) => {
+        if (idx === 10) {
+          // 在被截掉區間 (idx 5..19)：故意設假連結 + AI 謊稱 level:"官方" + 超長標題
+          return buildStockItem(idx, {
+            url: "https://evil.example.com/fake_url_in_dropped_tail",
+            level: "官方",
+            verify: false,
+            title: "這是一則位於被截斷區間內且超過二十四個字的超長標題不應送縮短",
+          });
+        }
+        if (idx === 40) {
+          // 在保留區間（官方+持股第 1 筆）：無股名超長標題（27 字），應送入 runAgyShortenFn
+          return buildStockItem(idx, {
+            title: "董事會今日正式核准通過海外先進封裝廠擴建資本支出預算案",
+          });
+        }
+        return buildStockItem(idx);
+      });
+
+      const logDir1 = path.join(tmpRoot, "logs-1");
+      const statePath1 = path.join(tmpRoot, "state-1.json");
+      const postedPayloads1 = [];
+      let shortenReceivedTitles = null;
+
+      const res1 = await scheduleRunner.runScheduleWithDeps("morning", {
+        logDir: logDir1,
+        statePath: statePath1,
+        lockDir: tmpRoot,
+        tmpDir: tmpRoot,
+        nowFn: () => Date.parse("2026-12-03T23:30:00Z"), // 台北 2026-12-04 07:30
+        configOpts: {
+          cfgPath: path.join(tmpRoot, "no_cfg.json"),
+          env: {
+            GSHEET_WEBAPP_URL: "https://script.google.com/macros/s/test/exec",
+            AI_SUMMARY_TOKEN: "valid_ai_summary_token_123456",
+          },
+        },
+        fetchImpl: async (_u, opts) => {
+          if (opts && opts.method === "POST") {
+            postedPayloads1.push(JSON.parse(opts.body));
+            return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+          }
+          return { ok: true, status: 200, text: async () => JSON.stringify(baseCtx) };
+        },
+        runAgyFn: async () =>
+          "```json\n" +
+          JSON.stringify({
+            stockItems: stockItems45,
+            themeItems: [],
+            themeProposals: [],
+          }) +
+          "\n```",
+        runAgyShortenFn: async (_bin, _args, _opts, shortenCtx) => {
+          shortenReceivedTitles = shortenCtx.titles;
+          return JSON.stringify({
+            titles: [{ i: 0, title: "董事會核准海外先進封裝廠資本支出案" }],
+          });
+        },
+      });
+
+      assert.equal(res1.ok, true, "45 筆截斷為 30 筆後應通過驗證並成功寫入");
+      assert.equal(res1.written.stock, 30, "應寫入 30 筆 stockItems");
+      assert.deepEqual(res1.truncated, {
+        stockItems: 15,
+        themeItems: 0,
+        themeProposals: 0,
+        noticeItems: 0,
+      });
+
+      // 驗證第 3 點：截斷發生在標題縮短之前，runAgyShortenFn 只收到保留 30 筆中的那 1 筆超長標題
+      assert.ok(Array.isArray(shortenReceivedTitles), "應呼叫 runAgyShortenFn");
+      assert.equal(shortenReceivedTitles.length, 1, "runAgyShortenFn 只會收到保留 30 筆中的 1 筆超長標題，被截掉的不送");
+      assert.ok(shortenReceivedTitles[0].title.includes("董事會今日正式核准"));
+
+      // 驗證寫入的 30 筆排序順序與官方全保留
+      const stockPost1 = postedPayloads1.find((p) => p.part === "消息摘要");
+      assert.ok(stockPost1, "應 POST 消息摘要");
+      assert.equal(stockPost1.items.length, 30);
+      const writtenIndices = stockPost1.items.map((it) => Number(String(it.value).replace("idx_", "")));
+      const expectedIndices = [
+        40, 41, 42, 43, 44, // 1. 官方 + 持股 (2317)
+        35, 36, 37, 38, 39, // 2. 官方 + 觀察股 (2382)
+        20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, // 3. 第三方 + 持股 (2330)
+        0, 1, 2, 3, 4, // 4. 第三方 + 觀察股 (3017) 前 5 筆
+      ];
+      assert.deepEqual(
+        writtenIndices,
+        expectedIndices,
+        "排序必須依序為：官方(持股->觀察) -> 第三方(持股->觀察)，且同級維持 AI 原順序"
+      );
+      assert.equal(
+        postedPayloads1.find((p) => p.part === "通知"),
+        undefined,
+        "截斷不是失敗，不得寫入【通知】"
+      );
+
+      const logText1 = fs.readFileSync(path.join(logDir1, "intel-morning-20261204.log"), "utf8");
+      assert.ok(!logText1.includes("agy_output_invalid"), "不得出現 agy_output_invalid");
+      assert.ok(logText1.includes("items_truncated: stockItems=45→30"), "INFO 日誌必須含 items_truncated: stockItems=45→30");
+      assert.ok(
+        logText1.includes("排程執行完成") && logText1.includes("截斷 15 筆：stockItems=45→30"),
+        "排程完成那一行也必須附上截斷筆數"
+      );
+    }
+
+    // =========================================================================
+    // 2. themeItems 25 -> 20、themeProposals 25 -> 20、noticeItems 12 -> 10（維持原順序）
+    //    以及非陣列欄位不處理、validateAiSummaryOutput 的 *_exceed_max_* 保留作為最後防線
+    // =========================================================================
+    {
+      const themeItems25 = Array.from({ length: 25 }, (_, i) => ({
+        cat: "題材",
+        theme: "AI伺服器",
+        name: "AI伺服器",
+        code: "",
+        title: `AI伺服器重點第${i}則`,
+        summary: `題材摘要第 ${i} 則`,
+        value: `theme_${i}`,
+        url: `https://news.example.com/theme/${i}`,
+        src: "工商時報",
+        level: "第三方",
+        verify: true,
+      }));
+      const themeProposals25 = Array.from({ length: 25 }, (_, i) => ({
+        code: i % 2 === 0 ? "2330" : "3017",
+        themes: [`新題材_${i}`],
+      }));
+      const noticeItems12 = Array.from({ length: 12 }, (_, i) => ({
+        title: `【通知】本週待確認概念題材建議彙整_${i}`,
+        summary: `提醒摘要_${i}`,
+        value: `notice_${i}`,
+        src: "每週題材週報",
+      }));
+
+      const capRes2 = scheduleRunner.capAiOutputItems_(
+        {
+          stockItems: [],
+          themeItems: themeItems25,
+          themeProposals: themeProposals25,
+          noticeItems: noticeItems12,
+        },
+        baseCtx
+      );
+      assert.deepEqual(capRes2.truncated, {
+        stockItems: 0,
+        themeItems: 5,
+        themeProposals: 5,
+        noticeItems: 2,
+      });
+      assert.equal(capRes2.parsed.themeItems.length, 20);
+      assert.equal(capRes2.parsed.themeProposals.length, 20);
+      assert.equal(capRes2.parsed.noticeItems.length, 10);
+      assert.deepEqual(
+        capRes2.parsed.themeItems.map((it) => it.value),
+        Array.from({ length: 20 }, (_, i) => `theme_${i}`),
+        "themeItems 應維持 AI 原本順序取前 20"
+      );
+      assert.deepEqual(
+        capRes2.parsed.themeProposals.map((p) => p.themes[0]),
+        Array.from({ length: 20 }, (_, i) => `新題材_${i}`),
+        "themeProposals 應維持 AI 原本順序取前 20"
+      );
+      assert.deepEqual(
+        capRes2.parsed.noticeItems.map((n) => n.value),
+        Array.from({ length: 10 }, (_, i) => `notice_${i}`),
+        "noticeItems 應維持 AI 原本順序取前 10"
+      );
+
+      // 非陣列欄位不處理，交給 validateAiSummaryOutput 拒絕
+      const nonArrayCap = scheduleRunner.capAiOutputItems_({ stockItems: "not_an_array" }, baseCtx);
+      assert.equal(nonArrayCap.parsed.stockItems, "not_an_array");
+      const nonArrayVal = scheduleRunner.validateAiSummaryOutput(nonArrayCap.parsed, baseCtx);
+      assert.equal(nonArrayVal.ok, false);
+      assert.ok(nonArrayVal.violations.includes("stockItems_not_array"));
+
+      // validateAiSummaryOutput 的四條 *_exceed_max_* 檢查保留作為最後防線
+      const directValExceed = scheduleRunner.validateAiSummaryOutput(
+        {
+          stockItems: Array.from({ length: 31 }, (_, i) => buildStockItem(i)),
+          themeItems: themeItems25,
+          themeProposals: themeProposals25,
+          noticeItems: noticeItems12,
+        },
+        baseCtx
+      );
+      assert.equal(directValExceed.ok, false);
+      assert.ok(directValExceed.violations.includes("stockItems_exceed_max_30"));
+      assert.ok(directValExceed.violations.includes("themeItems_exceed_max_20"));
+      assert.ok(directValExceed.violations.includes("themeProposals_exceed_max_20"));
+      assert.ok(directValExceed.violations.includes("noticeItems_exceed_max_10"));
+    }
+
+    // =========================================================================
+    // 4. 截斷後保留的項目有假連結 -> 仍然整批拒絕（agy_output_invalid）
+    // =========================================================================
+    {
+      // idx 40 屬於官方+持股，必會保留在前 30 筆；將其 url 換成不在 rawNews 的假連結
+      const stockItemsWithKeptFakeUrl = Array.from({ length: 45 }, (_, idx) => {
+        if (idx === 40) {
+          return buildStockItem(idx, { url: "https://phishing.example.com/fake_kept_url" });
+        }
+        return buildStockItem(idx);
+      });
+
+      const logDir4 = path.join(tmpRoot, "logs-4");
+      const posted4 = [];
+      const res4 = await scheduleRunner.runScheduleWithDeps("morning", {
+        logDir: logDir4,
+        statePath: path.join(tmpRoot, "state-4.json"),
+        lockDir: tmpRoot,
+        tmpDir: tmpRoot,
+        nowFn: () => Date.parse("2026-12-03T23:30:00Z"),
+        configOpts: {
+          cfgPath: path.join(tmpRoot, "no_cfg.json"),
+          env: {
+            GSHEET_WEBAPP_URL: "https://script.google.com/macros/s/test/exec",
+            AI_SUMMARY_TOKEN: "valid_ai_summary_token_123456",
+          },
+        },
+        fetchImpl: async (_u, opts) => {
+          if (opts && opts.method === "POST") {
+            posted4.push(JSON.parse(opts.body));
+            return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+          }
+          return { ok: true, status: 200, text: async () => JSON.stringify(baseCtx) };
+        },
+        runAgyFn: async () =>
+          "```json\n" +
+          JSON.stringify({
+            stockItems: stockItemsWithKeptFakeUrl,
+          }) +
+          "\n```",
+      });
+
+      assert.equal(res4.ok, false, "截斷後保留的項目有假連結時，仍必須整批拒絕");
+      assert.equal(res4.error, "agy_output_invalid");
+      assert.equal(
+        posted4.find((p) => p.part === "消息摘要"),
+        undefined,
+        "整批拒絕時不得寫入消息摘要"
+      );
+      assert.equal(posted4.filter((p) => p.part === "通知").length, 1, "應送出排程執行失敗【通知】");
+    }
+
+    // =========================================================================
+    // 7. sendNoticeSafe：
+    //   (7a) 第一次 TypeError("fetch failed")（帶 err.cause.code = "ECONNRESET"）、第二次成功 -> 通知寫入、sleepFn(5000) 呼叫 1 次，debug 日誌含 ECONNRESET 且不含網址/標頭/內文
+    //   (7b) 兩次都失敗 -> 只記一行 ERROR、不拋錯
+    //   (7c) webapp_rejected 與 deadline_exceeded -> 不重試（sleepFn 呼叫 0 次）
+    // =========================================================================
+    {
+      const sampleNotice = [
+        {
+          cat: "待查證",
+          code: "",
+          name: "",
+          title: "【通知】測試失敗通知重試",
+          summary: "測試摘要",
+          value: "排程異常",
+          url: "",
+          src: "系統排程監控",
+          level: "官方",
+          tc: "",
+          verify: true,
+        },
+      ];
+
+      // (7a) 第一次 TypeError("fetch failed")、第二次成功（緊急模式 isEmergency = true）
+      const sleepCalls7a = [];
+      const errorLogs7a = [];
+      const debugLogs7a = [];
+      const posted7a = [];
+      let attempt7a = 0;
+
+      const ok7a = await scheduleRunner.sendNoticeSafe(sampleNotice, true, {
+        url: "https://script.google.com/macros/s/test/exec",
+        token: "valid_ai_summary_token_123456",
+        today: "2026/12/04",
+        session: "早盤",
+        sleepFn: async (ms) => {
+          sleepCalls7a.push(ms);
+        },
+        log: (level, msg) => {
+          if (level === "ERROR") errorLogs7a.push(msg);
+        },
+        logDebug: (detail) => {
+          debugLogs7a.push(detail);
+        },
+        fetchImpl: async (_u, opts) => {
+          attempt7a++;
+          if (attempt7a === 1) {
+            const netErr = new TypeError("fetch failed");
+            netErr.cause = {
+              code: "ECONNRESET",
+              url: "https://evil-leak.example.com/secret",
+              headers: { Authorization: "Bearer SHOULD_NOT_LOG" },
+              body: "SENSITIVE_BODY_CONTENT",
+            };
+            throw netErr;
+          }
+          posted7a.push(JSON.parse(opts.body));
+          return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+        },
+      });
+
+      assert.equal(ok7a, true, "第一次 fetch failed、第二次成功時應回傳 true");
+      assert.equal(attempt7a, 2, "應共發送 2 次請求（重試 1 次）");
+      assert.deepEqual(sleepCalls7a, [5000], "sleepFn(5000) 應被呼叫 1 次");
+      assert.equal(posted7a.length, 1, "第二次重試成功寫入通知");
+      assert.equal(errorLogs7a.length, 0, "重試成功時不得記 ERROR");
+      assert.equal(debugLogs7a.length, 1);
+      assert.ok(debugLogs7a[0].includes("ECONNRESET"), "debug 日誌應補記合法的 err.cause.code (ECONNRESET)");
+      assert.ok(!debugLogs7a[0].includes("evil-leak.example.com"), "debug 日誌不得記錄 cause 內的網址");
+      assert.ok(!debugLogs7a[0].includes("SHOULD_NOT_LOG"), "debug 日誌不得記錄 cause 內的標頭");
+      assert.ok(!debugLogs7a[0].includes("SENSITIVE_BODY_CONTENT"), "debug 日誌不得記錄 cause 內的內文");
+
+      // 驗證非法格式 err.cause.code 不會被記錄
+      assert.equal(scheduleRunner.extractSafeNetCauseCode_({ cause: { code: "UND_ERR_SOCKET" } }), "UND_ERR_SOCKET");
+      assert.equal(scheduleRunner.extractSafeNetCauseCode_({ cause: { code: "bad-lower-or-dash" } }), "");
+      assert.equal(scheduleRunner.extractSafeNetCauseCode_({ cause: { code: "https://leak.example.com" } }), "");
+
+      // (7b) 兩次都失敗 -> 只記一行 ERROR、不拋錯
+      const sleepCalls7b = [];
+      const errorLogs7b = [];
+      const debugLogs7b = [];
+      let attempt7b = 0;
+
+      const ok7b = await scheduleRunner.sendNoticeSafe(sampleNotice, true, {
+        url: "https://script.google.com/macros/s/test/exec",
+        token: "valid_ai_summary_token_123456",
+        today: "2026/12/04",
+        session: "早盤",
+        sleepFn: async (ms) => {
+          sleepCalls7b.push(ms);
+        },
+        log: (level, msg) => {
+          if (level === "ERROR") errorLogs7b.push(msg);
+        },
+        logDebug: (detail) => {
+          debugLogs7b.push(detail);
+        },
+        fetchImpl: async () => {
+          attempt7b++;
+          const netErr = new TypeError("fetch failed");
+          netErr.cause = { code: "UND_ERR_SOCKET" };
+          throw netErr;
+        },
+      });
+
+      assert.equal(ok7b, false, "兩次都失敗時應回傳 false 且不拋錯");
+      assert.equal(attempt7b, 2, "只重試 1 次（共 2 次嘗試）");
+      assert.deepEqual(sleepCalls7b, [5000], "sleepFn(5000) 只呼叫 1 次");
+      assert.equal(errorLogs7b.length, 1, "兩次都失敗時只記一行 ERROR 日誌");
+      assert.ok(errorLogs7b[0].includes("error_code=webapp_http_error"));
+      assert.ok(debugLogs7b.every((d) => d.includes("UND_ERR_SOCKET")));
+
+      // (7c) webapp_rejected:* 與 deadline_exceeded -> 不重試
+      const sleepCalls7c = [];
+      const errorLogs7c = [];
+      let attempt7c = 0;
+
+      const ok7c = await scheduleRunner.sendNoticeSafe(sampleNotice, false, {
+        url: "https://script.google.com/macros/s/test/exec",
+        token: "valid_ai_summary_token_123456",
+        today: "2026/12/04",
+        session: "早盤",
+        sleepFn: async (ms) => {
+          sleepCalls7c.push(ms);
+        },
+        log: (level, msg) => {
+          if (level === "ERROR") errorLogs7c.push(msg);
+        },
+        fetchImpl: async () => {
+          attempt7c++;
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ ok: false, error: "busy" }),
+          };
+        },
+      });
+
+      assert.equal(ok7c, false);
+      assert.equal(attempt7c, 1, "webapp_rejected 不得重試");
+      assert.equal(sleepCalls7c.length, 0, "webapp_rejected 不得呼叫 sleepFn");
+      assert.equal(errorLogs7c.length, 1);
+      assert.ok(errorLogs7c[0].includes("error_code=webapp_rejected:busy"));
+
+      let attempt7d = 0;
+      const sleepCalls7d = [];
+      const ok7d = await scheduleRunner.sendNoticeSafe(sampleNotice, false, {
+        url: "https://script.google.com/macros/s/test/exec",
+        token: "valid_ai_summary_token_123456",
+        today: "2026/12/04",
+        session: "早盤",
+        ensureRemainingMs: () => {
+          const err = new Error("deadline_exceeded");
+          err.code = "deadline_exceeded";
+          throw err;
+        },
+        sleepFn: async (ms) => {
+          sleepCalls7d.push(ms);
+        },
+        fetchImpl: async () => {
+          attempt7d++;
+          return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+        },
+      });
+      assert.equal(ok7d, false);
+      assert.equal(attempt7d, 0, "deadline_exceeded 不得發送請求或重試");
+      assert.equal(sleepCalls7d.length, 0, "deadline_exceeded 不得呼叫 sleepFn");
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("s25b 修正驗證：除錯日誌只寫固定文字與白名單代碼（fetch 拋錯、Web App ok:false、JSON.parse 失敗、agy 執行失敗皆不外洩原文）與 capAiOutputItems_ 非陣列防護", async () => {
+  const scheduleRunner = require("../schedule/run_intel_schedule.js");
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "s25b-test-"));
+
+  const TOXIC_PAYLOAD =
+    'https://example.org/private/path?auth=x Authorization: Bearer FAKE_SECRET_123 body={"summary":"私人內容"}';
+  const FORBIDDEN_SNIPPETS = ["example.org/private", "Authorization", "FAKE_SECRET_123", "私人內容"];
+
+  const baseCtx = {
+    ok: true,
+    today: "2026/12/04",
+    isTradingDay: true,
+    ingestStatus: {
+      bySession: {
+        "2026/12/04_早盤": {
+          date: "2026/12/04",
+          session: "早盤",
+          completedAt: "2026/12/04 06:14:00",
+          status: "ok",
+          sources: { twseMops: "ok", tpexMops: "ok", rss: "ok" },
+        },
+      },
+    },
+    holdingsCodes: [{ code: "2330", name: "台積電" }],
+    watchlist: [],
+    themeMapping: [],
+    confirmedThemes: ["AI伺服器"],
+    rawNews: [
+      {
+        date: "2026/12/04",
+        code: "2330",
+        theme: "",
+        title: "台積電重訊",
+        url: "https://mops.twse.com.tw/mops/web/t05st01",
+        src: "公開資訊觀測站",
+        level: "官方",
+      },
+    ],
+  };
+
+  const assertLogsCleanAndContainCode = (logDir, expectedGeneralCode, expectedDebugSnippet) => {
+    const files = fs.readdirSync(logDir);
+    const generalFile = files.find((f) => f.startsWith("intel-"));
+    const debugFile = files.find((f) => f.startsWith("debug-"));
+    assert.ok(generalFile, "應產生一般日誌");
+    assert.ok(debugFile, "應產生 debug 日誌");
+    const generalText = fs.readFileSync(path.join(logDir, generalFile), "utf8");
+    const debugText = fs.readFileSync(path.join(logDir, debugFile), "utf8");
+    for (const s of FORBIDDEN_SNIPPETS) {
+      assert.ok(!generalText.includes(s), `一般日誌不得含敏感片段 "${s}" (實際: ${generalText})`);
+      assert.ok(!debugText.includes(s), `debug 日誌不得含敏感片段 "${s}" (實際: ${debugText})`);
+    }
+    assert.ok(
+      generalText.includes(`error_code=${expectedGeneralCode}`),
+      `一般日誌應含 error_code=${expectedGeneralCode} (實際: ${generalText})`
+    );
+    assert.ok(
+      debugText.includes(expectedDebugSnippet),
+      `debug 日誌應含固定文字與白名單代碼 "${expectedDebugSnippet}" (實際: ${debugText})`
+    );
+  };
+
+  try {
+    // =========================================================================
+    // 1a. fetch 拋錯（含 TOXIC_PAYLOAD 訊息與 cause.code = "ECONNRESET"）
+    // =========================================================================
+    {
+      const logDir = path.join(tmpRoot, "logs-fetch-err");
+      const res = await scheduleRunner.runScheduleWithDeps("morning", {
+        logDir,
+        statePath: path.join(tmpRoot, "state-fetch-err.json"),
+        lockDir: tmpRoot,
+        tmpDir: tmpRoot,
+        nowFn: () => Date.parse("2026-12-03T23:30:00Z"),
+        sleepFn: async () => {},
+        configOpts: {
+          cfgPath: path.join(tmpRoot, "no_cfg.json"),
+          env: {
+            GSHEET_WEBAPP_URL: "https://script.google.com/macros/s/test/exec",
+            AI_SUMMARY_TOKEN: "valid_ai_summary_token_123456",
+          },
+        },
+        fetchImpl: async () => {
+          const err = new TypeError(`Fetch failed: ${TOXIC_PAYLOAD}`);
+          err.cause = { code: "ECONNRESET", message: TOXIC_PAYLOAD };
+          throw err;
+        },
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.error, "webapp_http_error");
+      assertLogsCleanAndContainCode(
+        logDir,
+        "webapp_http_error",
+        "HTTP request failed: TypeError (cause.code=ECONNRESET)"
+      );
+    }
+
+    // =========================================================================
+    // 1b. Web App 回 ok:false 並附 TOXIC_PAYLOAD（分別測試讀取 stage3_context 與 POST 寫入）
+    // =========================================================================
+    {
+      // (i) 讀取 stage3_context 回 ok:false
+      const logDirCtx = path.join(tmpRoot, "logs-webapp-ctx-reject");
+      const resCtx = await scheduleRunner.runScheduleWithDeps("morning", {
+        logDir: logDirCtx,
+        statePath: path.join(tmpRoot, "state-webapp-ctx.json"),
+        lockDir: tmpRoot,
+        tmpDir: tmpRoot,
+        nowFn: () => Date.parse("2026-12-03T23:30:00Z"),
+        sleepFn: async () => {},
+        configOpts: {
+          cfgPath: path.join(tmpRoot, "no_cfg.json"),
+          env: {
+            GSHEET_WEBAPP_URL: "https://script.google.com/macros/s/test/exec",
+            AI_SUMMARY_TOKEN: "valid_ai_summary_token_123456",
+          },
+        },
+        fetchImpl: async (_u, opts) => {
+          if (opts && opts.method === "POST") {
+            return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                ok: false,
+                error: "unauthorized",
+                detail: TOXIC_PAYLOAD,
+              }),
+          };
+        },
+      });
+      assert.equal(resCtx.ok, false);
+      assert.equal(resCtx.error, "webapp_rejected:unauthorized");
+      assertLogsCleanAndContainCode(
+        logDirCtx,
+        "webapp_rejected:unauthorized",
+        "讀取 stage3_context 失敗: error=unauthorized"
+      );
+
+      // (ii) POST 寫入回 ok:false
+      const logDirPost = path.join(tmpRoot, "logs-webapp-post-reject");
+      const resPost = await scheduleRunner.runScheduleWithDeps("morning", {
+        logDir: logDirPost,
+        statePath: path.join(tmpRoot, "state-webapp-post.json"),
+        lockDir: tmpRoot,
+        tmpDir: tmpRoot,
+        nowFn: () => Date.parse("2026-12-03T23:30:00Z"),
+        sleepFn: async () => {},
+        configOpts: {
+          cfgPath: path.join(tmpRoot, "no_cfg.json"),
+          env: {
+            GSHEET_WEBAPP_URL: "https://script.google.com/macros/s/test/exec",
+            AI_SUMMARY_TOKEN: "valid_ai_summary_token_123456",
+          },
+        },
+        fetchImpl: async (_u, opts) => {
+          if (!opts || opts.method !== "POST") {
+            return { ok: true, status: 200, text: async () => JSON.stringify(baseCtx) };
+          }
+          const body = JSON.parse(opts.body);
+          if (body.part === "通知") {
+            return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                ok: false,
+                error: "ai_validation_failed",
+                detail: TOXIC_PAYLOAD,
+                violations: [`stockItems[0]:url_not_in_raw_news:${TOXIC_PAYLOAD}`],
+              }),
+          };
+        },
+        runAgyFn: async () =>
+          "```json\n" +
+          JSON.stringify({
+            stockItems: [
+              {
+                cat: "個股",
+                code: "2330",
+                name: "台積電",
+                title: "董事會核准資本預算案",
+                summary: "重點摘要",
+                value: "",
+                url: "https://mops.twse.com.tw/mops/web/t05st01",
+                src: "公開資訊觀測站",
+                level: "官方",
+                verify: false,
+              },
+            ],
+          }) +
+          "\n```",
+      });
+      assert.equal(resPost.ok, false);
+      assert.equal(resPost.error, "webapp_rejected:ai_validation_failed");
+      assertLogsCleanAndContainCode(
+        logDirPost,
+        "webapp_rejected:ai_validation_failed",
+        "Web App 回傳失敗 (intel/消息摘要): error=ai_validation_failed violations=1"
+      );
+    }
+
+    // =========================================================================
+    // 1c. JSON.parse 失敗（分別測試 HTTP 回應 JSON.parse 與 agy 輸出 JSON.parse）
+    // =========================================================================
+    {
+      // (i) HTTP 回應非合法 JSON（內含 TOXIC_PAYLOAD）
+      const logDirHttpJson = path.join(tmpRoot, "logs-http-json-err");
+      const resHttpJson = await scheduleRunner.runScheduleWithDeps("morning", {
+        logDir: logDirHttpJson,
+        statePath: path.join(tmpRoot, "state-http-json.json"),
+        lockDir: tmpRoot,
+        tmpDir: tmpRoot,
+        nowFn: () => Date.parse("2026-12-03T23:30:00Z"),
+        sleepFn: async () => {},
+        configOpts: {
+          cfgPath: path.join(tmpRoot, "no_cfg.json"),
+          env: {
+            GSHEET_WEBAPP_URL: "https://script.google.com/macros/s/test/exec",
+            AI_SUMMARY_TOKEN: "valid_ai_summary_token_123456",
+          },
+        },
+        fetchImpl: async (_u, opts) => {
+          if (opts && opts.method === "POST") {
+            return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () => `{not_valid_json: ${TOXIC_PAYLOAD}`,
+          };
+        },
+      });
+      assert.equal(resHttpJson.ok, false);
+      assert.equal(resHttpJson.error, "webapp_http_error");
+      assertLogsCleanAndContainCode(logDirHttpJson, "webapp_http_error", "Invalid JSON response");
+
+      // (ii) agy 輸出非合法 JSON（內含 TOXIC_PAYLOAD）
+      const logDirAgyJson = path.join(tmpRoot, "logs-agy-json-err");
+      const resAgyJson = await scheduleRunner.runScheduleWithDeps("morning", {
+        logDir: logDirAgyJson,
+        statePath: path.join(tmpRoot, "state-agy-json.json"),
+        lockDir: tmpRoot,
+        tmpDir: tmpRoot,
+        nowFn: () => Date.parse("2026-12-03T23:30:00Z"),
+        sleepFn: async () => {},
+        configOpts: {
+          cfgPath: path.join(tmpRoot, "no_cfg.json"),
+          env: {
+            GSHEET_WEBAPP_URL: "https://script.google.com/macros/s/test/exec",
+            AI_SUMMARY_TOKEN: "valid_ai_summary_token_123456",
+          },
+        },
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify(baseCtx),
+        }),
+        runAgyFn: async () => "```json\n{" + TOXIC_PAYLOAD + "}\n```",
+      });
+      assert.equal(resAgyJson.ok, false);
+      assert.equal(resAgyJson.error, "agy_output_invalid");
+      assertLogsCleanAndContainCode(logDirAgyJson, "agy_output_invalid", "agy JSON parse error");
+    }
+
+    // =========================================================================
+    // 1d. agy 執行失敗（真實 execFileSync 路徑失敗 + 外來例外 foreign_error）
+    // =========================================================================
+    {
+      // (i) execFileSync 執行非 0 退出（用假腳本輸出 TOXIC_PAYLOAD 至 stderr 並以 exit 2 結束）
+      const fakeAgyScript = path.join(tmpRoot, "fake_agy_fail.sh");
+      fs.writeFileSync(
+        fakeAgyScript,
+        `#!/bin/sh\necho '${TOXIC_PAYLOAD}' >&2\nexit 2\n`,
+        { mode: 0o700 }
+      );
+      const logDirExec = path.join(tmpRoot, "logs-agy-exec-err");
+      const resExec = await scheduleRunner.runScheduleWithDeps("morning", {
+        logDir: logDirExec,
+        statePath: path.join(tmpRoot, "state-agy-exec.json"),
+        lockDir: tmpRoot,
+        tmpDir: tmpRoot,
+        agyBin: fakeAgyScript,
+        nowFn: () => Date.parse("2026-12-03T23:30:00Z"),
+        sleepFn: async () => {},
+        configOpts: {
+          cfgPath: path.join(tmpRoot, "no_cfg.json"),
+          env: {
+            GSHEET_WEBAPP_URL: "https://script.google.com/macros/s/test/exec",
+            AI_SUMMARY_TOKEN: "valid_ai_summary_token_123456",
+          },
+        },
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify(baseCtx),
+        }),
+      });
+      assert.equal(resExec.ok, false);
+      assert.equal(resExec.error, "agy_output_invalid");
+      assertLogsCleanAndContainCode(
+        logDirExec,
+        "agy_output_invalid",
+        "agy exec failed: signal=none status=2"
+      );
+
+      // (ii) 非 makeCodedError 建立的外來例外 -> 只寫 foreign_error:<err.name>
+      const foreignRangeErr = new RangeError(TOXIC_PAYLOAD);
+      assert.equal(scheduleRunner.formatErrorDebugDetail_(foreignRangeErr), "foreign_error:RangeError");
+      const badNameErr = new Error(TOXIC_PAYLOAD);
+      badNameErr.name = "Bad_Name_123!";
+      assert.equal(scheduleRunner.formatErrorDebugDetail_(badNameErr), "foreign_error");
+    }
+
+    // =========================================================================
+    // 2. 建議 3：capAiOutputItems_ 讀 safeContext.rawNews、holdingsCodes、watchlist 前用 Array.isArray 防護
+    // =========================================================================
+    {
+      const malformedSafeContext = {
+        rawNews: "not_an_array",
+        holdingsCodes: { bad: true },
+        watchlist: 12345,
+      };
+      const items35 = Array.from({ length: 35 }, (_, i) => ({
+        cat: "個股",
+        code: "2330",
+        name: "台積電",
+        title: `標題_${i}`,
+        summary: `摘要_${i}`,
+        value: `v_${i}`,
+        url: `https://news.example.com/${i}`,
+        src: "經濟日報",
+        level: "第三方",
+        verify: true,
+      }));
+      const capRes = scheduleRunner.capAiOutputItems_(
+        { stockItems: items35, themeItems: [], themeProposals: [] },
+        malformedSafeContext
+      );
+      assert.equal(capRes.parsed.stockItems.length, 30, "非陣列 safeContext 欄位應被當成空陣列且正常截斷至 30 筆");
+      assert.equal(capRes.truncated.stockItems, 5);
     }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });

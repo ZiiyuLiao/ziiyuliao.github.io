@@ -133,10 +133,49 @@ function makeCodedError(code, debugDetail, extra = {}) {
   const err = new Error(code);
   err.code = code;
   err.debugDetail = debugDetail || code;
+  err._isCodedError = true;
   if (extra && typeof extra === "object") {
     Object.assign(err, extra);
   }
   return err;
+}
+
+/**
+ * s25 §3：從網路例外安全擷取底層錯誤代碼（只取 err.cause.code，且須符合 /^[A-Z0-9_]{1,40}$/，不取網址、標頭或內文）
+ */
+function extractSafeNetCauseCode_(err) {
+  if (!err || typeof err !== "object") return "";
+  const cause = err.cause;
+  if (cause && typeof cause === "object" && typeof cause.code === "string") {
+    if (/^[A-Z0-9_]{1,40}$/.test(cause.code)) {
+      return cause.code;
+    }
+  }
+  if (typeof err.causeCode === "string" && /^[A-Z0-9_]{1,40}$/.test(err.causeCode)) {
+    return err.causeCode;
+  }
+  return "";
+}
+
+/**
+ * s25b §1：除錯日誌只寫 makeCodedError 建立的固定文字 debugDetail 與白名單代碼，不使用 err.stack 或外來 err.message
+ */
+function formatErrorDebugDetail_(err) {
+  if (!err || typeof err !== "object") return "foreign_error";
+  const causeCode = extractSafeNetCauseCode_(err);
+  if (err._isCodedError && typeof err.debugDetail === "string" && err.debugDetail) {
+    const base = err.debugDetail;
+    if (causeCode && !base.includes(`cause.code=${causeCode}`)) {
+      return `${base} (cause.code=${causeCode})`;
+    }
+    return base;
+  }
+  const rawName = typeof err.name === "string" ? err.name : "";
+  const base = /^[A-Za-z]{1,40}$/.test(rawName) ? `foreign_error:${rawName}` : "foreign_error";
+  if (causeCode) {
+    return `${base} (cause.code=${causeCode})`;
+  }
+  return base;
 }
 
 /**
@@ -309,10 +348,9 @@ function writeState(st, statePath = STATE_PATH) {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
       } catch (_) {}
     }
-    const wrapped = makeCodedError(
-      "state_write_failed",
-      `writeState failed: ${String((err && err.message) || err)}`
-    );
+    const fsErrCode =
+      err && typeof err.code === "string" && /^[A-Z0-9_]{1,40}$/.test(err.code) ? ` (code=${err.code})` : "";
+    const wrapped = makeCodedError("state_write_failed", `writeState failed${fsErrCode}`);
     throw wrapped;
   }
 }
@@ -785,8 +823,8 @@ function extractJsonBlock(text) {
   }
   try {
     return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
-  } catch (e) {
-    throw makeCodedError("agy_output_invalid", `agy JSON parse error: ${e.message}`);
+  } catch (_e) {
+    throw makeCodedError("agy_output_invalid", "agy JSON parse error");
   }
 }
 
@@ -879,6 +917,127 @@ function truncateTitleTo24(rawTitle, maxLen = 24) {
     return `${fallback}…`;
   }
   return `${cut}…`;
+}
+
+/**
+ * s25 §2：在 extractJsonBlock 之後、normalizeAiTitles 之前截斷超額項目（純函式，不修改原物件）
+ * - stockItems：先穩定排序再取前 30 筆。排序鍵：
+ *   1. 以 url 對照輸入 rawNews 的 level，是「官方」的排前面（不採信 AI 自填的 level）。
+ *   2. code 屬於 holdingsCodes 的排前面，其次是 watchlist。
+ *   3. 同級維持 AI 原本的順序。
+ * - themeItems 取前 20、themeProposals 取前 20、noticeItems 取前 10，都維持 AI 原本的順序。
+ * - 非陣列的欄位不處理，交給原本的驗證拒絕。
+ */
+function capAiOutputItems_(parsed, safeContext = {}) {
+  const truncated = {
+    stockItems: 0,
+    themeItems: 0,
+    themeProposals: 0,
+    noticeItems: 0,
+  };
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { parsed, truncated };
+  }
+
+  const rawNewsList = safeContext && Array.isArray(safeContext.rawNews) ? safeContext.rawNews : [];
+  const holdingsList = safeContext && Array.isArray(safeContext.holdingsCodes) ? safeContext.holdingsCodes : [];
+  const watchlistList = safeContext && Array.isArray(safeContext.watchlist) ? safeContext.watchlist : [];
+
+  const rawNewsLevelMap = new Map();
+  for (const r of rawNewsList) {
+    if (!r || typeof r !== "object") continue;
+    const lvl = r.level === "官方" ? "官方" : "第三方";
+    const normU = validateAndNormalizeHttpsUrl(r.url);
+    if (normU) {
+      rawNewsLevelMap.set(normU, lvl);
+    }
+    const rawTrimmed = String(r.url === undefined || r.url === null ? "" : r.url).trim();
+    if (rawTrimmed && !rawNewsLevelMap.has(rawTrimmed)) {
+      rawNewsLevelMap.set(rawTrimmed, lvl);
+    }
+  }
+
+  const holdingsSet = new Set();
+  for (const h of holdingsList) {
+    const c =
+      h && typeof h === "object"
+        ? String(h.code === undefined || h.code === null ? "" : h.code).trim().toUpperCase()
+        : typeof h === "string"
+        ? h.trim().toUpperCase()
+        : "";
+    if (c) holdingsSet.add(c);
+  }
+
+  const watchlistSet = new Set();
+  for (const w of watchlistList) {
+    const c =
+      w && typeof w === "object"
+        ? String(w.code === undefined || w.code === null ? "" : w.code).trim().toUpperCase()
+        : typeof w === "string"
+        ? w.trim().toUpperCase()
+        : "";
+    if (c) watchlistSet.add(c);
+  }
+
+  const cloneObj = Object.assign({}, parsed);
+
+  if (Array.isArray(parsed.stockItems)) {
+    const origLen = parsed.stockItems.length;
+    const decorated = parsed.stockItems.map((it, idx) => {
+      let officialRank = 1;
+      let codeRank = 2;
+      if (it && typeof it === "object" && !Array.isArray(it)) {
+        const normU = validateAndNormalizeHttpsUrl(it.url);
+        const rawU = String(it.url === undefined || it.url === null ? "" : it.url).trim();
+        const refLevel = (normU && rawNewsLevelMap.get(normU)) || (rawU && rawNewsLevelMap.get(rawU)) || "";
+        if (refLevel === "官方") {
+          officialRank = 0;
+        }
+        const code = String(it.code === undefined || it.code === null ? "" : it.code).trim().toUpperCase();
+        if (code && holdingsSet.has(code)) {
+          codeRank = 0;
+        } else if (code && watchlistSet.has(code)) {
+          codeRank = 1;
+        }
+      }
+      return { it, idx, officialRank, codeRank };
+    });
+    decorated.sort((a, b) => a.officialRank - b.officialRank || a.codeRank - b.codeRank || a.idx - b.idx);
+    const sorted = decorated.map((d) =>
+      d.it && typeof d.it === "object" && !Array.isArray(d.it) ? Object.assign({}, d.it) : d.it
+    );
+    cloneObj.stockItems = sorted.slice(0, 30);
+    truncated.stockItems = Math.max(0, origLen - cloneObj.stockItems.length);
+  }
+
+  if (Array.isArray(parsed.themeItems)) {
+    const origLen = parsed.themeItems.length;
+    cloneObj.themeItems = parsed.themeItems
+      .slice(0, 20)
+      .map((it) => (it && typeof it === "object" && !Array.isArray(it) ? Object.assign({}, it) : it));
+    truncated.themeItems = Math.max(0, origLen - cloneObj.themeItems.length);
+  }
+
+  if (Array.isArray(parsed.themeProposals)) {
+    const origLen = parsed.themeProposals.length;
+    cloneObj.themeProposals = parsed.themeProposals
+      .slice(0, 20)
+      .map((it) => (it && typeof it === "object" && !Array.isArray(it) ? Object.assign({}, it) : it));
+    truncated.themeProposals = Math.max(0, origLen - cloneObj.themeProposals.length);
+  }
+
+  if (Array.isArray(parsed.noticeItems)) {
+    const origLen = parsed.noticeItems.length;
+    cloneObj.noticeItems = parsed.noticeItems
+      .slice(0, 10)
+      .map((it) => (it && typeof it === "object" && !Array.isArray(it) ? Object.assign({}, it) : it));
+    truncated.noticeItems = Math.max(0, origLen - cloneObj.noticeItems.length);
+  }
+
+  return {
+    parsed: cloneObj,
+    truncated,
+  };
 }
 
 /**
@@ -1579,7 +1738,8 @@ async function fetchJsonWithBoundedTimeout(reqUrl, options, timeoutMs = 60000, f
     const fetchOpts = Object.assign({}, options || {}, { signal: controller.signal });
     const res = await fetchImpl(reqUrl, fetchOpts);
     if (!res || !res.ok) {
-      throw makeCodedError("webapp_http_error", `HTTP status ${res ? res.status : "unknown"}`);
+      const statusNum = res && Number.isInteger(Number(res.status)) ? Number(res.status) : "unknown";
+      throw makeCodedError("webapp_http_error", `HTTP status ${statusNum}`);
     }
     let rawText = "";
     if (typeof res.text === "function") {
@@ -1595,8 +1755,8 @@ async function fetchJsonWithBoundedTimeout(reqUrl, options, timeoutMs = 60000, f
     }
     try {
       return JSON.parse(rawText);
-    } catch (eJ) {
-      throw makeCodedError("webapp_http_error", `Invalid JSON response: ${eJ.message}`);
+    } catch (_eJ) {
+      throw makeCodedError("webapp_http_error", "Invalid JSON response");
     }
   })();
 
@@ -1607,9 +1767,14 @@ async function fetchJsonWithBoundedTimeout(reqUrl, options, timeoutMs = 60000, f
       throw err;
     }
     const deadlineReached = Boolean(getRemainingMs && getRemainingMs() <= 0);
+    const safeErrName =
+      err && typeof err.name === "string" && /^[A-Za-z]{1,40}$/.test(err.name) ? err.name : "Error";
+    const causeCode = extractSafeNetCauseCode_(err);
+    const causeSuffix = causeCode ? ` (cause.code=${causeCode})` : "";
     throw makeCodedError(
       deadlineReached ? "deadline_exceeded" : "webapp_http_error",
-      `HTTP request failed: ${String((err && err.message) || err)}`
+      `HTTP request failed: ${safeErrName}${causeSuffix}`,
+      causeCode ? { cause: { code: causeCode }, causeCode } : {}
     );
   } finally {
     if (timer) clearTimeout(timer);
@@ -1643,7 +1808,7 @@ async function fetchContext(url, token, days, withFollowup, fetchImpl = fetch, o
       : "context_error";
     throw makeCodedError(
       `webapp_rejected:${errCode}`,
-      `讀取 stage3_context 失敗: ${JSON.stringify(data)}`
+      `讀取 stage3_context 失敗: error=${errCode}`
     );
   }
   return data;
@@ -1668,10 +1833,19 @@ async function postWebapp(url, token, payload, fetchImpl = fetch, opts = {}) {
     const errCode = data && typeof data.error === "string" && /^[a-z0-9_]+$/i.test(data.error)
       ? data.error
       : "unknown";
+    const violationsArr = Array.isArray(data && data.violations) ? data.violations : [];
+    const safeAction =
+      payload && typeof payload.action === "string" && /^[a-z0-9_]+$/i.test(payload.action)
+        ? payload.action
+        : "";
+    const safePart =
+      payload && typeof payload.part === "string" && /^[\u4e00-\u9fa5a-z0-9_]{1,20}$/i.test(payload.part)
+        ? payload.part
+        : "";
     throw makeCodedError(
       `webapp_rejected:${errCode}`,
-      `Web App 回傳失敗 (${payload.action || ""}/${payload.part || ""}): ${JSON.stringify(data)}`,
-      { violations: Array.isArray(data && data.violations) ? data.violations : [] }
+      `Web App 回傳失敗 (${safeAction}/${safePart}): error=${errCode} violations=${violationsArr.length}`,
+      { violations: violationsArr }
     );
   }
   return data;
@@ -1823,6 +1997,78 @@ function setupHardExitTimer(totalBudgetMs, opts = {}) {
   };
 }
 
+/**
+ * s25 §3：發送【通知】至情報頁，遇到 webapp_http_error 時等 5 秒重試 1 次
+ * - webapp_rejected:* 與 deadline_exceeded 不重試
+ * - 緊急模式 (isEmergency) 同樣只重試 1 次，第二次逾時仍為 15 秒
+ * - 等待經可注入的 sleepFn
+ * - 兩次都失敗時只記一行 ERROR 日誌、不拋錯
+ */
+async function sendNoticeSafe(noticeItemsOrOpts, isEmergency = false, opts = {}) {
+  let noticeItems = noticeItemsOrOpts;
+  let emergency = Boolean(isEmergency);
+  let ctxOpts = opts || {};
+  if (
+    noticeItemsOrOpts &&
+    typeof noticeItemsOrOpts === "object" &&
+    !Array.isArray(noticeItemsOrOpts)
+  ) {
+    ctxOpts = noticeItemsOrOpts;
+    noticeItems = ctxOpts.noticeItems || ctxOpts.items || [];
+    emergency = Boolean(ctxOpts.isEmergency);
+  }
+
+  const url = ctxOpts.url || "";
+  const token = ctxOpts.token || "";
+  if (!url || !token || !Array.isArray(noticeItems) || noticeItems.length === 0) return false;
+
+  const today = ctxOpts.today || formatTaipeiDateParts().slash;
+  const session = ctxOpts.session || "早盤";
+  const fetchImpl = ctxOpts.fetchImpl || fetch;
+  const sleepFn =
+    typeof ctxOpts.sleepFn === "function"
+      ? ctxOpts.sleepFn
+      : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const ensureRemainingMs =
+    typeof ctxOpts.ensureRemainingMs === "function"
+      ? ctxOpts.ensureRemainingMs
+      : (cap) => cap || 60000;
+  const getRemainingMs =
+    typeof ctxOpts.getRemainingMs === "function" ? ctxOpts.getRemainingMs : null;
+  const log = typeof ctxOpts.log === "function" ? ctxOpts.log : () => {};
+  const logDebug = typeof ctxOpts.logDebug === "function" ? ctxOpts.logDebug : () => {};
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const timeoutMs = emergency ? 15000 : ensureRemainingMs(60000);
+      await postWebapp(
+        url,
+        token,
+        {
+          action: "intel",
+          part: "通知",
+          date: today,
+          session,
+          items: noticeItems,
+        },
+        fetchImpl,
+        { timeoutMs, getRemainingMs: emergency ? null : getRemainingMs }
+      );
+      return true;
+    } catch (eNotice) {
+      const classified = classifyScheduleError(eNotice);
+      logDebug(formatErrorDebugDetail_(eNotice));
+      if (attempt === 0 && classified.code === "webapp_http_error") {
+        await sleepFn(5000);
+        continue;
+      }
+      log("ERROR", `發送【通知】至情報頁失敗: error_code=${classified.code}`);
+      return false;
+    }
+  }
+  return false;
+}
+
 async function runScheduleWithDeps(mode = MODE, deps = {}) {
   const logDir = ensureLogDir(deps.logDir);
   rotateLogs(logDir);
@@ -1854,34 +2100,26 @@ async function runScheduleWithDeps(mode = MODE, deps = {}) {
   const fetchImpl = deps.fetchImpl || fetch;
   const statePath = deps.statePath || STATE_PATH;
   const lockDir = deps.lockDir || STATE_DIR;
+  const sleepFn =
+    deps.sleepFn ||
+    (deps.waitOpts && deps.waitOpts.sleepFn) ||
+    ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
 
   const logDebug = (rawDetail) => appendDebugLog(mode, rawDetail, logDir, forbiddenSecrets, url, nowFn());
 
-  const sendNoticeSafe = async (noticeItems, isEmergency = false) => {
-    if (!url || !token || !Array.isArray(noticeItems) || noticeItems.length === 0) return false;
-    try {
-      const timeoutMs = isEmergency ? 15000 : ensureRemainingMs(60000);
-      await postWebapp(
-        url,
-        token,
-        {
-          action: "intel",
-          part: "通知",
-          date: today,
-          session,
-          items: noticeItems,
-        },
-        fetchImpl,
-        { timeoutMs }
-      );
-      return true;
-    } catch (eNotice) {
-      const classified = classifyScheduleError(eNotice);
-      logDebug(eNotice.debugDetail || eNotice.message || eNotice);
-      log("ERROR", `發送【通知】至情報頁失敗: error_code=${classified.code}`);
-      return false;
-    }
-  };
+  const sendNotice = (noticeItems, isEmergency = false) =>
+    sendNoticeSafe(noticeItems, isEmergency, {
+      url,
+      token,
+      today,
+      session,
+      fetchImpl,
+      sleepFn,
+      ensureRemainingMs,
+      getRemainingMs,
+      log,
+      logDebug,
+    });
 
   let lock = { acquired: false, release: () => false };
 
@@ -1905,7 +2143,7 @@ async function runScheduleWithDeps(mode = MODE, deps = {}) {
       // G1b：若 .reclaim 已超過 5 分鐘，嘗試送出一則固定文字【通知】（不含路徑以外的內容），通知送出失敗時只記日誌
       if (lock.reclaimStale) {
         const targetReclaimPath = lock.reclaimLockPath || path.join(lockDir, `stock_schedule_${mode}.lock.reclaim`);
-        await sendNoticeSafe(
+        await sendNotice(
           [
             {
               cat: "待查證",
@@ -1994,6 +2232,16 @@ async function runScheduleWithDeps(mode = MODE, deps = {}) {
     // C4：擷取狀態只要不是 complete（包含 partial、missing_or_failed、未完成），摘要都標示「（部分來源）」並寫通知
     const isNonCompleteIngest = ingestState !== "complete";
 
+    const rssRetryNote =
+      sessionStatus &&
+      sessionStatus.sources &&
+      sessionStatus.sources.rss === "blocked" &&
+      sessionStatus.rssStats &&
+      sessionStatus.rssStats.retried &&
+      sessionStatus.rssStats.retryResult === "blocked"
+        ? "（已等待 60 秒重試 1 次仍被限流）"
+        : "";
+
     if (ingestState === "missing_or_failed") {
       usableRawNews = usableRawNews.filter((r) => r && r.date === today);
       const srcSummary = summarizeSourceStatuses(sessionStatus);
@@ -2002,7 +2250,7 @@ async function runScheduleWithDeps(mode = MODE, deps = {}) {
         code: "",
         name: "",
         title: `【通知】消息原始擷取未完成或異常（${today} ${session}）`,
-        summary: `等待後仍未取得完整當日消息原始狀態（error_code=ingest_incomplete, ${srcSummary}）。僅處理已確認為今日之訊息（共 ${usableRawNews.length} 筆），摘要已標示「（部分來源）」，本時段記為 partial 不再重跑。`,
+        summary: `等待後仍未取得完整當日消息原始狀態（error_code=ingest_incomplete, ${srcSummary}）${rssRetryNote}。僅處理已確認為今日之訊息（共 ${usableRawNews.length} 筆），摘要已標示「（部分來源）」，本時段記為 partial 不再重跑。`,
         value: "部分來源",
         url: "",
         src: "系統排程監控",
@@ -2012,7 +2260,7 @@ async function runScheduleWithDeps(mode = MODE, deps = {}) {
       });
 
       if (usableRawNews.length === 0) {
-        await sendNoticeSafe(noticeBatch);
+        await sendNotice(noticeBatch);
         state[slotKey] = {
           status: "partial",
           reason: "ingest_incomplete",
@@ -2032,7 +2280,7 @@ async function runScheduleWithDeps(mode = MODE, deps = {}) {
         code: "",
         name: "",
         title: `【通知】消息原始部分來源異常（${today} ${session}）`,
-        summary: `本次消息擷取有部分來源未完成或受阻（error_code=ingest_incomplete, ${srcSummary}），今日摘要已標註「（部分來源）」，本時段狀態記為 partial。`,
+        summary: `本次消息擷取有部分來源未完成或受阻（error_code=ingest_incomplete, ${srcSummary}）${rssRetryNote}，今日摘要已標註「（部分來源）」，本時段狀態記為 partial。`,
         value: "部分來源",
         url: "",
         src: "系統排程監控",
@@ -2095,13 +2343,20 @@ async function runScheduleWithDeps(mode = MODE, deps = {}) {
         try {
           stdout = execFileSync(agyBin, inv.args, inv.options);
         } catch (eExec) {
+          const safeSignal =
+            eExec && typeof eExec.signal === "string" && /^[A-Z0-9_]{1,20}$/.test(eExec.signal)
+              ? eExec.signal
+              : "none";
+          const safeStatus =
+            eExec && Number.isInteger(eExec.status) ? String(eExec.status) : "none";
+          const execMeta = `signal=${safeSignal} status=${safeStatus}`;
           if (getRemainingMs() <= 0) {
-            throw makeCodedError("deadline_exceeded", `agy exec exceeded deadline: ${eExec.message}`);
+            throw makeCodedError("deadline_exceeded", `agy exec exceeded deadline: ${execMeta}`);
           }
           if (eExec && (eExec.killed || eExec.signal === "SIGTERM" || eExec.code === "ETIMEDOUT")) {
-            throw makeCodedError("agy_timeout", `agy exec timed out: ${eExec.message}`);
+            throw makeCodedError("agy_timeout", `agy exec timed out: ${execMeta}`);
           }
-          throw makeCodedError("agy_output_invalid", `agy exec failed: ${eExec.message}`);
+          throw makeCodedError("agy_output_invalid", `agy exec failed: ${execMeta}`);
         }
       }
     } finally {
@@ -2120,7 +2375,25 @@ async function runScheduleWithDeps(mode = MODE, deps = {}) {
     }
 
     const rawParsed = extractJsonBlock(stdout);
-    const normResult = normalizeAiTitles(rawParsed, safeContext);
+    const capRes = capAiOutputItems_(rawParsed, safeContext);
+    const truncatedArrowParts = [];
+    if (capRes.truncated.stockItems > 0 && Array.isArray(rawParsed.stockItems)) {
+      truncatedArrowParts.push(`stockItems=${rawParsed.stockItems.length}→${capRes.parsed.stockItems.length}`);
+    }
+    if (capRes.truncated.themeItems > 0 && Array.isArray(rawParsed.themeItems)) {
+      truncatedArrowParts.push(`themeItems=${rawParsed.themeItems.length}→${capRes.parsed.themeItems.length}`);
+    }
+    if (capRes.truncated.themeProposals > 0 && Array.isArray(rawParsed.themeProposals)) {
+      truncatedArrowParts.push(`themeProposals=${rawParsed.themeProposals.length}→${capRes.parsed.themeProposals.length}`);
+    }
+    if (capRes.truncated.noticeItems > 0 && Array.isArray(rawParsed.noticeItems)) {
+      truncatedArrowParts.push(`noticeItems=${rawParsed.noticeItems.length}→${capRes.parsed.noticeItems.length}`);
+    }
+    if (truncatedArrowParts.length > 0) {
+      log("INFO", `items_truncated: ${truncatedArrowParts.join(" ")}`);
+    }
+
+    const normResult = normalizeAiTitles(capRes.parsed, safeContext);
     const resolvedTitles = await resolveOverLengthAiTitles(normResult, {
       getRemainingMs,
       logFn: log,
@@ -2134,9 +2407,10 @@ async function runScheduleWithDeps(mode = MODE, deps = {}) {
 
     const validation = validateAiSummaryOutput(parsed, safeContext);
     if (!validation.ok) {
+      const vSum = summarizeViolations(validation.violations);
       throw makeCodedError(
         "agy_output_invalid",
-        `AI 摘要輸出未通過嚴格驗證: ${validation.violations.join("; ")}`,
+        `AI 摘要輸出未通過嚴格驗證: ${vSum.text}`,
         { violations: validation.violations }
       );
     }
@@ -2204,10 +2478,10 @@ async function runScheduleWithDeps(mode = MODE, deps = {}) {
         const remainingSteps = writePlan.slice(i).map((s) => s.label);
         if (completedSteps.length > 0) {
           const classifiedStep = classifyScheduleError(stepErr);
-          logDebug(stepErr.debugDetail || stepErr.message || stepErr);
+          logDebug(formatErrorDebugDetail_(stepErr));
           const vText = classifiedStep.violationSummary ? ` (${classifiedStep.violationSummary.text})` : "";
           const partialMsg = `部分寫入中斷（error_code=${classifiedStep.code}${vText}）：已寫入「${completedSteps.join("、")}」，未寫入「${remainingSteps.join("、")}」。本時段狀態記為 partial，不自動重跑。`;
-          await sendNoticeSafe(
+          await sendNotice(
             [
               {
                 cat: "待查證",
@@ -2261,15 +2535,25 @@ async function runScheduleWithDeps(mode = MODE, deps = {}) {
       "INFO",
       `titles: stripped=${titleStats.stripped} shortenedByAi=${titleStats.shortenedByAi} truncated=${titleStats.truncated}`
     );
+    const totalTruncated =
+      capRes.truncated.stockItems +
+      capRes.truncated.themeItems +
+      capRes.truncated.themeProposals +
+      capRes.truncated.noticeItems;
+    const truncNote =
+      totalTruncated > 0
+        ? `（截斷 ${totalTruncated} 筆：${truncatedArrowParts.join(" ")}）`
+        : "";
     log(
       "INFO",
-      `[${slotKey}] 排程執行完成 (status=${finalStatus})：消息摘要 ${stockItems.length} 筆、題材消息 ${themeItems.length} 筆、題材建議 ${themeProposals.length} 筆、通知 ${allNotices.length} 筆。`
+      `[${slotKey}] 排程執行完成 (status=${finalStatus})：消息摘要 ${stockItems.length} 筆、題材消息 ${themeItems.length} 筆、題材建議 ${themeProposals.length} 筆、通知 ${allNotices.length} 筆${truncNote}。`
     );
     return {
       ok: true,
       status: finalStatus,
       slotKey,
       titleStats,
+      truncated: capRes.truncated,
       written: {
         stock: stockItems.length,
         theme: themeItems.length,
@@ -2286,10 +2570,10 @@ async function runScheduleWithDeps(mode = MODE, deps = {}) {
     }
     const classified = classifyScheduleError(err);
     const vText = classified.violationSummary ? ` (${classified.violationSummary.text})` : "";
-    logDebug(err && (err.debugDetail || err.stack || err.message || err));
+    logDebug(formatErrorDebugDetail_(err));
     log("ERROR", `排程執行異常: error_code=${classified.code}${vText}`);
 
-    await sendNoticeSafe(
+    await sendNotice(
       [
         {
           cat: "待查證",
@@ -2338,6 +2622,7 @@ module.exports = {
   buildIsolatedAgyInvocation,
   scanAgyOutputForSecrets,
   extractJsonBlock,
+  capAiOutputItems_,
   truncateTitleTo24,
   normalizeAiTitles,
   resolveOverLengthAiTitles,
@@ -2350,6 +2635,9 @@ module.exports = {
   maskSensitiveDebugText,
   summarizeViolations,
   classifyScheduleError,
+  extractSafeNetCauseCode_,
+  formatErrorDebugDetail_,
+  sendNoticeSafe,
   rotateLogs,
   waitForIngestCompletion,
   runScheduleWithDeps,

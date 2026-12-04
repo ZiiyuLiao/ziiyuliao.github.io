@@ -146,6 +146,7 @@ function loadBackend(overrides = {}) {
   });
   const triggers = [];
   let triggerSeq = 1;
+  let uuidSeq = 1;
   const menus = [];
 
   const sandbox = {
@@ -201,6 +202,7 @@ function loadBackend(overrides = {}) {
         return `${y}/${pad(m)}/${pad(day)}`;
       },
       sleep: () => {},
+      getUuid: () => `uuid_${uuidSeq++}_${Date.now()}`,
       newBlob: (str) => ({
         getBytes: () => Array.from(Buffer.from(String(str === undefined || str === null ? "" : str), "utf8")),
       }),
