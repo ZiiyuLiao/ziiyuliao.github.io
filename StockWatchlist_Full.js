@@ -9297,13 +9297,20 @@ function alertValidateTwseWebRows_(json, kind, fromKey, toKey) {
     if (!alertIsRealDateKey_(dateKey)) {
       return { ok: false, reason: "invalid_date" };
     }
-    if ((fromKey && dateKey < fromKey) || (toKey && dateKey > toKey)) {
-      return { ok: false, reason: "date_out_of_range" };
-    }
     if (isPunish) {
+      if (toKey && dateKey > toKey) {
+        return { ok: false, reason: "date_out_of_range" };
+      }
       var per = alertSplitPeriod_(row[periodIdx]);
       if (!alertIsRealDateKey_(per.start) || !alertIsRealDateKey_(per.end) || per.start > per.end) {
         return { ok: false, reason: "invalid_disposition_period" };
+      }
+      if (fromKey && dateKey < fromKey && per.end < fromKey) {
+        return { ok: false, reason: "date_out_of_range" };
+      }
+    } else {
+      if ((fromKey && dateKey < fromKey) || (toKey && dateKey > toKey)) {
+        return { ok: false, reason: "date_out_of_range" };
       }
     }
   }

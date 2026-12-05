@@ -6712,3 +6712,171 @@ test("s26c 修正驗證：alertParseTwseWeb_ 恢復 HEAD 原狀、alertIsRealDat
     );
   }
 });
+
+test("s26d 上市處置主要來源：公布日可早於查詢起日（處置迄 >= fromKey 合法走 rwd_range、處置迄 < fromKey 或公布日 > toKey 為 date_out_of_range 走備援、混合華通兩列成功解析、注意仍維持原區間規則）", () => {
+  const s26Fixtures = JSON.parse(
+    fs.readFileSync(path.resolve(__dirname, "fixtures", "s26_twse_rwd_fixtures.json"), "utf8")
+  );
+  const { ctx } = loadBackend();
+  const punishFields = [
+    "編號", "公布日期", "證券代號", "證券名稱", "累計",
+    "處置條件", "處置起迄時間", "處置措施", "處置內容", "備註",
+  ];
+  const noticeFields = ["編號", "證券代號", "證券名稱", "累計次數", "注意交易資訊", "日期", "收盤價", "本益比"];
+
+  // 查詢區間：today = 2026/12/04 -> punish fromKey = 2026/10/25, toKey = 2026/12/04
+  const fromKey = "2026/10/25";
+  const toKey = "2026/12/04";
+
+  // 1. 處置：公布日期早於起日 (115/10/19 = 2026/10/19 < 2026/10/25)，但處置迄 >= fromKey (115/10/20～115/10/27，迄 2026/10/27 >= 2026/10/25) -> 合法！
+  assert.deepEqual(
+    JSON.parse(
+      JSON.stringify(
+        ctx.alertValidateTwseWebRows_(
+          {
+            stat: "OK",
+            fields: punishFields,
+            data: [[1, "115/10/19", "2485", "兆赫", 1, "連續三次", "115/10/20～115/10/27", "第一次處置", "", ""]],
+          },
+          "punish",
+          fromKey,
+          toKey
+        )
+      )
+    ),
+    { ok: true, reason: "" },
+    "公布日 115/10/19 早於起日 2026/10/25，但處置迄 2026/10/27 >= 2026/10/25 應判定為合法"
+  );
+
+  // 2. 處置：公布日期早於起日 (115/10/10)，而且處置迄 < fromKey (115/10/13～115/10/24，迄 2026/10/24 < 2026/10/25) -> date_out_of_range
+  assert.deepEqual(
+    JSON.parse(
+      JSON.stringify(
+        ctx.alertValidateTwseWebRows_(
+          {
+            stat: "OK",
+            fields: punishFields,
+            data: [[1, "115/10/10", "2485", "兆赫", 1, "連續三次", "115/10/13～115/10/24", "第一次處置", "", ""]],
+          },
+          "punish",
+          fromKey,
+          toKey
+        )
+      )
+    ),
+    { ok: false, reason: "date_out_of_range" },
+    "公布日與處置迄皆早於 fromKey 時應判定為 date_out_of_range"
+  );
+
+  // 3. 處置：公布日期 > toKey (115/12/05 > 2026/12/04) -> date_out_of_range
+  assert.deepEqual(
+    JSON.parse(
+      JSON.stringify(
+        ctx.alertValidateTwseWebRows_(
+          {
+            stat: "OK",
+            fields: punishFields,
+            data: [[1, "115/12/05", "2313", "華通", 1, "連續三次", "115/12/08～115/12/14", "第一次處置", "", ""]],
+          },
+          "punish",
+          fromKey,
+          toKey
+        )
+      )
+    ),
+    { ok: false, reason: "date_out_of_range" },
+    "處置公布日期 > toKey 時應判定為 date_out_of_range"
+  );
+
+  // 4. 注意：早於起日的列仍然是 date_out_of_range（確認注意的規則沒有被一起放寬）
+  assert.deepEqual(
+    JSON.parse(
+      JSON.stringify(
+        ctx.alertValidateTwseWebRows_(
+          {
+            stat: "OK",
+            fields: noticeFields,
+            data: [[1, "2313", "華通", "1", "第一款", "115.11.27", "220.00", "36.00"]],
+          },
+          "notice",
+          "2026/11/28",
+          "2026/12/04"
+        )
+      )
+    ),
+    { ok: false, reason: "date_out_of_range" },
+    "注意（notice）早於起日仍必須判定為 date_out_of_range"
+  );
+
+  // 5. 端到端驗證：(a) 處置迄 < fromKey 時走備援；(b) 混合合法舊列 (115/10/19, 115/10/20～115/10/27) 與華通 (115/12/03, 115/12/04～115/12/10) -> 整份走 rwd_range 成功，兩列都解析出來
+  {
+    let punishMode = "too_old";
+    let openApiPunishCalled = 0;
+
+    const { ctx: ctxE2e, sheetMap: smE2e } = loadBackend({
+      fetch: (url) => {
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/notice")) {
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(s26Fixtures.noticeEmpty) };
+        }
+        if (url.includes("www.twse.com.tw/rwd/zh/announcement/punish")) {
+          if (punishMode === "too_old") {
+            return {
+              getResponseCode: () => 200,
+              getContentText: () =>
+                JSON.stringify({
+                  stat: "OK",
+                  fields: punishFields,
+                  data: [[1, "115/10/10", "2485", "兆赫", 1, "連續三次", "115/10/13～115/10/24", "第一次處置", "", ""]],
+                }),
+            };
+          }
+          return {
+            getResponseCode: () => 200,
+            getContentText: () =>
+              JSON.stringify({
+                stat: "OK",
+                fields: punishFields,
+                data: [
+                  [1, "115/10/19", "2485", "兆赫", 1, "連續三次", "115/10/20～115/10/27", "第一次處置", "", ""],
+                  [2, "115/12/03", "2313", "華通", 1, "連續三次", "115/12/04～115/12/10", "第一次處置", "", ""],
+                ],
+              }),
+          };
+        }
+        if (url.includes("openapi.twse.com.tw/v1/announcement/punish")) {
+          openApiPunishCalled++;
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => "[]" };
+      },
+    });
+
+    // (5a) 處置公布日與處置迄皆 < fromKey -> 走備援 OpenAPI
+    const resTooOld = ctxE2e.collectAttentionDisposition(new Date("2026-12-04T19:05:00+08:00"));
+    assert.equal(resTooOld.ok, true);
+    assert.equal(openApiPunishCalled, 1, "處置公布日與處置迄皆早於起日（2026/10/25）時應走備援 OpenAPI");
+    assert.equal(resTooOld.added, 0);
+
+    // (5b) 混合合法舊列 (115/10/19, 115/10/20～115/10/27) + 華通 (115/12/03, 115/12/04～115/12/10) -> 走 rwd_range 成功，兩列都解析並寫入
+    punishMode = "overlap_and_huatong";
+    openApiPunishCalled = 0;
+    const resOverlap = ctxE2e.collectAttentionDisposition(new Date("2026-12-04T19:10:00+08:00"));
+    assert.equal(resOverlap.ok, true);
+    assert.equal(openApiPunishCalled, 0, "合法重疊舊列 + 華通應直接走 rwd_range 成功，不走備援");
+    assert.equal(resOverlap.added, 2, "兩列處置都應成功解析並寫入");
+    assert.ok(
+      Array.from(resOverlap.report).some((line) => line.includes("上市處置：2 筆") && line.includes("來源=rwd_range")),
+      "回報字串應顯示上市處置 2 筆且來源=rwd_range"
+    );
+
+    const logRows = ctxE2e.alertReadLogRows_(ctxE2e.SpreadsheetApp.getActiveSpreadsheet());
+    assert.equal(logRows.length, 2);
+    assert.deepEqual(
+      logRows.map((r) => ({ code: r.code, date: r.date, start: r.start, end: r.end })),
+      [
+        { code: "2485", date: "2026/10/19", start: "2026/10/20", end: "2026/10/27" },
+        { code: "2313", date: "2026/12/03", start: "2026/12/04", end: "2026/12/10" },
+      ]
+    );
+  }
+});
