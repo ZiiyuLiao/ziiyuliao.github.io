@@ -1,8 +1,8 @@
 // ==========================================
 // 全域設定區
 // ==========================================
-var APP_VERSION = "2026.12.03-6";
-var APP_FRONTEND_HASH = "ea325ffda637c5e9";
+var APP_VERSION = "2026.12.05-2";
+var APP_FRONTEND_HASH = "8d757fde58c0e223";
 
 var CONFIG = {
   LIST_SHEET_NAME: "list",          // 自選股清單分頁名稱
@@ -6202,6 +6202,30 @@ function buildMobileAppHtml(data, standalone) {
     .d-intel-list { margin-top: 5px; border-top: 1px dashed #2e384d; padding-top: 4px; }
     .d-intel-item { font-size: 11px; color: #cbd5e1; padding: 2px 0; line-height: 1.4; }
     .d-intel-item a { color: #60a5fa; text-decoration: none; }
+    .d-diag-row {
+      margin-top: 4px; padding-top: 4px; border-top: 1px dashed rgba(148,163,184,0.16);
+      font-size: 11px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+    }
+    .d-nextday-main { white-space: normal; min-width: 0; }
+    .diag-detail-btn {
+      background: rgba(59,130,246,0.12); border: 1px solid rgba(96,165,250,0.4);
+      border-radius: 6px; color: #60a5fa; font-size: 11px; font-weight: 600;
+      cursor: pointer; padding: 1px 6px; line-height: 1.35; white-space: nowrap;
+    }
+    .dd-body { font-size: 12.5px; color: #cbd5e1; line-height: 1.55; }
+    .dd-body > div { padding: 3px 0; border-bottom: 1px solid rgba(148,163,184,0.12); }
+    .dd-body > div:last-child { border-bottom: none; }
+    .dd-sec-head { margin-top: 4px; color: #f1f5f9; font-weight: 700; }
+
+    /* ★ s27：我的持股卡片字體放大 1px（只限 #stock-list，不改股名 16px、損益金額 16px、損益率徽章 13px） ★ */
+    #stock-list .d-stock-code { font-size: 12px; }
+    #stock-list .rk-chip { font-size: 11px; }
+    #stock-list .d-intel-badge { font-size: 11px; }
+    #stock-list .d-row-sub, #stock-list .d-sub-rt { font-size: 12px; }
+    #stock-list .d-dot { font-size: 10px; }
+    #stock-list .d-row-today { font-size: 12px; }
+    #stock-list .d-diag-row, #stock-list .d-diag-row .diag-detail-btn { font-size: 12px; }
+    #stock-list .d-intel-list, #stock-list .d-intel-item { font-size: 12px; }
 
     /* ★ 彈窗共用樣式 (價格警示設定視窗等) ★ */
     .modal-box { background: #0f121a; border: 1px solid #2e384d; border-radius: 12px; }
@@ -6363,6 +6387,11 @@ function buildMobileAppHtml(data, standalone) {
     body.theme-paper .rk-detail { background: #f6efdc; color: #3b2f17; }
     body.theme-paper .rk-detail summary { color: #2f5d8a; }
     body.theme-paper .app-version, body.theme-paper .watch-no-diag { color: #75684a !important; }
+    body.theme-paper .d-diag-row { border-top-color: #e6dabd; }
+    body.theme-paper .diag-detail-btn { background: rgba(47,93,138,0.08); border-color: rgba(47,93,138,0.35); color: #2f5d8a; }
+    body.theme-paper .dd-body { color: #3a3328; }
+    body.theme-paper .dd-body > div { border-bottom-color: #e6dabd; }
+    body.theme-paper .dd-sec-head { color: #2b2418; }
     body.theme-paper .version-update-banner {
       background: rgba(47, 93, 138, 0.12); border-color: rgba(47, 93, 138, 0.4); color: #2f5d8a;
     }
@@ -6530,6 +6559,17 @@ function buildMobileAppHtml(data, standalone) {
     <div id="news-list"></div>
   </div>
 
+  <!-- 體檢與明日關鍵價細項彈出視窗 -->
+  <div id="diag-detail-box" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:50;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;" onclick="closeDiagDetail()">
+    <div class="modal-box" style="max-width:340px;margin:70px auto 24px;padding:14px;" onclick="event.stopPropagation()">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <b id="dd-title" style="font-size:14px"></b>
+        <span class="modal-close" style="cursor:pointer" onclick="closeDiagDetail()">✕</span>
+      </div>
+      <div id="dd-body" class="dd-body"></div>
+    </div>
+  </div>
+
   <script>
     var currentData = ${dataJson};
     var PAGE_APP_VERSION = ${appVersionJson};
@@ -6563,47 +6603,40 @@ function buildMobileAppHtml(data, standalone) {
         .replace(/'/g, "&#39;");
     }
 
-    /* ★ 狀態持久化：記住公司展開收合狀態与體檢細項展開狀態 ★ */
+    /* ★ 狀態持久化：記住公司展開收合狀態；清理舊版 APP_EXPANDED_DIAG ★ */
     var expandedCompanyKeys = {};
     try {
       var savedExp = localStorage.getItem("APP_EXPANDED_COMPANIES");
       if (savedExp) expandedCompanyKeys = JSON.parse(savedExp);
     } catch (e) {}
+    try {
+      localStorage.removeItem("APP_EXPANDED_DIAG");
+    } catch (e) {}
 
     function lsGet(k, def) { try { var v = localStorage.getItem(k); return v === null ? def : v; } catch (e) { return def; } }
     function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
 
-    var expandedDiagKeys = {};
-    function loadExpandedDiagKeys_() {
-      var out = {};
-      try {
-        var raw = localStorage.getItem("APP_EXPANDED_DIAG");
-        if (raw) {
-          var parsed = JSON.parse(raw);
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            Object.keys(parsed).forEach(function(k) {
-              if (parsed[k] === true) out[k] = true;
-            });
-          }
-        }
-      } catch (e) {}
-      return out;
+    var diagDetailsList_ = [];
+    var diagDetailsMap_ = {};
+    var diagKeyToIdx_ = {};
+    function showDiagDetail(keyOrIdx) {
+      var item = (typeof keyOrIdx === "number" && diagDetailsList_[keyOrIdx])
+        ? diagDetailsList_[keyOrIdx]
+        : diagDetailsMap_[String(keyOrIdx)];
+      if (!item) return;
+      var tEl = document.getElementById("dd-title");
+      var bEl = document.getElementById("dd-body");
+      var boxEl = document.getElementById("diag-detail-box");
+      if (tEl) tEl.textContent = item.title || "";
+      if (bEl) bEl.innerHTML = item.html || "";
+      if (boxEl) {
+        boxEl.style.display = "block";
+        boxEl.scrollTop = 0;
+      }
     }
-    function saveExpandedDiagKeys_() {
-      try {
-        localStorage.setItem("APP_EXPANDED_DIAG", JSON.stringify(expandedDiagKeys));
-      } catch (e) {}
-    }
-    expandedDiagKeys = loadExpandedDiagKeys_();
-
-    function toggleDiagDetail(diagKey) {
-      if (!diagKey) return;
-      var k = String(diagKey);
-      if (expandedDiagKeys[k]) delete expandedDiagKeys[k];
-      else expandedDiagKeys[k] = true;
-      saveExpandedDiagKeys_();
-      if (currentTab === "watch") renderWatchlist(currentData);
-      else renderStocks(currentData);
+    function closeDiagDetail() {
+      var boxEl = document.getElementById("diag-detail-box");
+      if (boxEl) boxEl.style.display = "none";
     }
 
     /* ★ 風格切換：深色 (預設) / 暖調紙感，存在這台裝置的瀏覽器裡，不影響試算表 ★ */
@@ -7246,7 +7279,11 @@ function buildMobileAppHtml(data, standalone) {
         var diagMap = (data && data.diagnosis && data.diagnosis.holdings) || {};
         var dg = diagMap[s.code] || null;
         var diagKey = "hold_" + (s.pocket || (data && data.pocket) || "1") + "_" + s.code;
-        var diagHtml = buildHoldingDiagHtml_(dg, diagKey);
+        var diagHtml = buildHoldingDiagHtml_(dg, diagKey, {
+          name: s.name || s.code,
+          code: s.code,
+          pocketLabel: (data && data.pocket === "combined" && s.pocketLabel) ? s.pocketLabel : ""
+        });
         sHtml += '<div class="dense-stock-card">' +
           '<div class="d-row-main">' +
             '<div class="d-info-left">' +
@@ -7286,12 +7323,14 @@ function buildMobileAppHtml(data, standalone) {
       renderRisk_(data);
     }
 
-    /* ★ 階段 2 & 2-7 & 階段 U (U1~U3)：持股卡體檢摘要、明日關鍵價與觀察清單頁籤渲染 ★ */
-    function buildHoldingDiagHtml_(dg, scopeKey) {
+    /* ★ 階段 2 & 2-7 & 階段 U (U1~U3) & s27：持股卡體檢摘要、明日關鍵價彈窗與觀察清單頁籤渲染 ★ */
+    function buildHoldingDiagHtml_(dg, scopeKey, meta) {
       if (!dg) return "";
       var dKey = String(scopeKey || ("dg_" + (dg.scopeType || "hold") + "_" + (dg.code || "")));
-      var isExp = Boolean(expandedDiagKeys && expandedDiagKeys[dKey]);
-      var keyArg = esc(JSON.stringify(dKey));
+      var mName = (meta && meta.name) || dg.name || dg.code || "";
+      var mCode = (meta && meta.code) || dg.code || "";
+      var mPocket = (meta && meta.pocketLabel) || "";
+      var modalTitle = (mName || mCode) + (mCode ? ("（" + mCode + "）") : "") + (mPocket ? ("・" + mPocket) : "");
 
       var badges = [];
       // U1：立（正向）用 🔴 紅、破（負向）用 🟢 綠；文字色維持紅立綠破
@@ -7304,7 +7343,7 @@ function buildMobileAppHtml(data, standalone) {
       if (!badges.length) {
         badges.push('<span class="chip">⚪ 無立破訊號</span>');
       }
-      // U3：「★ 強於大盤」精簡標籤與立破燈號同一排；RS 5日/20日數字移到 U2 摺疊區
+      // U3：「★ 強於大盤」精簡標籤與立破燈號同一排；RS 5日/20日數字移到細項彈窗
       if (dg.rsText && dg.rsText.indexOf("★") !== -1) {
         badges.push('<span class="chip text-up" style="color:#ef4444;border-color:rgba(239,68,68,0.4)">★ 強於大盤</span>');
       }
@@ -7357,12 +7396,7 @@ function buildMobileAppHtml(data, standalone) {
         badges.push('<span class="d-sub-item" style="color:#f59e0b">⚠️ 資料未更新</span>');
       }
 
-      badges.push(
-        '<button type="button" class="diag-toggle-btn" aria-expanded="' + (isExp ? "true" : "false") + '" onclick="toggleDiagDetail(' + keyArg + ')" style="background:none;border:none;color:#60a5fa;font-size:11px;cursor:pointer;padding:0 2px">' +
-        (isExp ? "▾ 收合細項" : "▸ 展開細項") + '</button>'
-      );
-
-      // U2 & U3 & 2-7：成立原因、RS 5日/20日完整數字、有效背離參考細項、明日關鍵價細項皆放進同一個摺疊區
+      // s27：成立原因、RS 5日/20日完整數字、有效背離參考細項、明日關鍵價細項皆放進彈出視窗
       var rsDetailTxt = (dg.rsText && dg.rsText !== "-") ? dg.rsText : "不可用";
       var detailLines = [];
       detailLines.push('<div>📌 成立原因：' + esc(dg.signalReasons || "無特殊訊號") + '</div>');
@@ -7371,7 +7405,7 @@ function buildMobileAppHtml(data, standalone) {
         divDetailLines.forEach(function(dl) { detailLines.push(dl); });
       }
       if (nd) {
-        detailLines.push('<div style="margin-top:3px;color:#cbd5e1;font-weight:600">🎯 明日關鍵價（' + esc(nd.conditionNote || "條件價格，假設明日收盤之觸發條件，非預測") + '）</div>');
+        detailLines.push('<div class="dd-sec-head">🎯 明日關鍵價（' + esc(nd.conditionNote || "條件價格，假設明日收盤之觸發條件，非預測") + '）</div>');
         if (nd.nearestExit && nd.nearestExit.text) {
           detailLines.push('<div>・最近出場價：' + esc(nd.nearestExit.text) + '</div>');
         }
@@ -7390,11 +7424,23 @@ function buildMobileAppHtml(data, standalone) {
         if (nd.atrRange && nd.atrRange.text) detailLines.push('<div>・震盪區間：' + esc(nd.atrRange.text) + '</div>');
       }
 
-      var detailBox = '<div class="d-diag-detail" data-diag-key="' + esc(dKey) + '" style="display:' + (isExp ? "block" : "none") + ';font-size:10px;color:#94a3b8;margin-top:4px;padding:6px 8px;background:rgba(15,23,42,0.45);border-radius:6px;line-height:1.5">' +
-        detailLines.join("") + '</div>';
+      var entryObj = { key: dKey, title: modalTitle, html: detailLines.join("") };
+      var diagIdx;
+      if (Object.prototype.hasOwnProperty.call(diagKeyToIdx_, dKey)) {
+        diagIdx = diagKeyToIdx_[dKey];
+        diagDetailsList_[diagIdx] = entryObj;
+      } else {
+        diagIdx = diagDetailsList_.length;
+        diagKeyToIdx_[dKey] = diagIdx;
+        diagDetailsList_.push(entryObj);
+      }
+      diagDetailsMap_[dKey] = entryObj;
 
-      return '<div class="d-diag-row" style="margin-top:4px;padding-top:4px;border-top:1px dashed rgba(148,163,184,0.16);font-size:11px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">' +
-        badges.join("") + '</div>' + detailBox;
+      badges.push(
+        '<button type="button" class="diag-detail-btn" data-diag-key="' + esc(dKey) + '" onclick="showDiagDetail(' + diagIdx + ')">細項</button>'
+      );
+
+      return '<div class="d-diag-row">' + badges.join("") + '</div>';
     }
 
     function renderWatchlist(data) {
@@ -7442,7 +7488,10 @@ function buildMobileAppHtml(data, standalone) {
         } else {
           entryDiffHtml = '<span class="d-sub-group"><span class="d-dot">•</span><span class="d-sub-item">距預計進場價 <b>不可用</b></span></span>';
         }
-        var diagSummary = buildHoldingDiagHtml_(dg, "watch_" + w.code);
+        var diagSummary = buildHoldingDiagHtml_(dg, "watch_" + w.code, {
+          name: w.name || w.code,
+          code: w.code
+        });
         var extraMeta = [];
         if (dg && dg.maAlignment) extraMeta.push("均線 " + dg.maAlignment);
         if (dg && dg.pvPatterns && dg.pvPatterns !== "-") extraMeta.push("型態 " + dg.pvPatterns);
@@ -7478,11 +7527,42 @@ function buildMobileAppHtml(data, standalone) {
       var a = data && data.alerts;
       return (a && a.items && a.items[String(code)]) || null;
     }
+    function shortAlertMd_(dStr) {
+      var s = String(dStr || "").trim();
+      var m = s.match(/^(?:\\d{4}[\\/\\-])?(\\d{2})[\\/\\-](\\d{2})$/);
+      return m ? (m[1] + "/" + m[2]) : "";
+    }
     function riskChip_(data, code) {
       var r = riskInfo_(data, code);
       if (!r) return "";
       var icon = r.level === "disposed" ? "⛔ " : (r.level === "high" ? "⚠️ " : "");
-      return '<span class="rk-chip rk-c-' + esc(r.level) + '">' + icon + esc(r.label) + '</span>';
+      var labelTxt = r.label || "";
+      if (r.level === "high") {
+        var minNeed = null;
+        var p = r.tl && r.tl.p;
+        if (p) {
+          ["c1", "c5", "w10", "w30"].forEach(function(k) {
+            var v = p[k];
+            if (!v || !(Number(v[0]) > 0) || !(Number(v[1]) > 0)) return;
+            var need = Number(v[1]) - Number(v[0]);
+            if (minNeed === null || need < minNeed) minNeed = need;
+          });
+        }
+        if (minNeed !== null) {
+          labelTxt = minNeed >= 1 ? ("高風險・再" + minNeed + "天") : "已達處置門檻";
+        } else {
+          labelTxt = r.label || "高風險";
+        }
+      } else if (r.level === "disposed") {
+        if (r.label === "即將處置") {
+          var stMd = shortAlertMd_(r.start);
+          labelTxt = "即將處置" + (stMd ? (" " + stMd + "起") : "");
+        } else if (r.label === "處置中") {
+          var edMd = shortAlertMd_(r.end);
+          labelTxt = "處置中" + (edMd ? (" 至" + edMd) : "");
+        }
+      }
+      return '<span class="rk-chip rk-c-' + esc(r.level) + '">' + icon + esc(labelTxt) + '</span>';
     }
     var riskOpen_ = false;   /* 預設摺疊；使用者展開後，自動更新重繪時維持展開 */
     function toggleRisk_() {

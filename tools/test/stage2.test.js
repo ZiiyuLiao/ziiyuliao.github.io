@@ -1180,6 +1180,10 @@ test("階段 U (U1~U5)：紅立綠破與警示燈號、U2/U3 摺疊細項與 loc
           if (throwOnSet) throw new Error("Simulated localStorage QuotaExceededError");
           store[k] = String(v);
         },
+        removeItem: (k) => {
+          if (throwOnSet) throw new Error("Simulated localStorage removeItem error");
+          delete store[k];
+        },
       },
       window: { innerHeight: 800, addEventListener: () => {} },
       document: {
@@ -1317,18 +1321,20 @@ test("階段 U (U1~U5)：紅立綠破與警示燈號、U2/U3 摺疊細項與 loc
   assert.ok(!mainRowMatch[1].includes("5日 +4.2"), "U3：RS 5日/20日完整數字不得出現在主要列");
   assert.ok(mainRowMatch[1].includes("明日 出場 ≤ 1005／入場 ≥ 1060（量 ≥ 35000 張）"), "2-7：主要列應顯示明日出場/入場與量門檻");
 
-  // U2：預設摺疊 (aria-expanded="false", display:none)，點擊展開後持久化且不污染觀察清單同代號卡片
-  assert.ok(holdHtml.includes('aria-expanded="false"'));
-  assert.ok(holdHtml.includes('display:none'));
-  assert.ok(holdHtml.includes("5日 +4.2 / 20日 +8.5 ★ 強於大盤"), "U3：RS 完整數字應在摺疊區內");
-  assert.ok(holdHtml.includes("立線：收盤 &gt; MA20") || holdHtml.includes("立線：收盤 > MA20"), "U2：成立原因應在摺疊區內");
+  // U2 & s27：卡片內不再輸出 .d-diag-detail，改由「細項」按鈕彈出 #diag-detail-box 視窗
+  assert.ok(!holdHtml.includes("d-diag-detail"), "s27：卡片內不再輸出 .d-diag-detail");
+  assert.ok(holdHtml.includes('class="diag-detail-btn"') && holdHtml.includes(">細項</button>"), "s27：應顯示「細項」按鈕");
+  assert.ok(!holdHtml.includes("5日 +4.2 / 20日 +8.5 ★ 強於大盤"), "U3 & s27：RS 完整數字不直接顯示於卡片列，應在細項彈窗內");
 
-  sb.toggleDiagDetail("hold_1_2330");
-  const holdHtmlExpanded = getEl("stock-list").innerHTML;
-  assert.ok(holdHtmlExpanded.includes('aria-expanded="true"'), "點擊後持股卡片應展開");
-  assert.ok(holdHtmlExpanded.includes('display:block'), "點擊後摺疊區應為 display:block");
-  assert.ok(watchHtml.includes('aria-expanded="false"'), "觀察清單同代號卡片不應被污染展開");
-  assert.ok(store.APP_EXPANDED_DIAG.includes("hold_1_2330"), "展開狀態應寫入 localStorage");
+  sb.showDiagDetail("hold_1_2330");
+  assert.equal(getEl("diag-detail-box").style.display, "block", "點擊細項後 #diag-detail-box 應顯示為 block");
+  assert.equal(getEl("dd-title").textContent, "台積電（2330）", "彈窗標題應顯示 名稱（代號）");
+  const ddBodyHtml = getEl("dd-body").innerHTML;
+  assert.ok(ddBodyHtml.includes("5日 +4.2 / 20日 +8.5 ★ 強於大盤"), "U3 & s27：RS 完整數字應在細項彈窗內");
+  assert.ok(ddBodyHtml.includes("立線：收盤 &gt; MA20") || ddBodyHtml.includes("立線：收盤 > MA20"), "U2 & s27：成立原因應在細項彈窗內");
+  assert.ok(ddBodyHtml.includes("・最近出場價：") && ddBodyHtml.includes("・最近入場價："), "2-7 & s27：明日關鍵價細項應在彈窗內");
+  sb.closeDiagDetail();
+  assert.equal(getEl("diag-detail-box").style.display, "none", "點擊遮罩或關閉按鈕後彈窗應隱藏");
 
   // 觀察清單預計進場價差距顯示：收盤 1050 vs 預計進場價 1000 => +50.00 (+5.00%)
   assert.ok(watchHtml.includes("距預計進場價") && watchHtml.includes("+50.00 (+5.00%)"));
@@ -1372,19 +1378,21 @@ test("階段 U (U1~U5)：紅立綠破與警示燈號、U2/U3 摺疊細項與 loc
   );
   assert.ok(getEl("perf-trade-review").innerHTML.includes("尚無非當沖已平倉交易紀錄"));
 
-  // 3. U5 & U2：測試舊版頁籤索引恢復、損壞值回退與 localStorage 拋錯時不崩潰
-  const { sb: sbLegacy } = makeSandbox({ APP_ACTIVE_TAB: "4", APP_EXPANDED_DIAG: "{corrupted_json" });
+  // 3. U5 & s27：測試舊版頁籤索引恢復、損壞值回退、移除舊版 APP_EXPANDED_DIAG 與 localStorage 拋錯時不崩潰
+  const { sb: sbLegacy, store: storeLegacy } = makeSandbox({ APP_ACTIVE_TAB: "4", APP_EXPANDED_DIAG: '{"hold_1_2330":true}' });
   assert.equal(sbLegacy.currentTab, "intel", "舊版索引 '4' 應正確對應至 'intel'");
+  assert.equal(storeLegacy.APP_EXPANDED_DIAG, undefined, "s27：進入頁面時應自動移除舊版 APP_EXPANDED_DIAG");
 
   const { sb: sbCorrupt } = makeSandbox({ APP_ACTIVE_TAB: "non_existent_tab" });
   assert.equal(sbCorrupt.currentTab, "holdings", "損壞頁籤值應安全回退至 'holdings'");
 
-  const { sb: sbThrow } = makeSandbox({}, true, true);
+  const { sb: sbThrow, getEl: getElThrow } = makeSandbox({}, true, true);
   assert.equal(sbThrow.currentTab, "holdings", "localStorage 拋錯時應安全回退至預設頁籤");
   sbThrow.switchTab("watch");
   assert.equal(sbThrow.currentTab, "watch", "localStorage 寫入拋錯時記憶體切換仍正常運作");
-  sbThrow.toggleDiagDetail("hold_1_2330");
-  assert.equal(sbThrow.expandedDiagKeys["hold_1_2330"], true);
+  sbThrow.buildHoldingDiagHtml_({ code: "2330", name: "台積電", standStatus: "立1(觀察)", signalReasons: "測試" }, "hold_1_2330");
+  sbThrow.showDiagDetail("hold_1_2330");
+  assert.equal(getElThrow("diag-detail-box").style.display, "block");
 });
 
 test("s12b F-DIAG 第 2 輪修正 (D-a, D-b, 1~8)：大盤不補值、嚴格時間證明、全失敗重跑與分類、Telegram 逐筆過濾、重試鎖與 ID 精確清理、RS 日期對齊手算、fresh/stale/noData 分計、13:49/13:50 與手算 MA20/KD、summaryText 立勢量門檻", () => {
@@ -4201,17 +4209,19 @@ test("s22 有效背離顯示規則、技術體檢第 46 欄與 API、持股/觀�
     const idxRef = htmlActive.indexOf("參考｜底背離 KD+OSC 雙重");
     const idxDef = htmlActive.indexOf("防守 <b>145.50");
     assert.ok(idxRs < idxRef && idxRef < idxDef, "灰色參考標籤必須在『★ 強於大盤』之後、防守價之前");
+    feSandbox.showDiagDetail("hold_2330");
+    const detailHtmlActive = domEls["dd-body"].innerHTML;
     assert.ok(
-      htmlActive.includes("📐 背離（參考）：底背離 KD+OSC 雙重｜波段低 11/28 145.50｜確認後第 2 日｜距波段點 1.20 ATR"),
-      "U2 摺疊區應包含完整格式化背離行"
+      detailHtmlActive.includes("📐 背離（參考）：底背離 KD+OSC 雙重｜波段低 11/28 145.50｜確認後第 2 日｜距波段點 1.20 ATR"),
+      "細項彈窗應包含完整格式化背離行"
     );
     assert.equal(
-      (htmlActive.match(/回測期間看不出穩定預測力，不列入立破分級/g) || []).length,
+      (detailHtmlActive.match(/回測期間看不出穩定預測力，不列入立破分級/g) || []).length,
       1,
-      "摺疊區無論有幾項有效背離，註記只加一次"
+      "細項彈窗無論有幾項有效背離，註記只加一次"
     );
-    assert.ok(!htmlActive.includes("<img src=x"), "惡意 HTML 字串必須被跳脫");
-    assert.ok(htmlActive.includes("&lt;img src=x onerror=alert(1)&gt;"));
+    assert.ok(!detailHtmlActive.includes("<img src=x"), "惡意 HTML 字串必須被跳脫");
+    assert.ok(detailHtmlActive.includes("&lt;img src=x onerror=alert(1)&gt;"));
 
     // (8b) 資料未更新時不出現參考標籤
     const dgStale = Object.assign({}, dgActive, { barSource: "資料未更新" });
@@ -4750,4 +4760,222 @@ test("s23 持股卡與觀察清單卡第二行 .d-row-sub 手機版可換行與�
     2,
     "觀察清單卡的距預計進場價、加入日 2 個項目皆須與前面的 • 包在 .d-sub-group 中"
   );
+});
+
+test("s27：持股卡字體放大 1px（僅限 #stock-list）、體檢與明日關鍵價細項改為彈出視窗、riskChip_ 顯示還差幾天與處置起迄", () => {
+  const { ctx } = loadBackend();
+  const fullHtml = ctx.buildMobileAppHtml(null, true);
+
+  // 1. 驗證 CSS 字體規則：#stock-list 前綴 +1px，且股名(16px)、損益金額(16px)、損益率徽章(13px)不變
+  assert.ok(fullHtml.includes(".d-stock-name { font-size: 16px;"));
+  assert.ok(fullHtml.includes(".d-pnl-amount { font-size: 16px;"));
+  assert.ok(fullHtml.includes(".d-pnl-badge {\n      font-size: 13px;"));
+  assert.ok(fullHtml.includes("#stock-list .d-stock-code { font-size: 12px; }"));
+  assert.ok(fullHtml.includes("#stock-list .rk-chip { font-size: 11px; }"));
+  assert.ok(fullHtml.includes("#stock-list .d-intel-badge { font-size: 11px; }"));
+  assert.ok(fullHtml.includes("#stock-list .d-row-sub, #stock-list .d-sub-rt { font-size: 12px; }"));
+  assert.ok(fullHtml.includes("#stock-list .d-dot { font-size: 10px; }"));
+  assert.ok(fullHtml.includes("#stock-list .d-row-today { font-size: 12px; }"));
+  assert.ok(fullHtml.includes("#stock-list .d-diag-row, #stock-list .d-diag-row .diag-detail-btn { font-size: 12px; }"));
+  assert.ok(fullHtml.includes("#stock-list .d-intel-list, #stock-list .d-intel-item { font-size: 12px; }"));
+  assert.ok(!fullHtml.includes("#watch-list .d-row-sub"), "觀察清單不應被 +1px 規則覆寫");
+
+  // s27b：驗證 #diag-detail-box 遮罩可垂直捲動與 .modal-box 下邊距，且 #treemap-detail-box 不變
+  const diagBoxMatch = fullHtml.match(/<div id="diag-detail-box" style="([^"]+)" onclick="closeDiagDetail\(\)">\s*<div class="modal-box" style="([^"]+)" onclick="event\.stopPropagation\(\)">/);
+  assert.ok(diagBoxMatch, "應有 #diag-detail-box 及其內部 .modal-box");
+  assert.ok(diagBoxMatch[1].includes("overflow-y:auto"), "s27b：#diag-detail-box 遮罩 style 必須含 overflow-y:auto");
+  assert.ok(diagBoxMatch[1].includes("overscroll-behavior:contain"), "s27b：#diag-detail-box 遮罩 style 必須含 overscroll-behavior:contain");
+  assert.ok(diagBoxMatch[1].includes("-webkit-overflow-scrolling:touch"), "s27b：#diag-detail-box 遮罩 style 必須含 -webkit-overflow-scrolling:touch");
+  assert.ok(diagBoxMatch[2].includes("margin:70px auto 24px"), "s27b：.modal-box 下邊距應為 margin:70px auto 24px");
+  assert.ok(
+    fullHtml.includes('<div id="treemap-detail-box" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:50;" onclick="closeTreemapDetail()">'),
+    "s27b：#treemap-detail-box 維持不改"
+  );
+
+  // 2. 載入前端 inline script 驗證彈出視窗與 riskChip_
+  const scriptMatch = fullHtml.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch);
+  const elements = {};
+  const getEl = (id) => {
+    if (!elements[id]) {
+      elements[id] = {
+        innerHTML: "",
+        innerText: "",
+        textContent: "",
+        style: {},
+        offsetParent: null,
+        getBoundingClientRect: () => ({ top: 0 }),
+        classList: { toggle: () => {} },
+        querySelectorAll: () => [],
+      };
+    }
+    return elements[id];
+  };
+  const sb = {
+    console,
+    Date,
+    Math,
+    JSON,
+    String,
+    Number,
+    Boolean,
+    Array,
+    Object,
+    RegExp,
+    Error,
+    parseInt,
+    parseFloat,
+    isNaN,
+    isFinite,
+    encodeURIComponent,
+    decodeURIComponent,
+    setTimeout: () => {},
+    clearTimeout: () => {},
+    setInterval: () => {},
+    clearInterval: () => {},
+    location: { hash: "", pathname: "/realstock.html", search: "" },
+    history: { replaceState: () => {} },
+    window: { innerHeight: 800, addEventListener: () => {} },
+    document: {
+      visibilityState: "hidden",
+      body: { classList: { toggle: () => {} } },
+      addEventListener: () => {},
+      getElementById: getEl,
+      querySelector: () => ({ innerText: "", textContent: "", style: {}, querySelectorAll: () => [] }),
+      querySelectorAll: () => [],
+      createDocumentFragment: () => ({ appendChild: () => {} }),
+      createElement: () => ({ style: {}, appendChild: () => {} }),
+    },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  };
+  sb.window.document = sb.document;
+  vm.createContext(sb);
+  vm.runInContext(scriptMatch[1], sb);
+
+  // 驗證舊函式與狀態已移除
+  assert.equal(typeof sb.toggleDiagDetail, "undefined", "toggleDiagDetail 應已移除");
+  assert.equal(typeof sb.loadExpandedDiagKeys_, "undefined", "loadExpandedDiagKeys_ 應已移除");
+  assert.equal(typeof sb.saveExpandedDiagKeys_, "undefined", "saveExpandedDiagKeys_ 應已移除");
+
+  // 驗證 riskChip_ 各狀態
+  const alertData = {
+    alerts: {
+      asOf: "2026/12/03",
+      summary: { disposed: 4, high: 4, watch: 1 },
+      items: {
+        "2330": { level: "watch", label: "近期被注意" },
+        "3017": {
+          level: "high",
+          label: "高風險",
+          // c5 目前計數為 0，不應計入 (5-0=5)；c1 為 2/3 -> 差 1 天；w10 為 4/6 -> 差 2 天 => 取最小 1 天
+          tl: { p: { c1: [2, 3], c5: [0, 5], w10: [4, 6], w30: [5, 12] } },
+        },
+        "3018": {
+          level: "high",
+          label: "高風險",
+          // w10 已達 6/6 -> 差 0 天 => 已達處置門檻
+          tl: { p: { c1: [1, 3], c5: [0, 5], w10: [6, 6], w30: [6, 12] } },
+        },
+        "3019": {
+          level: "high",
+          label: "高風險",
+          // 無 tl => 維持 ⚠️ 高風險
+        },
+        "3020": {
+          level: "high",
+          label: "高風險",
+          // 所有計數皆為 0 => 算不出來，維持 ⚠️ 高風險
+          tl: { p: { c1: [0, 3], c5: [0, 5], w10: [0, 6], w30: [0, 12] } },
+        },
+        "6669": { level: "disposed", label: "即將處置", start: "2026/12/04", end: "2026/12/17" },
+        "6670": { level: "disposed", label: "即將處置", start: "", end: "2026/12/17" },
+        "2454": { level: "disposed", label: "處置中", start: "2026/11/25", end: "2026/12/10" },
+        "2455": { level: "disposed", label: "處置中", start: "2026/11/25", end: "" },
+      },
+    },
+  };
+  assert.equal(sb.riskChip_(alertData, "2330"), '<span class="rk-chip rk-c-watch">近期被注意</span>');
+  assert.equal(sb.riskChip_(alertData, "3017"), '<span class="rk-chip rk-c-high">⚠️ 高風險・再1天</span>');
+  assert.equal(sb.riskChip_(alertData, "3018"), '<span class="rk-chip rk-c-high">⚠️ 已達處置門檻</span>');
+  assert.equal(sb.riskChip_(alertData, "3019"), '<span class="rk-chip rk-c-high">⚠️ 高風險</span>');
+  assert.equal(sb.riskChip_(alertData, "3020"), '<span class="rk-chip rk-c-high">⚠️ 高風險</span>');
+  assert.equal(sb.riskChip_(alertData, "6669"), '<span class="rk-chip rk-c-disposed">⛔ 即將處置 12/04起</span>');
+  assert.equal(sb.riskChip_(alertData, "6670"), '<span class="rk-chip rk-c-disposed">⛔ 即將處置</span>');
+  assert.equal(sb.riskChip_(alertData, "2454"), '<span class="rk-chip rk-c-disposed">⛔ 處置中 至12/10</span>');
+  assert.equal(sb.riskChip_(alertData, "2455"), '<span class="rk-chip rk-c-disposed">⛔ 處置中</span>');
+
+  // 驗證 #risk-card 展開時也共用相同的 riskChip_ 輸出
+  sb.toggleRisk_();
+  sb.renderRisk_(alertData);
+  const riskCardHtml = getEl("risk-card").innerHTML;
+  assert.ok(riskCardHtml.includes("⚠️ 高風險・再1天"));
+  assert.ok(riskCardHtml.includes("⚠️ 已達處置門檻"));
+  assert.ok(riskCardHtml.includes("⛔ 即將處置 12/04起"));
+  assert.ok(riskCardHtml.includes("⛔ 處置中 至12/10"));
+
+  // 3. 驗證合計頁細項彈窗標題含「・錢袋1」與 XSS 跳脫防護（onclick 僅傳數字索引）
+  const xssData = {
+    pocket: "combined",
+    stocks: [
+      {
+        code: "2330');alert(1)//",
+        name: "台積電<script>",
+        pocket: "1",
+        pocketLabel: "錢袋1",
+        shares: "1,000",
+        avgPrice: "1,000",
+        cost: "1,000,000",
+        costNum: 1000000,
+        marketValueNum: 1050000,
+        price: "1,050",
+        rateText: "+1.0%",
+        pnlFormatted: "+50,000",
+        pnlRate: "+5.0%",
+        weightNum: 100,
+        weightText: "100%",
+      },
+    ],
+    diagnosis: {
+      holdings: {
+        "2330');alert(1)//": {
+          code: "2330');alert(1)//",
+          name: "台積電<script>",
+          standStatus: "立2(試單)",
+          breakStatus: "無",
+          rsText: "+3.5% ★",
+          signalReasons: "<img src=x onerror=alert(2)>",
+          defensePriceText: "1,010.00 (MA20)",
+          defenseDistText: "3.81%",
+          nextDay: {
+            summaryText: "明日 出場 ≤ 1005",
+            conditionNote: "條件說明<b>evil</b>",
+            nearestExit: { text: "1005 <svg onload=alert(3)>" },
+            nearestEntry: { text: "1060" },
+            breakMa: { text: "1005" },
+            standMa: { text: "1015" },
+            breakVolLow: { text: "995" },
+            breakPivotLow: { text: "980" },
+            standMomentum: { text: "1060" },
+            standVolText: "42,000 張",
+            atrRange: { text: "1030 ~ 1070" },
+          },
+        },
+      },
+    },
+  };
+  sb.renderStocks(xssData);
+  const xssHoldHtml = getEl("stock-list").innerHTML;
+  const btnMatch = xssHoldHtml.match(/onclick="showDiagDetail\((\d+)\)"/);
+  assert.ok(btnMatch, "onclick 必須只傳入整數索引，不得將未處理字串塞入 onclick");
+  getEl("diag-detail-box").scrollTop = 240;
+  sb.showDiagDetail(Number(btnMatch[1]));
+  assert.equal(getEl("diag-detail-box").style.display, "block", "開啟視窗時應設為 display:block");
+  assert.equal(getEl("diag-detail-box").scrollTop, 0, "s27b：每次開啟視窗時應將遮罩 scrollTop 歸零");
+  assert.equal(getEl("dd-title").textContent, "台積電<script>（2330');alert(1)//）・錢袋1", "合計頁標題應包含・錢袋1且以 textContent 安全寫入");
+  const xssBody = getEl("dd-body").innerHTML;
+  assert.ok(!xssBody.includes("<img src=x") && !xssBody.includes("<svg onload="), "視窗內容所有動態文字必須經過 esc()");
+  assert.ok(xssBody.includes("&lt;img src=x onerror=alert(2)&gt;"));
+  assert.ok(xssBody.includes("・破線價：1005") && xssBody.includes("・震盪區間：1030 ~ 1070"));
+  sb.closeDiagDetail();
+  assert.equal(getEl("diag-detail-box").style.display, "none", "點擊底色或關閉按鈕應關閉視窗");
 });

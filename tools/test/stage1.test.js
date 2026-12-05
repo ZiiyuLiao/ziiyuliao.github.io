@@ -661,7 +661,7 @@ test("s19 網頁版本號、觀察清單同步可見化、持股依最近買進�
     });
     assert.equal(rBumped.changed, true);
     const parsedPrev = genStandalone.parseAppVersion_(rInit.version);
-    const expectedNextVer = `2026.12.03-${parsedPrev.seq + 1}`;
+    const expectedNextVer = parsedPrev.datePart === "2026.12.03" ? `2026.12.03-${parsedPrev.seq + 1}` : "2026.12.03-1";
     assert.equal(rBumped.version, expectedNextVer);
     assert.deepEqual(JSON.parse(fs.readFileSync(tmpVersionJson, "utf8")), { version: expectedNextVer });
     assert.ok(rBumped.backupPath && genLogs.some((l) => l.includes(rBumped.backupPath)), "應印出備份路徑");
