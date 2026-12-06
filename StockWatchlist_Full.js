@@ -1,8 +1,8 @@
 // ==========================================
 // 全域設定區
 // ==========================================
-var APP_VERSION = "2026.12.05-2";
-var APP_FRONTEND_HASH = "8d757fde58c0e223";
+var APP_VERSION = "2026.12.06-2";
+var APP_FRONTEND_HASH = "c3cf3e2a8c806808";
 
 var CONFIG = {
   LIST_SHEET_NAME: "list",          // 自選股清單分頁名稱
@@ -1398,6 +1398,7 @@ function onOpen() {
   var intelMenu = ui.createMenu("📰 情報與籌碼")
     .addItem("檢查每日情報權杖設定", "checkIntelSetup")
     .addItem("更新籌碼財報 (FinMind 三大法人+月營收)", "collectFinMindIntel")
+    .addItem("建立籌碼財報每日觸發器", "setupFinMindTriggers")
     .addItem("檢查 FinMind Token 設定", "checkFinMindSetup")
     .addSeparator()
     .addItem("初始化「題材對照」工作表並同步官方產業別", "syncOfficialIndustryToThemeSheet")
@@ -3538,11 +3539,11 @@ function writeIntelPart_(part, date, session, items, podcastEp, opts) {
       ]);
     });
   } else {
-    items.forEach(function(it) {
-      if (!it || typeof it !== "object") { rejected++; return; }
+    var buildNonAiRow = function(it) {
+      if (!it || typeof it !== "object") return null;
       var cat = INTEL_CATS.indexOf(String(it.cat)) >= 0 ? String(it.cat) : "";
       var title = intelStr_(it.title, 200);
-      if (!cat || !title) { rejected++; return; }
+      if (!cat || !title) return null;
       var rawUrlStr = String(it.url || "").trim();
       var normU = "";
       if (rawUrlStr) {
@@ -3558,10 +3559,23 @@ function writeIntelPart_(part, date, session, items, podcastEp, opts) {
       if (/^\d+$/.test(code)) code = "'" + code;          // 強制存成文字，保留 00881 的前導 0
       var itemName = intelStr_(it.name || it.theme || "", 40);
       var origTitle = intelStr_(it.origTitle || "", 300);
-      rows.push([date, session, cat, code, itemName, title,
-        intelStr_(it.summary, INTEL_SUMMARY_MAX_LEN), intelStr_(it.value, 200), url, intelStr_(it.src, 80), level, tc, verify, now, part, origTitle]);
+      return [date, session, cat, code, itemName, title,
+        intelStr_(it.summary, INTEL_SUMMARY_MAX_LEN), intelStr_(it.value, 200), url, intelStr_(it.src, 80), level, tc, verify, now, part, origTitle];
+    };
+    items.forEach(function(it) {
+      var built = buildNonAiRow(it);
+      if (!built) { rejected++; return; }
+      rows.push(built);
     });
     if (rows.length === 0) return { ok: false, error: "all_items_rejected", rejected: rejected };
+    if (opts && Array.isArray(opts.telegramItems)) {
+      var customTgRows = [];
+      opts.telegramItems.forEach(function(tgIt) {
+        var bRow = buildNonAiRow(tgIt);
+        if (bRow) customTgRows.push(bRow);
+      });
+      opts._builtTelegramRows = customTgRows;
+    }
   }
 
   var writeResult = null;
@@ -3569,13 +3583,30 @@ function writeIntelPart_(part, date, session, items, podcastEp, opts) {
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(20000)) return { ok: false, error: "busy" };
   try {
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
-    var sh = ss.getSheetByName(INTEL_SHEET_NAME);
+    var ss = null;
+    var sh = null;
+    var last = 0;
+    var existingRawVals = [];
+    try {
+      ss = SpreadsheetApp.getActiveSpreadsheet();
+      sh = ss.getSheetByName(INTEL_SHEET_NAME);
+      if (sh) {
+        last = sh.getLastRow();
+        if (last >= 2) {
+          var readColsW = Math.min(INTEL_HEADERS.length, Math.max(1, typeof sh.getLastColumn === "function" ? sh.getLastColumn() : INTEL_HEADERS.length));
+          existingRawVals = sh.getRange(2, 1, last - 1, readColsW).getValues();
+          if (!Array.isArray(existingRawVals)) throw new Error("invalid_existing_rows");
+        }
+      }
+    } catch (eRead) {
+      Logger.log("⚠️ 每日情報讀取既有列失敗，中止寫入");
+      return { ok: false, error: "read_existing_failed" };
+    }
     if (!sh) {
       sh = ss.insertSheet(INTEL_SHEET_NAME);
       sh.getRange(1, 1, 1, INTEL_HEADERS.length).setValues([INTEL_HEADERS]).setFontWeight("bold");
       sh.setFrozenRows(1);
-    } else if (sh.getLastRow() < 1 || (typeof sh.getLastColumn === "function" && sh.getLastColumn() < INTEL_HEADERS.length)) {
+    } else if (last < 1 || (typeof sh.getLastColumn === "function" && sh.getLastColumn() < INTEL_HEADERS.length)) {
       ensureSheetHeaders_(sh, INTEL_HEADERS);
     }
     sh.getRange("A:P").setNumberFormat("@");   // 全部存成文字，避免 00881 變成 881、時間被轉成日期
@@ -3589,12 +3620,42 @@ function writeIntelPart_(part, date, session, items, podcastEp, opts) {
       while (copy.length < INTEL_HEADERS.length) copy.push("");
       return copy;
     };
-    var kept = [], sameDayNotices = [], seenNoticeKeys = {}, removed = 0, last = sh.getLastRow();
+    var hasCarryOver = Boolean(opts && opts.carryOver && typeof opts.carryOver === "object" && part !== "通知");
+    var carryTargetSet = {};
+    var carryCatSet = {};
+    if (hasCarryOver) {
+      (Array.isArray(opts.carryOver.targetCodes) ? opts.carryOver.targetCodes : []).forEach(function(tc) {
+        var normTc = normalizeCode_(tc);
+        if (normTc) carryTargetSet[normTc] = true;
+      });
+      (Array.isArray(opts.carryOver.cats) ? opts.carryOver.cats : []).forEach(function(cc) {
+        var normCc = String(cc || "").trim();
+        if (normCc) carryCatSet[normCc] = true;
+      });
+    }
+    var extractRowCodeCatKey = function(r) {
+      var rCat = unqCell(r[2]).trim();
+      var cd = unqCell(r[3]);
+      if (typeof r[3] === "number" && cd.length < 4) cd = ("0000" + cd).slice(-4);
+      var rCode = normalizeCode_(cd);
+      return {
+        code: rCode,
+        cat: rCat,
+        key: (rCode && rCat) ? (rCode + "|" + rCat) : ""
+      };
+    };
+    var newRowKeySet = {};
+    if (hasCarryOver) {
+      rows.forEach(function(nr) {
+        var nkInfo = extractRowCodeCatKey(nr);
+        if (nkInfo.key) newRowKeySet[nkInfo.key] = true;
+      });
+    }
+    var kept = [], sameDayNotices = [], seenNoticeKeys = {}, carriedRows = [], carriedKeyIdx = {}, removed = 0;
     if (last >= 2) {
-      var readColsW = Math.min(INTEL_HEADERS.length, Math.max(1, typeof sh.getLastColumn === "function" ? sh.getLastColumn() : INTEL_HEADERS.length));
-      sh.getRange(2, 1, last - 1, readColsW).getValues().forEach(function(rawR) {
+      existingRawVals.forEach(function(rawR) {
         var r = padRowCols(rawR);
-        var d = r[0] instanceof Date ? Utilities.formatDate(r[0], "Asia/Taipei", "yyyy/MM/dd") : String(r[0]);
+        var d = r[0] instanceof Date ? Utilities.formatDate(r[0], "Asia/Taipei", "yyyy/MM/dd") : unqCell(r[0]);
         var rPart = String(r[14] || "");
         if (d < cutoff) { removed++; return; }
         if (rPart === part) {
@@ -3608,6 +3669,23 @@ function writeIntelPart_(part, date, session, items, podcastEp, opts) {
             }
             return;
           }
+          // s28d：若呼叫端提供 opts.carryOver（僅 collectFinMindIntel），在持鎖範圍內保留本次未抓到但仍在對象名單中的舊列
+          if (hasCarryOver) {
+            var cInfo = extractRowCodeCatKey(r);
+            if (cInfo.key && !newRowKeySet[cInfo.key] && carryTargetSet[cInfo.code] && carryCatSet[cInfo.cat]) {
+              r[0] = date;
+              if (/^\d+$/.test(cInfo.code)) r[3] = "'" + cInfo.code;
+              else r[3] = cInfo.code;
+              if (Object.prototype.hasOwnProperty.call(carriedKeyIdx, cInfo.key)) {
+                carriedRows[carriedKeyIdx[cInfo.key]] = r;
+                removed++;
+              } else {
+                carriedKeyIdx[cInfo.key] = carriedRows.length;
+                carriedRows.push(r);
+              }
+              return;
+            }
+          }
           removed++;
           return;
         }
@@ -3616,7 +3694,7 @@ function writeIntelPart_(part, date, session, items, podcastEp, opts) {
       });
       sh.getRange(2, 1, last - 1, INTEL_HEADERS.length).clearContent();
     }
-    var partRowsToWrite = rows;
+    var partRowsToWrite = rows.concat(carriedRows);
     var addedCount = rows.length;
     var duplicateCount = 0;
     var droppedByCapCount = 0;
@@ -3693,6 +3771,8 @@ function writeIntelPart_(part, date, session, items, podcastEp, opts) {
       partRowsToWrite = sameDayNotices;
       addedCount = newlyAdded;
       actualNewRowsForTelegram = newlyAddedRows;
+    } else if (opts && Array.isArray(opts._builtTelegramRows)) {
+      actualNewRowsForTelegram = opts._builtTelegramRows.slice();
     } else {
       actualNewRowsForTelegram = rows.slice();
     }
@@ -3706,6 +3786,7 @@ function writeIntelPart_(part, date, session, items, podcastEp, opts) {
       date: date,
       session: session,
       written: addedCount,
+      carried: carriedRows.length,
       duplicates: duplicateCount,
       droppedByCap: droppedByCapCount,
       totalPartRows: partRowsToWrite.length,
@@ -3954,6 +4035,40 @@ function checkFinMindSetup() {
 }
 
 /**
+ * s28c 純函式：清理 FinMind 例外與錯誤訊息，確保絕不外洩 token 或請求網址
+ * - token 原值與 encodeURIComponent 後的值皆換成 "***"
+ * - 移除所有 https?:// 開頭的網址片段
+ * - 最多 120 字
+ */
+function finMindSafeMsg_(text, token) {
+  if (text === undefined || text === null) return "";
+  var s = String(text);
+  if (!s) return "";
+  var tk = "";
+  if (token !== undefined && token !== null) {
+    tk = String(token).trim();
+  } else if (typeof finMindToken_ === "function") {
+    try { tk = finMindToken_(); } catch (eTk) { tk = ""; }
+  }
+  if (tk) {
+    s = s.split(tk).join("***");
+    try {
+      var encTk = encodeURIComponent(tk);
+      if (encTk && encTk !== tk) {
+        s = s.split(encTk).join("***");
+      }
+    } catch (eEnc) {}
+  }
+  s = s.replace(/https?:\/\/[^\s"'<>)\]]+/gi, "");
+  s = s.replace(/([?&]token=)[^&\s"'<>)\]]+/gi, "$1***");
+  s = s.replace(/\s+/g, " ").trim();
+  if (s.length > 120) {
+    s = s.slice(0, 120);
+  }
+  return s;
+}
+
+/**
  * 呼叫 FinMind /api/v4/data。
  * 回傳 { ok, limited, data }：
  *   ok=true  → data 為該資料集的陣列 (可能是空陣列，代表該檔確實沒有資料，例如 ETF 沒有月營收)
@@ -3972,16 +4087,16 @@ function finMindFetch_(dataset, dataId, startDate, endDate) {
     var j = null;
     try { j = JSON.parse(res.getContentText()); } catch (eParse) {}
     if (code === 402 || (j && j.status === 402)) {
-      Logger.log("FinMind " + dataset + " " + dataId + " 已達流量上限：" + (j && j.msg));
+      Logger.log("FinMind " + dataset + " " + dataId + " 已達流量上限：" + finMindSafeMsg_(j && j.msg, token));
       return { ok: false, limited: true, data: [] };
     }
     if (code !== 200 || !j || j.status !== 200 || !Array.isArray(j.data)) {
-      Logger.log("FinMind " + dataset + " " + dataId + " 失敗 (HTTP " + code + ")：" + (j && j.msg));
+      Logger.log("FinMind " + dataset + " " + dataId + " 失敗 (HTTP " + code + ")：" + finMindSafeMsg_(j && j.msg, token));
       return { ok: false, limited: false, data: [] };
     }
     return { ok: true, limited: false, data: j.data };
   } catch (e) {
-    Logger.log("FinMind " + dataset + " " + dataId + " 例外：" + e.message);
+    Logger.log("FinMind " + dataset + " " + dataId + " 例外：" + finMindSafeMsg_((e && e.message) || e, token));
     return { ok: false, limited: false, data: [] };
   }
 }
@@ -4131,7 +4246,7 @@ function fetchFinMindInstitutionalItems_(codes) {
     if (!r.ok) { failed.push(id); continue; }            // 暫時性錯誤：不快取，下次照常重試
     if (!r.data.length) {
       failed.push(id);
-      try { cache.put(cacheKey, "NODATA", 6 * 3600); } catch (eP0) {} // 確認今天沒有資料，快取到明天避免重複打
+      try { cache.put(cacheKey, "NODATA", 3600); } catch (eP0) {} // s28b：NODATA 負向快取 1 小時
       continue;
     }
 
@@ -4146,7 +4261,9 @@ function fetchFinMindInstitutionalItems_(codes) {
       summary: stats.summary, value: stats.value, url: "", src: "FinMind", level: "官方", tc: "", verify: false
     };
     items.push(item);
-    try { cache.put(cacheKey, JSON.stringify(item), 6 * 3600); } catch (eP) {}
+    var latestIso = String(stats.latestDate || "").replace(/\//g, "-").trim();
+    var instTtlSec = (latestIso === today) ? (6 * 3600) : 3600; // s28b：只有最新資料日等於今天時快取 6 小時，否則只快取 1 小時
+    try { cache.put(cacheKey, JSON.stringify(item), instTtlSec); } catch (eP) {}
     Utilities.sleep(250); // 放慢請求節奏，避免短時間內過於密集
   }
   return { items: items, failed: failed, limited: limited };
@@ -4329,25 +4446,26 @@ function fetchFinMindRevenueItems_(codes) {
 }
 
 /**
- * 【一鍵更新】從 FinMind 抓取目前持股的「三大法人買賣超」與「月營收」，寫入每日情報的「籌碼財報」部分
+ * 【一鍵更新】從 FinMind 抓取目前持股與觀察股的「三大法人買賣超」與「月營收」，寫入每日情報的「籌碼財報」部分
  * (與人工研究的「台股」部分各自獨立，不會互相覆蓋)。可從試算表選單手動執行，或自行設定時間驅動觸發器排程執行。
- * 已內建快取與流量上限偵測：一旦 FinMind 回報額度已滿會立即停止，不會對每檔持股重試浪費額度。
+ * 已內建快取與流量上限偵測：一旦 FinMind 回報額度已滿會立即停止，不會對每檔持股重試浪費額度；未抓到的項目自動在持鎖範圍內沿用既有舊列。
  */
 function collectFinMindIntel() {
-  var data = getMobileWatchlistData(false, "holdings");
-  var codes = ((data && data.stocks) || []).map(function(s) { return { code: s.code, name: s.name }; });
-  if (!codes.length) { Logger.log("沒有持股資料，略過 FinMind 更新"); return; }
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var targets = collectStage2TargetCodes_(ss);
+  var codes = (targets || []).map(function(t) { return { code: t.code, name: t.name }; });
+  if (!codes.length) { Logger.log("沒有持股或觀察股資料，略過 FinMind 更新"); return; }
 
   var instRes = { items: [], failed: [], limited: false };
   var revRes = { items: [], failed: [], limited: false };
-  try { instRes = fetchFinMindInstitutionalItems_(codes); } catch (e1) { Logger.log("三大法人抓取失敗：" + e1.message); }
-  try { revRes = fetchFinMindRevenueItems_(codes); } catch (e2) { Logger.log("月營收抓取失敗：" + e2.message); }
+  try { instRes = fetchFinMindInstitutionalItems_(codes); } catch (e1) { Logger.log("三大法人抓取失敗：" + finMindSafeMsg_((e1 && e1.message) || e1)); }
+  try { revRes = fetchFinMindRevenueItems_(codes); } catch (e2) { Logger.log("月營收抓取失敗：" + finMindSafeMsg_((e2 && e2.message) || e2)); }
 
-  var items = instRes.items.concat(revRes.items);
+  var newItems = instRes.items.concat(revRes.items);
   var limited = instRes.limited || revRes.limited;
   var failedCount = instRes.failed.length + revRes.failed.length;
 
-  if (!items.length) {
+  if (!newItems.length) {
     var emptyMsg = limited
       ? "FinMind 已達流量上限，請稍後再試，或設定 FINMIND_TOKEN 指令碼屬性以提高額度 (300→600 次/小時)"
       : "FinMind 沒有抓到任何資料 (請檢查持股代號)";
@@ -4357,12 +4475,52 @@ function collectFinMindIntel() {
   }
 
   var today = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd");
-  var result = writeIntelPart_("籌碼財報", today, "盤後", items);
-  var summary = result.ok ? ("已寫入 " + result.written + " 筆（三大法人 + 月營收）") : ("失敗：" + result.error);
+  var targetCodeList = codes.map(function(c) { return c.code; });
+  var result = writeIntelPart_("籌碼財報", today, "盤後", newItems, null, {
+    carryOver: {
+      targetCodes: targetCodeList,
+      cats: ["三大法人", "月營收"]
+    },
+    telegramItems: newItems
+  });
+  var carriedCount = (result && typeof result.carried === "number") ? result.carried : 0;
+  var summary = result.ok
+    ? ("已寫入 " + result.written + " 筆（三大法人 + 月營收，沿用舊資料 " + carriedCount + " 筆）")
+    : ("失敗：" + finMindSafeMsg_(result.error));
   if (limited) summary += "；⚠️ 已達 FinMind 流量上限，部分持股可能未更新到，建議設定 FINMIND_TOKEN 或稍後再執行一次";
   else if (failedCount) summary += "；有 " + failedCount + " 檔沒抓到資料 (ETF 通常沒有月營收，或該檔近期無法人買賣超資料，屬正常現象)";
-  Logger.log("FinMind 籌碼財報更新結果：" + JSON.stringify(result) + "；limited=" + limited + "、failed=" + failedCount);
+  Logger.log("FinMind 籌碼財報更新結果：" + JSON.stringify(result) + "；新抓=" + newItems.length + "、沿用舊資料 " + carriedCount + " 筆、limited=" + limited + "、failed=" + failedCount);
   try { SpreadsheetApp.getActiveSpreadsheet().toast(summary, "籌碼財報更新", 10); } catch (eT) {}
+}
+
+/**
+ * s28b：每日籌碼財報排程觸發器入口（休市日直接略過並記一行日誌，交易日呼叫 collectFinMindIntel）
+ */
+function collectFinMindIntelTrigger() {
+  if (!isTradingDay_(new Date())) {
+    Logger.log("⏭️ 今日非交易日，略過 FinMind 籌碼財報自動更新");
+    return { skipped: true, reason: "holiday_or_weekend" };
+  }
+  return collectFinMindIntel();
+}
+
+/**
+ * s28b：建立每交易日 21 點籌碼財報觸發器（屬上線閘門動作，未獲同意前不執行）
+ */
+function setupFinMindTriggers() {
+  ScriptApp.getProjectTriggers().forEach(function(t) {
+    var hFn = t.getHandlerFunction();
+    if (hFn === "collectFinMindIntelTrigger") {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+  ScriptApp.newTrigger("collectFinMindIntelTrigger")
+    .timeBased()
+    .atHour(21)
+    .everyDays(1)
+    .inTimezone("Asia/Taipei")
+    .create();
+  Logger.log("✅ 已設定每日 21 點那一小時內自動執行 FinMind 籌碼財報更新");
 }
 
 var MOBILE_CACHE_KEY = "MOBILE_DASHBOARD_DATA_V10"; // 升級 Cache Key 確保立即載入最新數據
@@ -5093,9 +5251,10 @@ function getTaipeiTodayDateKey_(todayOverride) {
 }
 
 /**
- * U6-2 純函式：將「三大法人」情報項目解析為單行摘要（合計張數 + 標籤 + 資料日期）與可展開明細
+ * U6-2 & s28b 純函式：將「三大法人」情報項目解析為收合單行（日期、合計買賣超/持平、5日累計、尚未更新提示、標籤）與展開明細表格資料；
+ * 解析失敗時 parsedOk = false，前端退回顯示原文。
  */
-function parseIntelInstLine_(item) {
+function parseIntelInstLine_(item, diagDataDate) {
   if (!item || typeof item !== "object") return null;
   var summary = String(item.summary || "").trim();
   var val = String(item.value || "").trim();
@@ -5130,19 +5289,179 @@ function parseIntelInstLine_(item) {
   }
 
   var breakdownText = summary.replace(/\s*【[^】]+】\s*$/, "").trim();
-  var mDate = title.match(/^(\d{4}\/\d{2}\/\d{2})/);
-  var dateText = mDate ? mDate[1] : String(item.date || "").trim();
+  var mDate = title.match(/^(\d{4}[\/\-]\d{2}[\/\-]\d{2})/);
+  var rawDateText = mDate ? mDate[1] : String(item.date || "").trim();
+  var normDateKey = function(s) {
+    var m = String(s || "").trim().match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
+    if (!m) return "";
+    return m[1] + "/" + ("0" + parseInt(m[2], 10)).slice(-2) + "/" + ("0" + parseInt(m[3], 10)).slice(-2);
+  };
+  var dateText = normDateKey(rawDateText) || rawDateText;
   var shortDateText = dateText.length >= 10 ? dateText.slice(5) : dateText;
 
+  // s28b：法人資料日早於 diagnosis.dataDate 時標示「尚未更新」；無 diagnosis.dataDate 時不判斷
+  var normInstDate = normDateKey(dateText);
+  var normDiagDate = normDateKey(diagDataDate !== undefined ? diagDataDate : item.diagDataDate);
+  var isStale = Boolean(normInstDate && normDiagDate && normInstDate < normDiagDate);
+
+  var parseIntSafe = function(s) {
+    var n = parseInt(String(s || "").replace(/,/g, "").trim(), 10);
+    return isNaN(n) ? null : ((n === 0 || Object.is(n, -0)) ? 0 : n);
+  };
+  var fmtBuySell = function(n, prefixWord) {
+    var pfx = prefixWord || "";
+    if (n > 0) return pfx + "買超 " + Math.abs(n).toLocaleString() + " 張";
+    if (n < 0) return pfx + "賣超 " + Math.abs(n).toLocaleString() + " 張";
+    return pfx ? (pfx + "持平") : "持平";
+  };
+  var fmt5dSigned = function(n) {
+    var z = (n === 0 || Object.is(n, -0)) ? 0 : n;
+    return (z > 0 ? "+" : "") + z.toLocaleString();
+  };
+  var parseStreak = function(rawSt) {
+    var s = String(rawSt || "").trim();
+    if (s === "持平") {
+      return { text: "持平", dir: 0, days: 0, capped: false, isBold: false };
+    }
+    var m = s.match(/^連(買|賣)\s*(≥?)\s*(\d+)\s*日$/);
+    if (!m) return null;
+    var dir = m[1] === "買" ? 1 : -1;
+    var capped = m[2] === "≥";
+    var days = parseInt(m[3], 10);
+    if (isNaN(days) || days < 1) return null;
+    return {
+      text: "連" + m[1] + " " + (capped ? "≥" : "") + days + " 日",
+      dir: dir,
+      days: days,
+      capped: capped,
+      isBold: days >= 3
+    };
+  };
+
+  var parseMainCat = function(catName) {
+    var re = new RegExp("(?:^|[\\s　])" + catName + "\\s+([+-]?[\\d,]+)\\s*張（5日\\s*([+-]?[\\d,]+)\\s*張｜([^）]+)）");
+    var m = breakdownText.match(re);
+    if (!m) return null;
+    var latest = parseIntSafe(m[1]);
+    var sum5d = parseIntSafe(m[2]);
+    var st = parseStreak(m[3]);
+    if (latest === null || sum5d === null || !st) return null;
+    return {
+      label: catName,
+      latest: latest,
+      latestText: fmtBuySell(latest, ""),
+      isUp: latest > 0,
+      isDown: latest < 0,
+      sum5d: sum5d,
+      sum5dSignedText: fmt5dSigned(sum5d),
+      sum5dText: "5日 " + fmt5dSigned(sum5d),
+      sum5dUp: sum5d > 0,
+      sum5dDown: sum5d < 0,
+      streakText: st.text,
+      streakDir: st.dir,
+      streakDays: st.days,
+      streakCapped: st.capped,
+      streakBold: st.isBold
+    };
+  };
+
+  var rForeign = parseMainCat("外資");
+  var rTrust = parseMainCat("投信");
+  var rDealer = parseMainCat("自營商");
+
+  var mTotal = breakdownText.match(/(?:^|[\s　])合計\s+([+-]?[\d,]+)\s*張（5日\s*([+-]?[\d,]+)\s*張）/);
+  var rTotal = null;
+  if (mTotal) {
+    var tLatest = parseIntSafe(mTotal[1]);
+    var tSum5d = parseIntSafe(mTotal[2]);
+    if (tLatest !== null && tSum5d !== null) {
+      rTotal = {
+        label: "合計",
+        latest: tLatest,
+        latestText: fmtBuySell(tLatest, ""),
+        isUp: tLatest > 0,
+        isDown: tLatest < 0,
+        sum5d: tSum5d,
+        sum5dSignedText: fmt5dSigned(tSum5d),
+        sum5dText: "5日 " + fmt5dSigned(tSum5d),
+        sum5dUp: tSum5d > 0,
+        sum5dDown: tSum5d < 0,
+        streakText: "",
+        streakDir: 0,
+        streakDays: 0,
+        streakCapped: false,
+        streakBold: false
+      };
+    }
+  }
+
+  var mFd = breakdownText.match(/(?:^|[\s　])外資自營商\s+([+-]?[\d,]+)\s*張/);
+  var rForeignDealer = null;
+  if (mFd) {
+    var fdLatest = parseIntSafe(mFd[1]);
+    if (fdLatest !== null && fdLatest !== 0) {
+      rForeignDealer = {
+        label: "外資自營商",
+        latest: fdLatest,
+        latestText: fmtBuySell(fdLatest, ""),
+        isUp: fdLatest > 0,
+        isDown: fdLatest < 0,
+        sum5d: null,
+        sum5dSignedText: "",
+        sum5dText: "",
+        sum5dUp: false,
+        sum5dDown: false,
+        streakText: "",
+        streakDir: 0,
+        streakDays: 0,
+        streakCapped: false,
+        streakBold: false
+      };
+    }
+  }
+
+  var parsedOk = Boolean(rForeign && rTrust && rDealer && rTotal);
+  var rows = [];
+  var collapsedTotalText = "";
+  var totalSum5d = null;
+  var totalSum5dSignedText = "";
+  var totalSum5dText = "";
+  var collapsedLineText = "";
+
+  if (parsedOk) {
+    totalLots = rTotal.latest;
+    totalSum5d = rTotal.sum5d;
+    totalSum5dSignedText = rTotal.sum5dSignedText;
+    totalSum5dText = rTotal.sum5dText;
+    collapsedTotalText = rTotal.latest === 0 ? "合計持平" : fmtBuySell(rTotal.latest, "合計");
+    collapsedLineText = "三大法人" + (shortDateText ? (" " + shortDateText) : "") +
+      "　" + collapsedTotalText +
+      "　" + totalSum5dText;
+    rows.push(rForeign, rTrust, rDealer);
+    if (rForeignDealer) rows.push(rForeignDealer);
+    rows.push(rTotal);
+  }
+
   return {
+    parsedOk: parsedOk,
     dateText: dateText,
     shortDateText: shortDateText,
+    isStale: isStale,
+    staleLabel: isStale ? "尚未更新" : "",
     totalLots: totalLots,
     totalLotsText: totalLotsText,
+    collapsedTotalText: collapsedTotalText,
+    totalSum5d: totalSum5d,
+    totalSum5dSignedText: totalSum5dSignedText,
+    totalSum5dText: totalSum5dText,
+    collapsedLineText: collapsedLineText,
     isUp: totalLots > 0,
     isDown: totalLots < 0,
     tags: tags,
-    breakdownText: breakdownText
+    rows: rows,
+    breakdownText: breakdownText,
+    rawSummary: summary,
+    rawValue: val
   };
 }
 
@@ -5429,6 +5748,7 @@ function buildIntelStockCards_(data, todayOverride) {
   });
 
   // 將三大法人、月營收與個股新聞歸入對應個股卡
+  var diagDataDate = String((d.diagnosis && d.diagnosis.dataDate) || "").trim();
   var riskRe = /處置|注意|停牌/;
   rawIntelItems.forEach(function(it, idx) {
     if (!it || typeof it !== "object") return;
@@ -5440,7 +5760,7 @@ function buildIntelStockCards_(data, todayOverride) {
 
     if (it.cat === "三大法人") {
       card.instItem = it;
-      card.instLine = parseIntelInstLine_(it);
+      card.instLine = parseIntelInstLine_(it, diagDataDate);
     } else if (it.cat === "月營收") {
       card.revItem = it;
       card.revLine = parseIntelRevLine_(it);
@@ -5756,6 +6076,189 @@ function formatLastBuyDateLabel_(lastBuyDate, todayDateKey) {
   return "最近買進 " + yyyy + "/" + mm + "/" + dd;
 }
 
+/**
+ * 純函式 (s28)：現價／收盤價旁顯示出場價或入場價距離標籤
+ * @param {"exit"|"entry"} kind - "exit"（我的持股出場價）或 "entry"（觀察清單入場價）
+ * @param {number|string} price - 現價或收盤價（可含千分位逗號）
+ * @param {number|string|Object} level - 出場價或入場價數值，或 nearestExit / nearestEntry 物件
+ * @param {number|string|Object} atr - ATR(14) 數值，或 atrRange 物件（含 atr14）
+ * @param {Object} [opts] - 選填：{ available, dataDate, date, diagnosisDataDate, today, now, isTradingHours, hasVolCondition, requiresMomentumVol, requiresVol, volRequired, isClosePrice, useClose, priceSource }
+ * @return {string} HTML 字串（不顯示時回傳 ""）
+ */
+function priceLevelChip_(kind, price, level, atr, opts) {
+  opts = opts || {};
+  if (kind !== "exit" && kind !== "entry") return "";
+  if (opts.available === false) return "";
+  if (opts.nextDay !== undefined && !opts.nextDay) return "";
+  if (level === null || level === undefined || typeof level === "boolean") return "";
+
+  var escHtml = function(v) {
+    if (v === undefined || v === null) return "";
+    return String(v)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  };
+  var parsePosNum = function(v) {
+    if (v === null || v === undefined || v === "" || typeof v === "boolean") return null;
+    if (typeof v === "number") return (isFinite(v) && v > 0) ? v : null;
+    if (typeof v === "string") {
+      var s = v.replace(/,/g, "").trim();
+      if (!s || s === "-") return null;
+      var n = Number(s);
+      return (isFinite(n) && n > 0) ? n : null;
+    }
+    return null;
+  };
+  var parseDateUtcMs = function(dVal) {
+    if (!dVal) return null;
+    if (dVal instanceof Date) {
+      if (isNaN(dVal.getTime())) return null;
+      var twD = new Date(dVal.getTime() + 8 * 3600 * 1000);
+      return Date.UTC(twD.getUTCFullYear(), twD.getUTCMonth(), twD.getUTCDate());
+    }
+    var s = String(dVal).trim();
+    var m = s.match(/^(\d{4})[\/.\-](\d{1,2})[\/.\-](\d{1,2})/);
+    if (!m) return null;
+    var y = parseInt(m[1], 10);
+    var mo = parseInt(m[2], 10);
+    var d = parseInt(m[3], 10);
+    var dt = new Date(Date.UTC(y, mo - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() + 1 !== mo || dt.getUTCDate() !== d) return null;
+    return dt.getTime();
+  };
+  var parseTaipeiNowMs = function(nowVal) {
+    if (nowVal === undefined || nowVal === null || nowVal === "") return Date.now();
+    if (nowVal instanceof Date) return isNaN(nowVal.getTime()) ? Date.now() : nowVal.getTime();
+    if (typeof nowVal === "number" && isFinite(nowVal)) return nowVal;
+    var s = String(nowVal).trim();
+    if (!s) return Date.now();
+    var norm = s.replace(/\//g, "-").replace(/^(\d{4}-\d{1,2}-\d{1,2})\s+/, "$1T");
+    norm = norm.replace(/^(\d{4})-(\d)-/, "$1-0$2-").replace(/^(\d{4}-\d{2})-(\d)(T|$)/, "$1-0$2$3");
+    if (/^\d{4}-\d{2}-\d{2}$/.test(norm)) {
+      norm += "T00:00:00+08:00";
+    } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(norm)) {
+      norm += ":00+08:00";
+    } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(norm)) {
+      norm += "+08:00";
+    }
+    var ms = Date.parse(norm);
+    return isNaN(ms) ? Date.now() : ms;
+  };
+
+  var rawLevel = level;
+  var levelObj = null;
+  if (level && typeof level === "object") {
+    levelObj = level;
+    if (!level.available) return "";
+    rawLevel = level.price;
+  }
+
+  var priceNum = parsePosNum(price);
+  var levelNum = parsePosNum(rawLevel);
+  if (priceNum === null || levelNum === null) return "";
+
+  // 資料日檢查：比今天早超過 4 個日曆日時不顯示標籤
+  var rawDataDate = opts.dataDate !== undefined && opts.dataDate !== null && opts.dataDate !== ""
+    ? opts.dataDate
+    : (opts.date !== undefined && opts.date !== null && opts.date !== ""
+      ? opts.date
+      : (opts.diagnosisDataDate !== undefined && opts.diagnosisDataDate !== null && opts.diagnosisDataDate !== ""
+        ? opts.diagnosisDataDate
+        : (levelObj && (levelObj.dataDate || levelObj.date) ? (levelObj.dataDate || levelObj.date) : "")));
+  if (rawDataDate !== "" && rawDataDate !== null && rawDataDate !== undefined) {
+    var dataUtc = parseDateUtcMs(rawDataDate);
+    if (dataUtc === null) return "";
+    var todayUtc = null;
+    if (opts.today !== undefined && opts.today !== null && String(opts.today).trim() !== "") {
+      todayUtc = parseDateUtcMs(opts.today);
+    } else if (opts.now !== undefined && opts.now !== null && String(opts.now).trim() !== "") {
+      todayUtc = parseDateUtcMs(new Date(parseTaipeiNowMs(opts.now)));
+    } else if (typeof getTaipeiTodayDateKey_ === "function") {
+      todayUtc = parseDateUtcMs(getTaipeiTodayDateKey_());
+    } else {
+      todayUtc = parseDateUtcMs(new Date());
+    }
+    if (todayUtc !== null) {
+      var diffDays = Math.floor((todayUtc - dataUtc) / 86400000);
+      if (diffDays > 4) return "";
+    }
+  }
+
+  // 台北時間平日 09:00–13:30 判斷
+  var isTradingHours = false;
+  if (typeof opts.isTradingHours === "boolean") {
+    isTradingHours = opts.isTradingHours;
+  } else {
+    var nowMs = parseTaipeiNowMs(opts.now !== undefined ? opts.now : (opts.nowMs !== undefined ? opts.nowMs : opts.time));
+    var twNow = new Date(nowMs + 8 * 3600 * 1000);
+    var dow = twNow.getUTCDay();
+    var mins = twNow.getUTCHours() * 60 + twNow.getUTCMinutes();
+    isTradingHours = (dow >= 1 && dow <= 5 && mins >= 540 && mins <= 810);
+  }
+
+  var rawAtr = (atr && typeof atr === "object") ? atr.atr14 : atr;
+  var atrNum = parsePosNum(rawAtr);
+
+  var cRound = Math.round(levelNum * 100);
+  var levelTxt = (cRound % 100 === 0)
+    ? String(Math.round(levelNum))
+    : ((cRound % 10 === 0) ? levelNum.toFixed(1) : levelNum.toFixed(2));
+  if (typeof price === "string") {
+    var mDec = price.replace(/,/g, "").trim().match(/\.(\d+)$/);
+    if (mDec && mDec[1].length === 2 && cRound % 100 !== 0) {
+      levelTxt = levelNum.toFixed(2);
+    }
+  }
+
+  if (kind === "exit") {
+    var exitDiff = priceNum - levelNum;
+    if (exitDiff <= 1e-9) {
+      var exitReachedTxt = "⚠ 已達出場 " + levelTxt + (isTradingHours ? "・看收盤" : "");
+      return '<span class="pl-chip pl-exit-reached">' + escHtml(exitReachedTxt) + '</span>';
+    }
+    var exitDistPct = ((exitDiff / priceNum) * 100).toFixed(1);
+    if (atrNum !== null && exitDiff <= 0.5 * atrNum + 1e-9) {
+      return '<span class="pl-chip pl-near">' + escHtml("距出場 " + exitDistPct + "%") + '</span>';
+    }
+    return '<span class="pl-chip pl-far">' + escHtml("出場 " + levelTxt + "・距" + exitDistPct + "%") + '</span>';
+  }
+
+  var isClosePrice = Boolean(opts.isClosePrice === true || opts.useClose === true || opts.priceSource === "close");
+  var isRealtimePrice = Boolean(opts.isClosePrice === false || opts.isRealtimePrice === true || opts.useRealtime === true || opts.priceSource === "realtime");
+  var closeSuffix = isClosePrice ? "（收盤）" : (isRealtimePrice ? "（現價）" : "");
+  var hasVolCondition = false;
+  if (typeof opts.hasVolCondition === "boolean") {
+    hasVolCondition = opts.hasVolCondition;
+  } else if (typeof opts.requiresMomentumVol === "boolean") {
+    hasVolCondition = opts.requiresMomentumVol;
+  } else if (typeof opts.requiresVol === "boolean") {
+    hasVolCondition = opts.requiresVol;
+  } else if (levelObj && typeof levelObj.requiresMomentumVol === "boolean") {
+    hasVolCondition = levelObj.requiresMomentumVol;
+  } else if (opts.volRequired !== undefined && opts.volRequired !== null) {
+    hasVolCondition = Number(opts.volRequired) > 0;
+  } else if (levelObj && levelObj.volRequired !== undefined && levelObj.volRequired !== null) {
+    hasVolCondition = Number(levelObj.volRequired) > 0;
+  }
+
+  var entryDiff = levelNum - priceNum;
+  if (entryDiff <= 1e-9) {
+    var entryReachedTxt = "⚑ 已達入場 " + levelTxt +
+      (hasVolCondition ? "・看量" : "") +
+      (!isClosePrice && isTradingHours ? "・看收盤" : "") +
+      closeSuffix;
+    return '<span class="pl-chip pl-entry-reached">' + escHtml(entryReachedTxt) + '</span>';
+  }
+  var entryDistPct = ((entryDiff / priceNum) * 100).toFixed(1);
+  if (atrNum !== null && entryDiff <= 0.5 * atrNum + 1e-9) {
+    return '<span class="pl-chip pl-near">' + escHtml("距入場 " + entryDistPct + "%" + closeSuffix) + '</span>';
+  }
+  return '<span class="pl-chip pl-far">' + escHtml("入場 " + levelTxt + "・距" + entryDistPct + "%" + closeSuffix) + '</span>';
+}
+
 function buildMobileAppHtml(data, standalone) {
   // 嵌入 <script> 前跳脫 < > & 與行分隔字元，避免內容含 "</script>" 時破壞頁面或被注入
   var rawAppVer = typeof APP_VERSION === "string" && APP_VERSION ? APP_VERSION.replace(/^v/i, "") : "2026.12.03-1";
@@ -5888,8 +6391,9 @@ function buildMobileAppHtml(data, standalone) {
     .d-sub-item b { color: #cbd5e1; font-weight: 600; }
     .d-dot { color: #334155; font-size: 9px; }
     .d-sub-rt {
-      display: flex; align-items: center; gap: 4px; font-size: 11px; color: #64748b;
-      margin-left: auto; flex-shrink: 0; white-space: nowrap;
+      display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end;
+      gap: 3px 4px; font-size: 11px; color: #64748b;
+      margin-left: auto; flex-shrink: 0; white-space: nowrap; max-width: 100%;
     }
     .d-rt-price { color: #94a3b8; font-weight: 600; }
     /* 漲停/跌停：跟損益率徽章一樣用框 (邊框+淡底色) 標示，不再佔用漲跌率的顯示位置 */
@@ -6144,6 +6648,19 @@ function buildMobileAppHtml(data, standalone) {
     .u6-metric-line { font-size: 12px; color: #cbd5e1; padding: 3px 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
     .u6-metric-label { font-size: 11px; color: #8e94a5; font-weight: 600; min-width: 52px; }
     .u6-metric-detail { font-size: 11px; color: #94a3b8; background: rgba(15,23,42,0.55); border-radius: 6px; padding: 5px 8px; margin: 2px 0 4px; line-height: 1.45; }
+    .u6-inst-stale {
+      font-size: 10px; font-weight: 600; color: #fbbf24;
+      background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.4);
+      padding: 0 5px; border-radius: 5px; white-space: nowrap;
+    }
+    .u6-inst-5d { font-size: 12px; color: #94a3b8; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .u6-inst-table { width: 100%; border-collapse: collapse; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+    .u6-inst-table td { padding: 2px 4px; white-space: nowrap; }
+    .u6-inst-table .u6-it-name { color: #cbd5e1; text-align: left; padding-left: 0; }
+    .u6-inst-table .u6-it-net,
+    .u6-inst-table .u6-it-5d,
+    .u6-inst-table .u6-it-streak { text-align: right; }
+    .u6-inst-table .u6-it-total td { border-top: 1px dashed rgba(148, 163, 184, 0.22); padding-top: 4px; font-weight: 700; }
     .u6-news-list { margin-top: 5px; border-top: 1px dashed #1e293b; padding-top: 5px; display: flex; flex-direction: column; gap: 6px; }
     .u6-news-item { padding: 4px 6px; border-radius: 6px; background: rgba(15,23,42,0.35); }
     .u6-news-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px; line-height: 1.35; }
@@ -6206,7 +6723,6 @@ function buildMobileAppHtml(data, standalone) {
       margin-top: 4px; padding-top: 4px; border-top: 1px dashed rgba(148,163,184,0.16);
       font-size: 11px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
     }
-    .d-nextday-main { white-space: normal; min-width: 0; }
     .diag-detail-btn {
       background: rgba(59,130,246,0.12); border: 1px solid rgba(96,165,250,0.4);
       border-radius: 6px; color: #60a5fa; font-size: 11px; font-weight: 600;
@@ -6216,6 +6732,34 @@ function buildMobileAppHtml(data, standalone) {
     .dd-body > div { padding: 3px 0; border-bottom: 1px solid rgba(148,163,184,0.12); }
     .dd-body > div:last-child { border-bottom: none; }
     .dd-sec-head { margin-top: 4px; color: #f1f5f9; font-weight: 700; }
+    /* ★ s28：現價／收盤價旁出場與入場距離標籤 ★ */
+    .pl-chip {
+      display: inline-block; padding: 1px 5px; border-radius: 5px;
+      font-size: 10px; font-weight: 700; line-height: 1.3; white-space: nowrap;
+      border: 1px solid transparent;
+    }
+    .pl-exit-reached {
+      color: #4ade80; background: rgba(34, 197, 94, 0.18);
+      border-color: rgba(34, 197, 94, 0.55); font-weight: 800;
+    }
+    .pl-entry-reached {
+      color: #f87171; background: rgba(239, 68, 68, 0.18);
+      border-color: rgba(239, 68, 68, 0.55); font-weight: 800;
+    }
+    .pl-near {
+      color: #fbbf24; background: rgba(245, 158, 11, 0.16);
+      border-color: rgba(245, 158, 11, 0.5); font-weight: 700;
+    }
+    .pl-far {
+      color: #64748b; background: rgba(148, 163, 184, 0.08);
+      border-color: rgba(148, 163, 184, 0.22); font-size: 10px; font-weight: 500;
+    }
+    #watch-list .d-row-main { flex-wrap: wrap; row-gap: 3px; }
+    #watch-list .d-pnl-right {
+      flex-wrap: wrap; justify-content: flex-end; gap: 4px 6px;
+      margin-left: auto; min-width: 0; max-width: 100%;
+    }
+    #watch-list .d-pnl-right > span { white-space: nowrap; }
 
     /* ★ s27：我的持股卡片字體放大 1px（只限 #stock-list，不改股名 16px、損益金額 16px、損益率徽章 13px） ★ */
     #stock-list .d-stock-code { font-size: 12px; }
@@ -6226,6 +6770,8 @@ function buildMobileAppHtml(data, standalone) {
     #stock-list .d-row-today { font-size: 12px; }
     #stock-list .d-diag-row, #stock-list .d-diag-row .diag-detail-btn { font-size: 12px; }
     #stock-list .d-intel-list, #stock-list .d-intel-item { font-size: 12px; }
+    #stock-list .pl-exit-reached, #stock-list .pl-entry-reached, #stock-list .pl-near { font-size: 11px; }
+    #stock-list .pl-far { font-size: 10.5px; }
 
     /* ★ 彈窗共用樣式 (價格警示設定視窗等) ★ */
     .modal-box { background: #0f121a; border: 1px solid #2e384d; border-radius: 12px; }
@@ -6392,6 +6938,14 @@ function buildMobileAppHtml(data, standalone) {
     body.theme-paper .dd-body { color: #3a3328; }
     body.theme-paper .dd-body > div { border-bottom-color: #e6dabd; }
     body.theme-paper .dd-sec-head { color: #2b2418; }
+    body.theme-paper .pl-exit-reached { color: #3f6b4a; background: rgba(63, 107, 74, 0.12); border-color: rgba(63, 107, 74, 0.45); }
+    body.theme-paper .pl-entry-reached { color: #a1402f; background: rgba(161, 64, 47, 0.12); border-color: rgba(161, 64, 47, 0.45); }
+    body.theme-paper .pl-near { color: #8a4b00; background: rgba(217, 119, 6, 0.12); border-color: rgba(217, 119, 6, 0.45); }
+    body.theme-paper .pl-far { color: #75684a; background: rgba(138, 124, 92, 0.10); border-color: #ddd0b0; }
+    body.theme-paper .u6-inst-stale { color: #8a4b00; background: rgba(217, 119, 6, 0.12); border-color: rgba(217, 119, 6, 0.4); }
+    body.theme-paper .u6-inst-5d { color: #75684a; }
+    body.theme-paper .u6-inst-table .u6-it-name { color: #2b2418; }
+    body.theme-paper .u6-inst-table .u6-it-total td { border-top-color: #ddd0b0; }
     body.theme-paper .version-update-banner {
       background: rgba(47, 93, 138, 0.12); border-color: rgba(47, 93, 138, 0.4); color: #2f5d8a;
     }
@@ -6579,6 +7133,7 @@ function buildMobileAppHtml(data, standalone) {
     ${buildVersionReloadUrl_.toString()}
     ${parseBuyDateSortNum_.toString()}
     ${formatLastBuyDateLabel_.toString()}
+    ${priceLevelChip_.toString()}
     ${estimateLotTradeCost_.toString()}
     ${computeTradeStats_.toString()}
     ${computeMaxDrawdown_.toString()}
@@ -6809,25 +7364,57 @@ function buildMobileAppHtml(data, standalone) {
       }).join("");
 
       var codeArg = esc(JSON.stringify(String(c.code)));
-      // 第一行：三大法人（合計張數紅買綠賣 + 資料日期 + 標籤，點擊展開外資/投信/自營商明細）
+      // 第一行：三大法人（s28b：收合顯示「三大法人 MM/dd　合計買超/賣超 N 張 / 持平　5日 ±N」、過期標示「尚未更新」，點擊展開小表格；解析失敗退回原文）
       var instHtml = "";
       if (c.instLine) {
         var il = c.instLine;
         var lotsCls = colorClass(il.isUp, il.isDown);
         var instExp = Boolean(expandedIntelInstCodes[c.code]);
-        var instDateLabel = il.shortDateText ? (' (' + esc(il.shortDateText) + ')') : '';
+        var instDateLabel = il.shortDateText ? (' ' + esc(il.shortDateText)) : '';
+        var staleHtml = il.isStale ? '<span class="u6-inst-stale">尚未更新</span>' : '';
         var instTagsHtml = (il.tags || []).map(function(t) {
           return '<span class="chip chip-off" style="font-size:10px">' + esc(t) + '</span>';
         }).join("");
-        instHtml = '<div class="u6-metric-line" onclick="toggleIntelInstDetail(' + codeArg + ')">' +
-          '<span class="u6-metric-label">三大法人' + instDateLabel + '</span>' +
-          '<b class="' + lotsCls + '">' + esc(il.totalLotsText) + '</b>' +
-          instTagsHtml +
-          '<span style="font-size:10px;color:#64748b;margin-left:auto">' + (instExp ? '▾ 收合明細' : '▸ 展開明細') + '</span>' +
-        '</div>' +
-        (instExp && il.breakdownText ? '<div class="u6-metric-detail">' + esc(il.breakdownText) + '</div>' : '');
+        if (il.parsedOk && Array.isArray(il.rows) && il.rows.length > 0) {
+          var sum5dCls = colorClass(il.totalSum5d > 0, il.totalSum5d < 0);
+          var detailTableHtml = '<div class="u6-metric-detail"><table class="u6-inst-table"><tbody>' +
+            il.rows.map(function(r) {
+              var netCls = colorClass(r.isUp, r.isDown);
+              var s5Cls = colorClass(r.sum5dUp, r.sum5dDown);
+              var stCls = colorClass(r.streakDir > 0, r.streakDir < 0);
+              var stCell = r.streakText
+                ? (r.streakBold ? ('<b>' + esc(r.streakText) + '</b>') : esc(r.streakText))
+                : '';
+              var trCls = r.label === "合計" ? ' class="u6-it-total"' : '';
+              return '<tr' + trCls + '>' +
+                '<td class="u6-it-name">' + esc(r.label) + '</td>' +
+                '<td class="u6-it-net ' + netCls + '">' + esc(r.latestText) + '</td>' +
+                '<td class="u6-it-5d ' + s5Cls + '">' + (r.sum5dText ? ('5日 ' + esc(r.sum5dSignedText)) : '') + '</td>' +
+                '<td class="u6-it-streak ' + stCls + '">' + stCell + '</td>' +
+              '</tr>';
+            }).join("") +
+          '</tbody></table></div>';
+          instHtml = '<div class="u6-metric-line" onclick="toggleIntelInstDetail(' + codeArg + ')">' +
+            '<span class="u6-metric-label">三大法人' + instDateLabel + '</span>' +
+            staleHtml +
+            '<b class="' + lotsCls + '">' + esc(il.collapsedTotalText) + '</b>' +
+            '<span class="u6-inst-5d">5日 <b class="' + sum5dCls + '">' + esc(il.totalSum5dSignedText) + '</b></span>' +
+            instTagsHtml +
+            '<span style="font-size:10px;color:#64748b;margin-left:auto">' + (instExp ? '▾ 收合明細' : '▸ 展開明細') + '</span>' +
+          '</div>' + (instExp ? detailTableHtml : '');
+        } else {
+          var fallbackTxt = il.breakdownText || il.rawSummary || il.rawValue || il.totalLotsText || "-";
+          instHtml = '<div class="u6-metric-line" onclick="toggleIntelInstDetail(' + codeArg + ')">' +
+            '<span class="u6-metric-label">三大法人' + instDateLabel + '</span>' +
+            staleHtml +
+            '<b class="' + lotsCls + '">' + esc(il.totalLotsText) + '</b>' +
+            instTagsHtml +
+            '<span style="font-size:10px;color:#64748b;margin-left:auto">' + (instExp ? '▾ 收合明細' : '▸ 展開明細') + '</span>' +
+          '</div>' +
+          (instExp && fallbackTxt ? '<div class="u6-metric-detail">' + esc(fallbackTxt) + '</div>' : '');
+        }
       } else {
-        instHtml = '<div class="u6-metric-line" style="cursor:default"><span class="u6-metric-label">三大法人</span><span style="color:#64748b;font-size:11px">尚無今日法人資料</span></div>';
+        instHtml = '<div class="u6-metric-line" style="cursor:default"><span class="u6-metric-label">三大法人</span><span style="color:#64748b;font-size:11px">尚無法人資料</span></div>';
       }
 
       // 第二行：月營收（只顯示月份、年增率 %、近 12 月新高或連 N 月年增標籤，點擊展開明細）
@@ -7284,6 +7871,20 @@ function buildMobileAppHtml(data, standalone) {
           code: s.code,
           pocketLabel: (data && data.pocket === "combined" && s.pocketLabel) ? s.pocketLabel : ""
         });
+        var ndHold = (dg && dg.nextDay) || null;
+        var exitObj = (ndHold && ndHold.nearestExit) || null;
+        var holdAtrVal = (ndHold && ndHold.atrRange && ndHold.atrRange.atr14 !== undefined && ndHold.atrRange.atr14 !== null)
+          ? ndHold.atrRange.atr14
+          : (dg && dg.atr14 !== undefined ? dg.atr14 : null);
+        var holdDataDate = (dg && (dg.date || dg.dataDate)) || (data && data.diagnosis && data.diagnosis.dataDate) || "";
+        var exitChipHtml = (dg && exitObj)
+          ? priceLevelChip_("exit", s.price !== undefined && s.price !== null && s.price !== "-" ? s.price : s.priceNum, exitObj, holdAtrVal, {
+              dataDate: holdDataDate,
+              today: data && data.today,
+              now: data && data.now,
+              isTradingHours: data && data.isTradingHours
+            })
+          : "";
         sHtml += '<div class="dense-stock-card">' +
           '<div class="d-row-main">' +
             '<div class="d-info-left">' +
@@ -7306,6 +7907,7 @@ function buildMobileAppHtml(data, standalone) {
             '<div class="d-sub-rt">' +
               '<span>現價 <span class="d-rt-price' + (s.isLimitUp ? ' limit-up-price' : (s.isLimitDown ? ' limit-down-price' : '')) + '">' + esc(s.price) + '</span></span>' +
               '<span class="d-rt-rate ' + rtTxtClass + '">(' + esc(s.rateText) + ')</span>' +
+              exitChipHtml +
               (s.trend && s.trend.length > 1 ? '<span class="mini-spark">' + renderSparkline(s.trend, s.refPrice, s.isUp, s.isDown) + '</span>' : '') +
             '</div>' +
           '</div>' +
@@ -7384,12 +7986,8 @@ function buildMobileAppHtml(data, standalone) {
       if (dg.defensePriceText && dg.defensePriceText !== "-") {
         badges.push('<span class="d-sub-item">防守 <b>' + esc(dg.defensePriceText) + '</b>（距 <b>' + esc(dg.defenseDistText || "-") + '</b>）</span>');
       }
-      // 2-7：主要那一行顯示「明日 出場 ≤ X／入場 ≥ Y（量 ≥ N 張）」
+      // s28：卡片燈號列不再輸出「明日 出場／入場」（改由現價／收盤價旁標籤顯示，完整內容留在細項視窗）
       var nd = dg.nextDay || null;
-      var ndSummary = (nd && nd.summaryText) ? nd.summaryText : "";
-      if (ndSummary) {
-        badges.push('<span class="d-sub-item d-nextday-main"><b>' + esc(ndSummary) + '</b></span>');
-      }
       if (dg.barSource === "盤中報價補值" && !isStaleRow) {
         badges.push('<span class="d-sub-item" style="color:#60a5fa">📌 盤中報價補值</span>');
       } else if (isStaleRow) {
@@ -7468,14 +8066,53 @@ function buildMobileAppHtml(data, standalone) {
         box.innerHTML = '<div class="empty-box">👀 試算表「觀察清單」目前尚無啟用（Y）的觀察股</div>';
         return;
       }
+      var holdPriceByCode = {};
+      if (data && Array.isArray(data.stocks)) {
+        data.stocks.forEach(function(hs) {
+          if (!hs || !hs.code || Object.prototype.hasOwnProperty.call(holdPriceByCode, hs.code)) return;
+          var hpRaw = (hs.price !== undefined && hs.price !== null && hs.price !== "-") ? hs.price : hs.priceNum;
+          var hpNum = parseFloat(String(hpRaw === undefined || hpRaw === null ? "" : hpRaw).replace(/,/g, ""));
+          if (!isNaN(hpNum) && hpNum > 0) {
+            holdPriceByCode[hs.code] = hpRaw;
+          }
+        });
+      }
       var html = "";
       list.forEach(function(w) {
         var dg = diagMap[w.code] || null;
         var closeNum = (dg && typeof dg.close === "number" && dg.close > 0) ? dg.close : parseFloat(String((dg && dg.close) || "").replace(/,/g, ""));
         var closeTxt = (!isNaN(closeNum) && closeNum > 0) ? dg.close : "-";
         var chgTxt = dg && dg.chgPct ? dg.chgPct : "-";
+        var hasHoldRealtime = Object.prototype.hasOwnProperty.call(holdPriceByCode, w.code);
+        var watchPriceForLevel = hasHoldRealtime ? holdPriceByCode[w.code] : (dg ? dg.close : null);
+        var ndWatch = (dg && dg.nextDay) || null;
+        var entryObj = (ndWatch && ndWatch.nearestEntry) || null;
+        var watchAtrVal = (ndWatch && ndWatch.atrRange && ndWatch.atrRange.atr14 !== undefined && ndWatch.atrRange.atr14 !== null)
+          ? ndWatch.atrRange.atr14
+          : (dg && dg.atr14 !== undefined ? dg.atr14 : null);
+        var watchDataDate = (dg && (dg.date || dg.dataDate)) || (data && data.diagnosis && data.diagnosis.dataDate) || "";
+        var hasVolCond = Boolean(
+          entryObj && (
+            entryObj.requiresMomentumVol === true ||
+            (entryObj.requiresMomentumVol === undefined && (
+              (entryObj.volRequired !== undefined && entryObj.volRequired !== null && Number(entryObj.volRequired) > 0) ||
+              (entryObj.reason && String(entryObj.reason).indexOf("立勢") !== -1) ||
+              (entryObj.volNote && String(entryObj.volNote).indexOf("需量") !== -1)
+            ))
+          )
+        );
+        var entryChipHtml = (dg && entryObj)
+          ? priceLevelChip_("entry", watchPriceForLevel, entryObj, watchAtrVal, {
+              hasVolCondition: hasVolCond,
+              isClosePrice: !hasHoldRealtime,
+              dataDate: watchDataDate,
+              today: data && data.today,
+              now: data && data.now,
+              isTradingHours: data && data.isTradingHours
+            })
+          : "";
         var priceColHtml = dg
-          ? '<span style="font-size:12px;font-weight:700">收盤 ' + esc(closeTxt) + ' (' + esc(chgTxt) + ')</span>'
+          ? '<span style="font-size:12px;font-weight:700">收盤 ' + esc(closeTxt) + ' (' + esc(chgTxt) + ')</span>' + entryChipHtml
           : '<span class="watch-no-diag" style="font-size:11px;color:#94a3b8;font-weight:500">尚未體檢（15 點後更新）</span>';
         var entryNum = (w.entryPrice !== null && w.entryPrice !== undefined && w.entryPrice !== "") ? parseFloat(String(w.entryPrice).replace(/,/g, "")) : NaN;
         var entryTxt = (!isNaN(entryNum) && entryNum > 0) ? w.entryPrice : "-";

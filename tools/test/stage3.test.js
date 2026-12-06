@@ -2706,7 +2706,7 @@ test("s17 U6 情報頁改版：origTitle 與 24 字結論驗證、今日焦點�
 
   const renderedHtml = els["intel-list"].innerHTML;
   assert.ok(renderedHtml.includes("今日焦點"), "應渲染今日焦點區塊");
-  assert.ok(renderedHtml.includes("三大法人 (12/02)"), "卡片上應顯示法人資料日期 (12/02)");
+  assert.ok(renderedHtml.includes("三大法人 12/02"), "卡片上應顯示法人資料日期 12/02");
   assert.ok(renderedHtml.includes("2026/11 營收"), "卡片上應顯示月營收資料月份 (2026/11)");
   assert.ok(renderedHtml.includes("其他 1 檔"), "應將無新聞且無標籤的 2412 收進『其他 1 檔』摺疊區");
   assert.ok(

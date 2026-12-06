@@ -1314,12 +1314,13 @@ test("階段 U (U1~U5)：紅立綠破與警示燈號、U2/U3 摺疊細項與 loc
   assert.ok(alertHtml.includes("🔴") && alertHtml.includes("已漲破"), "U1：價格警示漲破應使用 🔴");
   assert.ok(alertHtml.includes("🟢") && alertHtml.includes("已跌破"), "U1：價格警示跌破應使用 🟢");
 
-  // U3 & 2-7：主要那一行 (d-diag-row) 包含 ★ 強於大盤 與 明日 出場 ≤ X／入場 ≥ Y（量 ≥ N 張），且不含 5日/20日完整數字
+  // U3 & s28：主要那一行 (d-diag-row) 包含 ★ 強於大盤，不含 5日/20日完整數字，且不再顯示「明日 出場／入場」行 (.d-nextday-main)
   const mainRowMatch = holdHtml.match(/<div class="d-diag-row"[^>]*>([\s\S]*?)<\/div>/);
   assert.ok(mainRowMatch, "應有 d-diag-row 主要列");
   assert.ok(mainRowMatch[1].includes("★ 強於大盤"), "U3：主要列應顯示 ★ 強於大盤精簡標籤");
   assert.ok(!mainRowMatch[1].includes("5日 +4.2"), "U3：RS 5日/20日完整數字不得出現在主要列");
-  assert.ok(mainRowMatch[1].includes("明日 出場 ≤ 1005／入場 ≥ 1060（量 ≥ 35000 張）"), "2-7：主要列應顯示明日出場/入場與量門檻");
+  assert.ok(!holdHtml.includes("d-nextday-main") && !mainRowMatch[1].includes("明日 出場"), "s28：卡片燈號列不再顯示明日出場/入場摘要行");
+  assert.ok(!watchHtml.includes("d-nextday-main"), "s28：觀察卡燈號列亦不再顯示明日出場/入場摘要行");
 
   // U2 & s27：卡片內不再輸出 .d-diag-detail，改由「細項」按鈕彈出 #diag-detail-box 視窗
   assert.ok(!holdHtml.includes("d-diag-detail"), "s27：卡片內不再輸出 .d-diag-detail");
@@ -4978,4 +4979,1095 @@ test("s27：持股卡字體放大 1px（僅限 #stock-list）、體檢與明日�
   assert.ok(xssBody.includes("・破線價：1005") && xssBody.includes("・震盪區間：1030 ~ 1070"));
   sb.closeDiagDetail();
   assert.equal(getEl("diag-detail-box").style.display, "none", "點擊底色或關閉按鈕應關閉視窗");
+});
+
+test("s28：priceLevelChip_ 純函式（出場/入場三態、0.5 ATR 邊界、無 ATR、無效值、資料日逾 4 天、盤中時間注入、收盤價標示）與卡片渲染驗證", () => {
+  const { ctx } = loadBackend();
+  const fullHtml = ctx.buildMobileAppHtml(null, true);
+  assert.ok(!fullHtml.includes(".d-nextday-main"), "s28：已移除未使用的 .d-nextday-main CSS");
+
+  const fn = ctx.priceLevelChip_;
+  assert.equal(typeof fn, "function", "應匯出純函式 priceLevelChip_");
+
+  // 1. 出場 (exit) 三種狀態與邊界測試
+  // (a) 已達：現價 < 出場價 與 現價 === 出場價；非盤中 vs 平日 09:00–13:30
+  assert.equal(
+    fn("exit", 1010, 1015, 20, { now: "2026-12-04T14:00:00+08:00" }),
+    '<span class="pl-chip pl-exit-reached">⚠ 已達出場 1015</span>'
+  );
+  assert.equal(
+    fn("exit", "1,015", 1015, 20, { now: "2026-12-04T09:00:00+08:00" }),
+    '<span class="pl-chip pl-exit-reached">⚠ 已達出場 1015・看收盤</span>',
+    "剛好等於出場價且平日 09:00 應顯示已達並加・看收盤"
+  );
+  assert.equal(
+    fn("exit", 22.15, 22.15, 0.25, { now: "2026-12-04T13:30:00+08:00" }),
+    '<span class="pl-chip pl-exit-reached">⚠ 已達出場 22.15・看收盤</span>',
+    "小數價格 22.15 格式與平日 13:30 邊界"
+  );
+  assert.equal(
+    fn("exit", 1015, 1015, 20, { now: "2026-12-04T08:59:00+08:00" }),
+    '<span class="pl-chip pl-exit-reached">⚠ 已達出場 1015</span>',
+    "08:59 尚未開盤不加・看收盤"
+  );
+  assert.equal(
+    fn("exit", 1015, 1015, 20, { now: "2026-12-04T13:31:00+08:00" }),
+    '<span class="pl-chip pl-exit-reached">⚠ 已達出場 1015</span>',
+    "13:31 已收盤不加・看收盤"
+  );
+  assert.equal(
+    fn("exit", 1015, 1015, 20, { now: "2026-12-05T10:00:00+08:00" }),
+    '<span class="pl-chip pl-exit-reached">⚠ 已達出場 1015</span>',
+    "週六 10:00 非平日不加・看收盤"
+  );
+
+  // (b) 接近：0 < 現價 - 出場價 <= 0.5 * ATR（含剛好等於 0.5 * ATR）
+  // 現價 1025，出場價 1015，差 10，ATR = 20 (0.5 * ATR = 10) -> 剛好等於 0.5 ATR，距離 = 10 / 1025 = 0.9756% -> 1.0%
+  assert.equal(
+    fn("exit", 1025, 1015, 20, { now: "2026-12-04T10:00:00+08:00" }),
+    '<span class="pl-chip pl-near">距出場 1.0%</span>',
+    "剛好等於 0.5 ATR 應判為接近"
+  );
+  // 現價 1021，出場價 1015，差 6 <= 10，距離 = 6 / 1021 = 0.5876% -> 0.6%
+  assert.equal(
+    fn("exit", 1021, 1015, 20, { now: "2026-12-04T10:00:00+08:00" }),
+    '<span class="pl-chip pl-near">距出場 0.6%</span>'
+  );
+
+  // (c) 遠：現價 - 出場價 > 0.5 * ATR
+  // 現價 1050，出場價 1015，差 35 > 10，距離 = 35 / 1050 = 3.333% -> 3.3%
+  assert.equal(
+    fn("exit", "1,050", 1015, 20, { now: "2026-12-04T10:00:00+08:00" }),
+    '<span class="pl-chip pl-far">出場 1015・距3.3%</span>'
+  );
+
+  // (d) 沒有 ATR 時，沒有「接近」狀態，只分「已達」和「遠」
+  assert.equal(
+    fn("exit", 1021, 1015, null, { now: "2026-12-04T10:00:00+08:00" }),
+    '<span class="pl-chip pl-far">出場 1015・距0.6%</span>',
+    "無 ATR 時即使只差 0.6% 也應歸為遠"
+  );
+  assert.equal(
+    fn("exit", 1015, 1015, null, { now: "2026-12-04T15:00:00+08:00" }),
+    '<span class="pl-chip pl-exit-reached">⚠ 已達出場 1015</span>',
+    "無 ATR 時已達仍正常判定"
+  );
+
+  // 2. 入場 (entry) 三種狀態與邊界測試
+  // (a) 已達：價格 >= 入場價（含剛好等於入場價），測試有/無量條件、即時價（現價）盤中 vs 收盤價（收盤）
+  assert.equal(
+    fn("entry", 1060, 1060, 20, { hasVolCondition: false, isClosePrice: false, now: "2026-12-04T14:00:00+08:00" }),
+    '<span class="pl-chip pl-entry-reached">⚑ 已達入場 1060（現價）</span>'
+  );
+  assert.equal(
+    fn("entry", 1065, 1060, 20, { hasVolCondition: true, isClosePrice: false, now: "2026-12-04T10:30:00+08:00" }),
+    '<span class="pl-chip pl-entry-reached">⚑ 已達入場 1060・看量・看收盤（現價）</span>',
+    "用即時價、有量條件且在平日盤中時應同時加・看量・看收盤（現價）"
+  );
+  assert.equal(
+    fn("entry", 1060, 1060, 20, { hasVolCondition: true, isClosePrice: true, now: "2026-12-04T10:30:00+08:00" }),
+    '<span class="pl-chip pl-entry-reached">⚑ 已達入場 1060・看量（收盤）</span>',
+    "用體檢收盤價時即使在平日盤中也不加・看收盤，末尾加（收盤）"
+  );
+
+  // (b) 接近：0 < 入場價 - 價格 <= 0.5 * ATR（含剛好等於 0.5 * ATR）
+  // 價格 1050，入場價 1060，差 10 === 0.5 * 20，距離 = 10 / 1050 = 0.952% -> 1.0%
+  assert.equal(
+    fn("entry", 1050, 1060, 20, { isClosePrice: false, now: "2026-12-04T10:00:00+08:00" }),
+    '<span class="pl-chip pl-near">距入場 1.0%（現價）</span>',
+    "剛好等於 0.5 ATR 且用即時價時應判為接近並標示（現價）"
+  );
+  assert.equal(
+    fn("entry", 1054, 1060, 20, { isClosePrice: true, now: "2026-12-04T10:00:00+08:00" }),
+    '<span class="pl-chip pl-near">距入場 0.6%（收盤）</span>'
+  );
+
+  // (c) 遠：入場價 - 價格 > 0.5 * ATR
+  // 價格 300，入場價 310，差 10 > 0.5 * 8，距離 = 10 / 300 = 3.333% -> 3.3%
+  assert.equal(
+    fn("entry", 300, 310, 8, { isClosePrice: false, now: "2026-12-04T10:00:00+08:00" }),
+    '<span class="pl-chip pl-far">入場 310・距3.3%（現價）</span>'
+  );
+  assert.equal(
+    fn("entry", 300, 310, 8, { isClosePrice: true, now: "2026-12-04T10:00:00+08:00" }),
+    '<span class="pl-chip pl-far">入場 310・距3.3%（收盤）</span>'
+  );
+
+  // 3. 異常與不顯示邊界：無 nextDay、available 為假、價格無法解析、資料日太舊（> 4 個日曆日）
+  assert.equal(fn("exit", 1050, { available: false, price: 1015 }, 20), "");
+  assert.equal(fn("exit", 1050, 1015, 20, { available: false }), "");
+  assert.equal(fn("exit", 1050, 1015, 20, { nextDay: null }), "");
+  assert.equal(fn("exit", "-", 1015, 20), "");
+  assert.equal(fn("exit", 0, 1015, 20), "");
+  assert.equal(fn("exit", -10, 1015, 20), "");
+  assert.equal(fn("exit", "abc", 1015, 20), "");
+  assert.equal(fn("exit", 1050, null, 20), "");
+  assert.equal(fn("exit", 1050, 0, 20), "");
+  // 資料日剛好早 4 個日曆日（2026/12/02 vs 2026/12/06）-> 顯示
+  assert.ok(
+    fn("exit", 1050, 1015, 20, { dataDate: "2026/12/02", today: "2026/12/06", now: "2026-12-06T10:00:00+08:00" }).includes("出場 1015・距3.3%"),
+    "資料日早 4 個日曆日內仍顯示"
+  );
+  // 資料日早 5 個日曆日（2026/12/01 vs 2026/12/06）-> 不顯示
+  assert.equal(
+    fn("exit", 1050, 1015, 20, { dataDate: "2026/12/01", today: "2026/12/06", now: "2026-12-06T10:00:00+08:00" }),
+    "",
+    "資料日比今天早超過 4 個日曆日時不顯示標籤"
+  );
+
+  // 4. 前端渲染整合測試：持股卡現價旁標籤、觀察股用持股現價 vs 收盤價、移除卡片明日出場行並保留細項視窗
+  const scriptMatch = fullHtml.match(/<script>([\s\S]*?)<\/script>/);
+  const elements = {};
+  const getEl = (id) => {
+    if (!elements[id]) {
+      elements[id] = {
+        innerHTML: "",
+        innerText: "",
+        textContent: "",
+        style: {},
+        offsetParent: null,
+        getBoundingClientRect: () => ({ top: 0 }),
+        classList: { toggle: () => {} },
+        querySelectorAll: () => [],
+      };
+    }
+    return elements[id];
+  };
+  const sb = {
+    console, Date, Math, JSON, String, Number, Boolean, Array, Object, RegExp, Error,
+    parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
+    setTimeout: () => {}, clearTimeout: () => {}, setInterval: () => {}, clearInterval: () => {},
+    location: { hash: "", pathname: "/realstock.html", search: "" },
+    history: { replaceState: () => {} },
+    window: { innerHeight: 800, addEventListener: () => {} },
+    document: {
+      visibilityState: "hidden",
+      body: { classList: { toggle: () => {} } },
+      addEventListener: () => {},
+      getElementById: getEl,
+      querySelector: () => ({ innerText: "", textContent: "", style: {}, querySelectorAll: () => [] }),
+      querySelectorAll: () => [],
+      createDocumentFragment: () => ({ appendChild: () => {} }),
+      createElement: () => ({ style: {}, appendChild: () => {} }),
+    },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  };
+  sb.window.document = sb.document;
+  vm.createContext(sb);
+  vm.runInContext(scriptMatch[1], sb);
+
+  const renderData = {
+    today: "2026/12/04",
+    now: "2026-12-04T10:15:00+08:00",
+    pocket: "1",
+    stocks: [
+      {
+        code: "2330", name: "台積電", price: "1,050", priceNum: 1050, rateText: "+1.94%", isUp: true,
+        shares: "1,000", avgPrice: "1,000.00", cost: "1,000,000", costNum: 1000000, marketValueNum: 1050000,
+        pnlFormatted: "+50,000", pnlRate: "+5.00%", pnlRateNum: 5, weightNum: 60, weightText: "60.0%",
+        todayPnlText: "+20,000", trend: [1040, 1045, 1050], refPrice: 1030,
+      },
+      {
+        code: "3017", name: "奇鋐", price: "1,315", priceNum: 1315, rateText: "+9.98%", isUp: true,
+        shares: "1,000", avgPrice: "1,200.00", cost: "1,200,000", costNum: 1200000, marketValueNum: 1315000,
+        pnlFormatted: "+115,000", pnlRate: "+9.58%", pnlRateNum: 9.58, weightNum: 40, weightText: "40.0%",
+        todayPnlText: "+30,000",
+      },
+    ],
+    watchlist: [
+      // 3017 同時是持股（現價 1,315 >= 入場價 1310）-> 用持股現價，不加（收盤），平日盤中加・看量・看收盤
+      { code: "3017", name: "奇鋐", entryPrice: 1250, addedDate: "2026/11/01" },
+      // 2454 非持股（體檢收盤價 1,290，入場價 1300，ATR 25）-> 用收盤價，加（收盤）
+      { code: "2454", name: "聯發科", entryPrice: 1250, addedDate: "2026/11/10" },
+    ],
+    diagnosis: {
+      updatedAt: "2026/12/04 15:10",
+      dataDate: "2026/12/04",
+      holdings: {
+        "2330": {
+          code: "2330", name: "台積電", standStatus: "立3(確認)", breakStatus: "無",
+          defensePriceText: "1,020.00 (MA20)", defenseDistText: "2.86%",
+          nextDay: {
+            summaryText: "明日 出場 ≤ 1015／入場 ≥ 1060",
+            nearestExit: { available: true, price: 1015, text: "≤ 1015（破線）" },
+            nearestEntry: { available: true, price: 1060, text: "≥ 1060（立勢）" },
+            atrRange: { atr14: 20, text: "1030 ~ 1070" },
+          },
+        },
+        "3017": {
+          code: "3017", name: "奇鋐", standStatus: "立2(試單)", breakStatus: "無",
+          defensePriceText: "1,307.00 (大量低)", defenseDistText: "0.61%",
+          nextDay: {
+            summaryText: "明日 出場 ≤ 1307／入場 ≥ 1320",
+            nearestExit: { available: true, price: 1307, text: "≤ 1307（破量低）" },
+            atrRange: { atr14: 20, text: "1295 ~ 1335" },
+          },
+        },
+      },
+      watchlist: {
+        "3017": {
+          code: "3017", name: "奇鋐", close: "1,300.00", chgPct: "+8.00%",
+          standStatus: "立2(試單)", breakStatus: "無",
+          nextDay: {
+            summaryText: "明日 出場 ≤ 1250／入場 ≥ 1310",
+            nearestEntry: { available: true, price: 1310, requiresMomentumVol: true, volRequired: 18500, text: "≥ 1310（立勢；需量 ≥ 18500 張）" },
+            atrRange: { atr14: 20, text: "1280 ~ 1320" },
+          },
+        },
+        "2454": {
+          code: "2454", name: "聯發科", close: "1,290.00", chgPct: "+1.18%",
+          standStatus: "立1(觀察)", breakStatus: "無",
+          nextDay: {
+            summaryText: "明日 出場 ≤ 1260／入場 ≥ 1300",
+            nearestEntry: { available: true, price: 1300, requiresMomentumVol: false, text: "≥ 1300（立線）" },
+            atrRange: { atr14: 25, text: "1265 ~ 1315" },
+          },
+        },
+      },
+    },
+  };
+
+  sb.renderStocks(renderData);
+  sb.renderWatchlist(renderData);
+  const hOut = getEl("stock-list").innerHTML;
+  const wOut = getEl("watch-list").innerHTML;
+
+  // 驗證持股卡標籤位置在 (+1.94%) 之後、.mini-spark 之前
+  const idxRate = hOut.indexOf("(+1.94%)</span>");
+  const idxExitChip = hOut.indexOf('<span class="pl-chip pl-far">出場 1015・距3.3%</span>');
+  const idxSpark = hOut.indexOf('<span class="mini-spark">');
+  assert.ok(idxRate !== -1 && idxExitChip > idxRate && idxSpark > idxExitChip, "出場價標籤必須在漲跌幅之後、走勢小圖之前");
+  assert.ok(hOut.includes('<span class="pl-chip pl-near">距出場 0.6%</span>'), "3017 應顯示琥珀色接近標籤");
+  assert.ok(!hOut.includes("明日 出場"), "持股卡片上不得再出現『明日 出場』摘要行");
+
+  // 驗證觀察卡標籤位置在「收盤 X (漲跌%)」之後，且區分同為持股（即時價，標（現價））與非持股（收盤價，標（收盤））
+  assert.ok(
+    wOut.includes('收盤 1,300.00 (+8.00%)</span><span class="pl-chip pl-entry-reached">⚑ 已達入場 1310・看量・看收盤（現價）</span>'),
+    "3017 同時為持股時應採用持股現價 1,315 判定已達入場 1310，加・看量・看收盤（現價）"
+  );
+  assert.ok(
+    wOut.includes('收盤 1,290.00 (+1.18%)</span><span class="pl-chip pl-near">距入場 0.8%（收盤）</span>'),
+    "2454 非持股時應採用體檢收盤價 1,290 判定接近，末尾加（收盤）"
+  );
+  assert.ok(!wOut.includes("明日 出場"), "觀察卡片上不得再出現『明日 出場』摘要行");
+
+  // 驗證細項視窗仍保留明日關鍵價各項
+  sb.showDiagDetail("hold_1_2330");
+  const modalBody = getEl("dd-body").innerHTML;
+  assert.ok(modalBody.includes("🎯 明日關鍵價") && modalBody.includes("・最近出場價：≤ 1015（破線）") && modalBody.includes("・最近入場價：≥ 1060（立勢）"));
+});
+
+test("s28b：collectFinMindIntelTrigger / setupFinMindTriggers、對象涵蓋錢袋1+錢袋2+觀察股去重、三大法人快取時間規則 (6h/1h/NODATA 1h)、情報頁三大法人單行與展開表格及過期/失敗退回/XSS 驗證", () => {
+  // 1. 後端：休市日略過 vs 交易日執行、setupFinMindTriggers 刪舊建新、對象涵蓋錢袋1+錢袋2+觀察股去重且名稱優先用持股
+  const sheetsData = {
+    持股: [
+      ["表頭1"],
+      ["股號", "股名", "成本", "股數"],
+      ["2330", "台積電(持股名)", 1000000, 1000],
+    ],
+    持股2: [
+      ["表頭1"],
+      ["股號", "股名", "成本", "股數"],
+      ["3017", "奇鋐", 500000, 1000],
+      ["2330", "台積電(錢袋2名)", 500000, 500],
+    ],
+    觀察清單: [
+      ["代號", "名稱", "加入日", "加入理由", "所屬題材", "預計進場價", "備註", "啟用"],
+      ["2330", "台積電(觀察名)", "2026/11/01", "理由", "AI", 1000, "", "Y"],
+      ["2454", "聯發科", "2026/11/05", "理由", "IC", 1250, "", "Y"],
+      ["9999", "未啟用股", "2026/11/06", "理由", "", 100, "", "N"],
+    ],
+  };
+  const backendEnv = loadBackend({ sheets: sheetsData });
+  const { ctx } = backendEnv;
+
+  // (1a) setupFinMindTriggers 刪舊建新（不誤刪其他觸發器）
+  const deletedHandlers = [];
+  const createdSpecs = [];
+  const existingTriggers = [
+    { getHandlerFunction: () => "collectRawNewsMorningTrigger" },
+    { getHandlerFunction: () => "collectFinMindIntelTrigger" },
+  ];
+  ctx.ScriptApp.getProjectTriggers = () => existingTriggers;
+  ctx.ScriptApp.deleteTrigger = (t) => deletedHandlers.push(t.getHandlerFunction());
+  ctx.ScriptApp.newTrigger = (handler) => {
+    const spec = { handler, hour: null, days: null, tz: null };
+    const builder = {
+      timeBased: () => builder,
+      atHour: (h) => { spec.hour = h; return builder; },
+      everyDays: (d) => { spec.days = d; return builder; },
+      inTimezone: (tz) => { spec.tz = tz; return builder; },
+      create: () => { createdSpecs.push(spec); return {}; },
+    };
+    return builder;
+  };
+  ctx.setupFinMindTriggers();
+  assert.deepEqual(deletedHandlers, ["collectFinMindIntelTrigger"], "只應刪除舊的 collectFinMindIntelTrigger");
+  assert.equal(createdSpecs.length, 1);
+  assert.deepEqual(createdSpecs[0], {
+    handler: "collectFinMindIntelTrigger",
+    hour: 21,
+    days: 1,
+    tz: "Asia/Taipei",
+  });
+
+  // (1b) 休市日略過 vs 交易日執行，且對象包含錢袋1 + 錢袋2 + 觀察股（去重，名稱優先用持股）
+  let instCapturedCodes = null;
+  let revCapturedCodes = null;
+  let writtenItems = null;
+  ctx.fetchFinMindInstitutionalItems_ = (codes) => {
+    instCapturedCodes = JSON.parse(JSON.stringify(codes));
+    return {
+      items: codes.map((c) => ({ cat: "三大法人", code: c.code, name: c.name, title: "2026/12/04 三大法人買賣超", summary: "摘要", value: "+10 張" })),
+      failed: [],
+      limited: false,
+    };
+  };
+  ctx.fetchFinMindRevenueItems_ = (codes) => {
+    revCapturedCodes = JSON.parse(JSON.stringify(codes));
+    return {
+      items: codes.map((c) => ({ cat: "月營收", code: c.code, name: c.name, title: "2026/11 月營收", summary: "摘要", value: "+10%" })),
+      failed: [],
+      limited: false,
+    };
+  };
+  ctx.writeIntelPart_ = (part, date, session, items) => {
+    writtenItems = items;
+    return { ok: true, written: items.length };
+  };
+
+  ctx.isTradingDay_ = () => false;
+  const resHoliday = ctx.collectFinMindIntelTrigger();
+  assert.equal(resHoliday.skipped, true, "休市日應直接略過");
+  assert.equal(instCapturedCodes, null, "休市日不應呼叫抓取");
+
+  ctx.isTradingDay_ = () => true;
+  ctx.collectFinMindIntelTrigger();
+  assert.deepEqual(
+    instCapturedCodes,
+    [
+      { code: "2330", name: "台積電(持股名)" },
+      { code: "3017", name: "奇鋐" },
+      { code: "2454", name: "聯發科" },
+    ],
+    "應涵蓋錢袋1(2330)+錢袋2(3017)+啟用觀察股(2454)，去重且 2330 名稱優先採用持股名稱"
+  );
+  assert.deepEqual(revCapturedCodes, instCapturedCodes, "月營收也應使用同一份去重對象");
+  assert.equal(writtenItems.length, 6);
+
+  // (1c) 三大法人快取 TTL 驗證：latestDate === today 為 6h (21600s)，latestDate !== today 為 1h (3600s)，NODATA 為 1h (3600s)
+  const envCache = loadBackend();
+  const cachePuts = [];
+  envCache.ctx.CacheService = {
+    getScriptCache: () => ({
+      get: () => null,
+      put: (k, v, ttl) => cachePuts.push({ key: k, val: v, ttl }),
+    }),
+  };
+  const realTodayIso = envCache.ctx.Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy-MM-dd");
+  envCache.ctx.finMindFetch_ = (dataset, id) => {
+    if (id === "2330") {
+      // 最新資料日等於今天 -> 6 小時
+      return {
+        ok: true,
+        limited: false,
+        data: [{ date: realTodayIso, name: "Foreign_Investor", buy: 200000, sell: 100000 }],
+      };
+    }
+    if (id === "3017") {
+      // 最新資料日不是今天（例如 2026-12-01）-> 1 小時
+      return {
+        ok: true,
+        limited: false,
+        data: [{ date: "2026-12-01", name: "Foreign_Investor", buy: 100000, sell: 300000 }],
+      };
+    }
+    // 空資料 -> NODATA 1 小時
+    return { ok: true, limited: false, data: [] };
+  };
+  envCache.ctx.fetchFinMindInstitutionalItems_([
+    { code: "2330", name: "台積電" },
+    { code: "3017", name: "奇鋐" },
+    { code: "00999", name: "無資料檔" },
+  ]);
+  const put2330 = cachePuts.find((p) => p.key.startsWith("FM_INST_2330_"));
+  const put3017 = cachePuts.find((p) => p.key.startsWith("FM_INST_3017_"));
+  const put00999 = cachePuts.find((p) => p.key.startsWith("FM_INST_00999_"));
+  assert.equal(put2330.ttl, 6 * 3600, "資料日等於今天時應快取 6 小時 (21600s)");
+  assert.equal(put3017.ttl, 3600, "資料日不是今天時應只快取 1 小時 (3600s)");
+  assert.equal(put00999.val, "NODATA");
+  assert.equal(put00999.ttl, 3600, "NODATA 負向快取應為 1 小時 (3600s)");
+
+  // 2. 前端：用 computeInstitutionalStats_ 實際產生的 summary / value 測試 parseIntelInstLine_ 與 renderIntel
+  // 構造 4 個交易日的原始列（含外資連買3日、投信連買>=4日以觸發 ≥、自營商持平、外資自營商買超12張）
+  const rawRowsWithFd = [
+    // Day 1 (2026-12-01): 投信買
+    { date: "2026-12-01", name: "Foreign_Investor", buy: 0, sell: 500000 },
+    { date: "2026-12-01", name: "Investment_Trust", buy: 100000, sell: 0 },
+    { date: "2026-12-01", name: "Dealer_self", buy: 50000, sell: 0 },
+    // Day 2 (2026-12-02): 外資買、投信買
+    { date: "2026-12-02", name: "Foreign_Investor", buy: 1000000, sell: 0 },
+    { date: "2026-12-02", name: "Investment_Trust", buy: 200000, sell: 0 },
+    { date: "2026-12-02", name: "Dealer_self", buy: 30000, sell: 0 },
+    // Day 3 (2026-12-03): 外資買、投信買
+    { date: "2026-12-03", name: "Foreign_Investor", buy: 1500000, sell: 0 },
+    { date: "2026-12-03", name: "Investment_Trust", buy: 300000, sell: 0 },
+    { date: "2026-12-03", name: "Dealer_self", buy: 0, sell: 0 },
+    // Day 4 (2026-12-04): 外資買1000張(連買3日)、投信買400張(連買≥4日，全部4天皆買)、自營商0張(持平)、外資自營商+12張
+    { date: "2026-12-04", name: "Foreign_Investor", buy: 1000000, sell: 0 },
+    { date: "2026-12-04", name: "Investment_Trust", buy: 400000, sell: 0 },
+    { date: "2026-12-04", name: "Dealer_self", buy: 0, sell: 0 },
+    { date: "2026-12-04", name: "Foreign_Dealer_Self", buy: 12000, sell: 0 },
+  ];
+  const stats1 = ctx.computeInstitutionalStats_(rawRowsWithFd);
+  const instItem1 = {
+    cat: "三大法人",
+    code: "2330",
+    name: "台積電",
+    title: stats1.latestDate.replace(/-/g, "/") + " 三大法人買賣超",
+    summary: stats1.summary,
+    value: stats1.value,
+  };
+  const parsed1 = ctx.parseIntelInstLine_(instItem1, "2026/12/04");
+  assert.equal(parsed1.parsedOk, true);
+  assert.equal(parsed1.isStale, false, "資料日等於 diagnosis.dataDate 時不標尚未更新");
+  assert.equal(parsed1.collapsedTotalText, "合計買超 1,412 張");
+  assert.equal(parsed1.totalSum5dText, "5日 +4,092");
+  assert.equal(parsed1.collapsedLineText, "三大法人 12/04　合計買超 1,412 張　5日 +4,092");
+  assert.deepEqual(Array.from(parsed1.tags), ["投信連買 ≥ 3 日", "土洋同買"]);
+  assert.equal(parsed1.rows.length, 5, "外資自營商不為 0 時應有 5 列（外資、投信、自營商、外資自營商、合計）");
+  assert.equal(parsed1.rows[0].latestText, "買超 1,000 張");
+  assert.equal(parsed1.rows[0].streakText, "連買 3 日");
+  assert.equal(parsed1.rows[0].streakBold, true, "連買 3 日應為粗體");
+  assert.equal(parsed1.rows[1].streakText, "連買 ≥4 日", "應保留 ≥ 符號");
+  assert.equal(parsed1.rows[1].streakBold, true);
+  assert.equal(parsed1.rows[2].latestText, "持平");
+  assert.equal(parsed1.rows[2].streakText, "持平");
+  assert.equal(parsed1.rows[2].streakBold, false);
+  assert.equal(parsed1.rows[3].label, "外資自營商");
+  assert.equal(parsed1.rows[3].latestText, "買超 12 張");
+  assert.equal(parsed1.rows[4].label, "合計");
+  assert.equal(parsed1.rows[4].latestText, "買超 1,412 張");
+  assert.equal(parsed1.rows[4].sum5dText, "5日 +4,092");
+
+  // 測試賣超、持平與外資自營商為 0 時不出現，以及「尚未更新」判斷
+  const rawRowsSell = [
+    { date: "2026-12-01", name: "Foreign_Investor", buy: 0, sell: 200000 },
+    { date: "2026-12-02", name: "Foreign_Investor", buy: 0, sell: 300000 },
+    { date: "2026-12-02", name: "Investment_Trust", buy: 0, sell: 100000 },
+  ];
+  const statsSell = ctx.computeInstitutionalStats_(rawRowsSell);
+  const instItemSell = {
+    cat: "三大法人",
+    code: "3017",
+    name: "奇鋐",
+    title: statsSell.latestDate.replace(/-/g, "/") + " 三大法人買賣超",
+    summary: statsSell.summary,
+    value: statsSell.value,
+  };
+  const parsedStale = ctx.parseIntelInstLine_(instItemSell, "2026/12/04");
+  assert.equal(parsedStale.parsedOk, true);
+  assert.equal(parsedStale.isStale, true, "資料日 12/02 早於 diagnosis.dataDate 12/04 應標示尚未更新");
+  assert.equal(parsedStale.collapsedTotalText, "合計賣超 400 張");
+  assert.equal(parsedStale.rows.length, 4, "外資自營商為 0 時不應出現，共 4 列");
+  assert.equal(parsedStale.rows[0].latestText, "賣超 300 張");
+  assert.equal(parsedStale.rows[0].streakText, "連賣 ≥2 日");
+  assert.equal(parsedStale.rows[0].streakBold, false, "連賣 2 日 (<3) 不粗體");
+
+  const parsedNoDiagDate = ctx.parseIntelInstLine_(instItemSell, "");
+  assert.equal(parsedNoDiagDate.isStale, false, "沒有 diagnosis.dataDate 時不判斷尚未更新");
+
+  // 測試前端 renderIntel：展開明細表格、尚未更新標籤、無法人資料顯示「尚無法人資料」、解析失敗退回原文與惡意文字跳脫
+  const fullHtml = ctx.buildMobileAppHtml(null, true);
+  const scriptMatch = fullHtml.match(/<script>([\s\S]*?)<\/script>/);
+  const elements = {};
+  const getEl = (id) => {
+    if (!elements[id]) {
+      elements[id] = {
+        innerHTML: "", innerText: "", textContent: "", style: {}, offsetParent: null,
+        getBoundingClientRect: () => ({ top: 0 }), classList: { toggle: () => {} }, querySelectorAll: () => [],
+      };
+    }
+    return elements[id];
+  };
+  const sb = {
+    console, Date, Math, JSON, String, Number, Boolean, Array, Object, RegExp, Error,
+    parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
+    setTimeout: () => {}, clearTimeout: () => {}, setInterval: () => {}, clearInterval: () => {},
+    location: { hash: "", pathname: "/realstock.html", search: "" },
+    history: { replaceState: () => {} },
+    window: { innerHeight: 800, addEventListener: () => {} },
+    document: {
+      visibilityState: "hidden", body: { classList: { toggle: () => {} } }, addEventListener: () => {},
+      getElementById: getEl, querySelector: () => ({ innerText: "", textContent: "", style: {}, querySelectorAll: () => [] }),
+      querySelectorAll: () => [], createDocumentFragment: () => ({ appendChild: () => {} }),
+      createElement: () => ({ style: {}, appendChild: () => {} }),
+    },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  };
+  sb.window.document = sb.document;
+  vm.createContext(sb);
+  vm.runInContext(scriptMatch[1], sb);
+
+  const intelTestData = {
+    today: "2026/12/04",
+    stocks: [
+      { code: "2330", name: "台積電" },
+      { code: "3017", name: "奇鋐" },
+      { code: "2454", name: "聯發科" },
+      { code: "2382", name: "廣達" },
+    ],
+    diagnosis: {
+      dataDate: "2026/12/04",
+    },
+    intel: {
+      date: "2026/12/04",
+      writtenAt: "2026/12/04 20:30",
+      parts: { 籌碼財報: { date: "2026/12/04", sessions: ["盤後"] } },
+      items: [
+        instItem1,
+        instItemSell,
+        // 2454：無法解析為標準結構且含惡意 HTML -> 應退回原文並跳脫
+        {
+          cat: "三大法人",
+          code: "2454",
+          name: "聯發科",
+          title: "2026/12/04 三大法人買賣超",
+          summary: "自訂格式法人摘要 <img src=x onerror=alert(9)>　【土洋同買】",
+          value: "+100 張（土洋同買）",
+        },
+        // 2382：只有個股新聞，沒有三大法人資料 -> 應顯示「尚無法人資料」
+        {
+          cat: "個股",
+          code: "2382",
+          name: "廣達",
+          date: "2026/12/04",
+          title: "伺服器出貨成長",
+          summary: "摘要",
+          value: "重訊",
+          level: "官方",
+        },
+      ],
+    },
+  };
+
+  sb.currentData = intelTestData;
+  sb.toggleIntelInstDetail("2330");
+  sb.toggleIntelInstDetail("2454");
+  const intelHtml = getEl("intel-list").innerHTML;
+
+  assert.ok(intelHtml.includes("合計買超 1,412 張"), "收合列應顯示合計買超 1,412 張");
+  assert.ok(intelHtml.includes('<span class="u6-inst-5d">5日 <b class="text-up">+4,092</b></span>'), "收合列應顯示 5日 +4,092");
+  assert.ok(intelHtml.includes('<table class="u6-inst-table">'), "展開後應顯示明細表格");
+  assert.ok(intelHtml.includes("<b>連買 3 日</b>") && intelHtml.includes("<b>連買 ≥4 日</b>"), "連買 >= 3 日應為粗體且保留 ≥");
+  assert.ok(intelHtml.includes('<span class="u6-inst-stale">尚未更新</span>'), "3017 資料日 12/02 < 12/04 應顯示尚未更新");
+  assert.ok(intelHtml.includes("尚無法人資料") && !intelHtml.includes("尚無今日法人資料"), "無法人資料時應顯示『尚無法人資料』");
+  assert.ok(!intelHtml.includes("<img src=x"), "解析失敗退回原文時惡意字串必須經過跳脫");
+  assert.ok(intelHtml.includes("自訂格式法人摘要 &lt;img src=x onerror=alert(9)&gt;"), "解析失敗時應顯示跳脫後的原文");
+});
+
+test("s28c：collectFinMindIntel 部分失敗/402/NODATA 時沿用既有舊列、Telegram 只送本次新抓項目、已出清不沿用、0 筆新項目不寫入，以及 finMindSafeMsg_ 遮罩 token 與移除網址", () => {
+  const { createMockSheet } = require("./helpers/load_backend");
+  const env = loadBackend({
+    sheets: {
+      持股: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數"],
+        ["1001", "測試甲", 100000, 1000],
+        ["1002", "測試乙", 200000, 1000],
+      ],
+    },
+  });
+  const { ctx } = env;
+
+  const toastMessages = [];
+  const origGetActiveSs = ctx.SpreadsheetApp.getActiveSpreadsheet;
+  ctx.SpreadsheetApp.getActiveSpreadsheet = () => {
+    const s = origGetActiveSs();
+    s.toast = (msg) => toastMessages.push(String(msg));
+    return s;
+  };
+  const ss = ctx.SpreadsheetApp.getActiveSpreadsheet();
+
+  const tgHookCalls = [];
+  ctx.dispatchTelegramIntelHook_ = (part, date, session, rows) => {
+    tgHookCalls.push({
+      part,
+      date,
+      session,
+      rows: rows.map((r) => ({
+        cat: String(r[2]),
+        code: String(r[3]).replace(/^'/, ""),
+        title: String(r[5]).replace(/^'/, ""),
+        summary: String(r[6]).replace(/^'/, ""),
+        value: String(r[7]).replace(/^'/, ""),
+      })),
+    });
+  };
+
+  const makeInstItem = (code, name, dateStr, netLots) => ({
+    cat: "三大法人",
+    code,
+    name,
+    title: `${dateStr} 三大法人買賣超`,
+    summary: `外資 ${netLots > 0 ? "+" : ""}${netLots} 張（5日 +500 張｜連買 3 日）　投信 +100 張（5日 +300 張｜連買 3 日）　自營商 0 張（5日 0 張｜持平）　合計 ${netLots > 0 ? "+" : ""}${netLots + 100} 張（5日 +800 張）　【投信連買 ≥ 3 日】`,
+    value: `${netLots > 0 ? "+" : ""}${netLots + 100} 張（投信連買 ≥ 3 日）`,
+    url: "",
+    src: "FinMind",
+    level: "官方",
+    tc: "",
+    verify: false,
+  });
+  const makeRevItem = (code, name, monthKey, yoyPct) => ({
+    cat: "月營收",
+    code,
+    name,
+    title: `${monthKey} 月營收`,
+    summary: `${monthKey} 營收 10.00 億元　年增 +${yoyPct}%　月增 +5.0%　累計年增 +20.0%　【近12月新高】`,
+    value: `+${yoyPct}%（近12月新高）`,
+    url: "",
+    src: "FinMind",
+    level: "官方",
+    tc: "",
+    verify: false,
+  });
+
+  // (1a) 第 1 次執行：寫入 1001、1002 兩檔的法人與營收（共 4 筆）
+  ctx.fetchFinMindInstitutionalItems_ = () => ({
+    items: [
+      makeInstItem("1001", "測試甲", "2026/12/01", 200),
+      makeInstItem("1002", "測試乙", "2026/12/01", 300),
+    ],
+    failed: [],
+    limited: false,
+  });
+  ctx.fetchFinMindRevenueItems_ = () => ({
+    items: [
+      makeRevItem("1001", "測試甲", "2026/10", "15.0"),
+      makeRevItem("1002", "測試乙", "2026/10", "18.0"),
+    ],
+    failed: [],
+    limited: false,
+  });
+  ctx.collectFinMindIntel();
+
+  let latest = ctx.readLatestIntel_(ss);
+  assert.equal(latest.items.length, 4, "第 1 次應寫入 4 筆");
+  assert.equal(tgHookCalls.length, 1);
+  assert.equal(tgHookCalls[0].rows.length, 4, "第 1 次全部為新抓，Telegram 收到 4 筆");
+  assert.ok(toastMessages[toastMessages.length - 1].includes("沿用舊資料 0 筆"));
+
+  // (1b) 第 2 次執行：1001 法人與營收成功、1002 法人失敗（或 NODATA）、1002 營收成功
+  // -> 表中 1002 法人沿用 2026/12/01 舊列，其餘 3 筆用新的；Telegram 只收到 3 筆新項目
+  ctx.fetchFinMindInstitutionalItems_ = () => ({
+    items: [makeInstItem("1001", "測試甲", "2026/12/04", 500)],
+    failed: ["1002"],
+    limited: false,
+  });
+  ctx.fetchFinMindRevenueItems_ = () => ({
+    items: [
+      makeRevItem("1001", "測試甲", "2026/11", "25.0"),
+      makeRevItem("1002", "測試乙", "2026/11", "28.0"),
+    ],
+    failed: [],
+    limited: false,
+  });
+  ctx.collectFinMindIntel();
+
+  latest = ctx.readLatestIntel_(ss);
+  assert.equal(latest.items.length, 4, "1002 法人失敗時仍應保留舊列，共 4 筆");
+  const item1001Inst = latest.items.find((it) => it.code === "1001" && it.cat === "三大法人");
+  const item1002Inst = latest.items.find((it) => it.code === "1002" && it.cat === "三大法人");
+  const item1002Rev = latest.items.find((it) => it.code === "1002" && it.cat === "月營收");
+  assert.equal(item1001Inst.title, "2026/12/04 三大法人買賣超", "1001 法人應更新為新資料");
+  assert.equal(item1002Inst.title, "2026/12/01 三大法人買賣超", "1002 法人應沿用 12/01 舊標題");
+  assert.equal(item1002Inst.value, "+400 張（投信連買 ≥ 3 日）", "1002 法人 value 原樣保留且未雙重加引號");
+  assert.equal(item1002Rev.title, "2026/11 月營收", "1002 營收應更新為 2026/11 新資料");
+  assert.equal(tgHookCalls.length, 2);
+  assert.deepEqual(
+    Array.from(tgHookCalls[1].rows.map((r) => `${r.code}:${r.cat}`)),
+    ["1001:三大法人", "1001:月營收", "1002:月營收"],
+    "Telegram 只應包含本次新抓到的 3 筆，沿用的 1002 法人舊列不得進入 Telegram"
+  );
+  assert.ok(toastMessages[toastMessages.length - 1].includes("沿用舊資料 1 筆"));
+
+  // (1c) 第 3 次執行：營收部分失敗（1001 營收失敗，其餘 3 筆成功）
+  ctx.fetchFinMindInstitutionalItems_ = () => ({
+    items: [
+      makeInstItem("1001", "測試甲", "2026/12/05", 600),
+      makeInstItem("1002", "測試乙", "2026/12/05", 700),
+    ],
+    failed: [],
+    limited: false,
+  });
+  ctx.fetchFinMindRevenueItems_ = () => ({
+    items: [makeRevItem("1002", "測試乙", "2026/11", "30.0")],
+    failed: ["1001"],
+    limited: false,
+  });
+  ctx.collectFinMindIntel();
+
+  latest = ctx.readLatestIntel_(ss);
+  assert.equal(latest.items.length, 4);
+  assert.equal(latest.items.find((it) => it.code === "1001" && it.cat === "月營收").value, "+25.0%（近12月新高）", "1001 營收失敗應沿用上一輪 25.0% 舊列");
+  assert.deepEqual(
+    Array.from(tgHookCalls[2].rows.map((r) => `${r.code}:${r.cat}`)),
+    ["1001:三大法人", "1002:三大法人", "1002:月營收"]
+  );
+
+  // (1d) 第 4 次執行：中途回 402 limited（僅 1001 法人成功，1002 法人與全部營收被略過）-> 已抓到的用新的，其餘 3 筆沿用舊列
+  ctx.fetchFinMindInstitutionalItems_ = () => ({
+    items: [makeInstItem("1001", "測試甲", "2026/12/06", 800)],
+    failed: [],
+    limited: true,
+  });
+  ctx.fetchFinMindRevenueItems_ = () => ({
+    items: [],
+    failed: [],
+    limited: true,
+  });
+  ctx.collectFinMindIntel();
+
+  latest = ctx.readLatestIntel_(ss);
+  assert.equal(latest.items.length, 4);
+  assert.equal(latest.items.find((it) => it.code === "1001" && it.cat === "三大法人").title, "2026/12/06 三大法人買賣超");
+  assert.equal(latest.items.find((it) => it.code === "1002" && it.cat === "三大法人").title, "2026/12/05 三大法人買賣超", "402 略過的 1002 法人應沿用 12/05 舊列");
+  assert.equal(tgHookCalls[3].rows.length, 1, "Telegram 只送唯一新抓到的 1001 法人");
+  assert.ok(toastMessages[toastMessages.length - 1].includes("沿用舊資料 3 筆"));
+
+  // (1e) 第 5 次執行：全部成功 -> 全部換成新的（沿用舊資料 0 筆）
+  ctx.fetchFinMindInstitutionalItems_ = () => ({
+    items: [
+      makeInstItem("1001", "測試甲", "2026/12/08", 900),
+      makeInstItem("1002", "測試乙", "2026/12/08", 950),
+    ],
+    failed: [],
+    limited: false,
+  });
+  ctx.fetchFinMindRevenueItems_ = () => ({
+    items: [
+      makeRevItem("1001", "測試甲", "2026/12", "35.0"),
+      makeRevItem("1002", "測試乙", "2026/12", "38.0"),
+    ],
+    failed: [],
+    limited: false,
+  });
+  ctx.collectFinMindIntel();
+  latest = ctx.readLatestIntel_(ss);
+  assert.equal(latest.items.length, 4);
+  assert.ok(latest.items.every((it) => it.title.startsWith("2026/12/08") || it.title.startsWith("2026/12 月營收")));
+  assert.ok(toastMessages[toastMessages.length - 1].includes("沿用舊資料 0 筆"));
+
+  // (1f) 已不在對象中的舊列不沿用（模擬 1002 已出清，持股只剩 1001）
+  env.sheetMap["持股"] = createMockSheet("持股", [
+    ["表頭1"],
+    ["股號", "股名", "成本", "股數"],
+    ["1001", "測試甲", 100000, 1000],
+  ]);
+  ctx.fetchFinMindInstitutionalItems_ = () => ({
+    items: [makeInstItem("1001", "測試甲", "2026/12/09", 1000)],
+    failed: [],
+    limited: false,
+  });
+  ctx.fetchFinMindRevenueItems_ = () => ({
+    items: [],
+    failed: ["1001"],
+    limited: false,
+  });
+  ctx.collectFinMindIntel();
+  latest = ctx.readLatestIntel_(ss);
+  assert.equal(latest.items.length, 2, "已出清的 1002 舊列不應被沿用，只剩 1001 的法人(新)與營收(沿用)");
+  assert.ok(!latest.items.some((it) => it.code === "1002"), "表中不應再有 1002");
+
+  // (1g) 本次 0 筆新 item -> 不寫入，舊資料原樣保留
+  const countBeforeZero = tgHookCalls.length;
+  ctx.fetchFinMindInstitutionalItems_ = () => ({ items: [], failed: ["1001"], limited: false });
+  ctx.fetchFinMindRevenueItems_ = () => ({ items: [], failed: ["1001"], limited: false });
+  ctx.collectFinMindIntel();
+  assert.equal(tgHookCalls.length, countBeforeZero, "0 筆新 item 時不應觸發寫入與 Telegram");
+  latest = ctx.readLatestIntel_(ss);
+  assert.equal(latest.items.length, 2, "既有 2 筆資料應原樣保留");
+
+  // 2. FinMind 日誌與回傳不得含 token 或請求網址（finMindSafeMsg_ 與 finMindFetch_ 驗證）
+  const fakeToken = "FM_SECRET_TOK+2026/abc=99";
+  const encodedFakeToken = encodeURIComponent(fakeToken);
+  ctx.PropertiesService.getScriptProperties().setProperty("FINMIND_TOKEN", fakeToken);
+
+  // (2a) 純函式 finMindSafeMsg_ 直接測試：token 原值、URI 編碼值、https?:// 網址移除與 120 字上限
+  const dirtyText = `Request failed for https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockPrice&token=${encodedFakeToken} with raw=${fakeToken} and http://internal.example/path ` + "X".repeat(150);
+  const cleaned = ctx.finMindSafeMsg_(dirtyText, fakeToken);
+  assert.ok(!cleaned.includes(fakeToken), "不得含 token 原值");
+  assert.ok(!cleaned.includes(encodedFakeToken), "不得含 encodeURIComponent(token)");
+  assert.ok(!/https?:\/\//i.test(cleaned), "不得含 http:// 或 https:// 網址片段");
+  assert.ok(cleaned.includes("***"), "token 應被替換為 ***");
+  assert.ok(cleaned.length <= 120, `長度必須 <= 120（實際 ${cleaned.length}）`);
+
+  // (2b) 模擬 UrlFetchApp.fetch 拋出含完整請求網址與 token 的例外
+  const capturedLogs = [];
+  ctx.Logger.log = (msg) => capturedLogs.push(String(msg));
+  ctx.UrlFetchApp.fetch = (reqUrl) => {
+    throw new Error(`Exception: Request failed for ${reqUrl} (token=${fakeToken}) returned code 502`);
+  };
+  const rThrow = ctx.finMindFetch_("TaiwanStockInstitutionalInvestorsBuySell", "2330", "2026-11-15", "2026-12-05");
+  assert.equal(rThrow.ok, false);
+  assert.ok(!JSON.stringify(rThrow).includes(fakeToken) && !JSON.stringify(rThrow).includes(encodedFakeToken));
+
+  // (2c) 模擬回應 402 與 500 的 msg 欄位含 token 與網址
+  ctx.UrlFetchApp.fetch = (reqUrl) => ({
+    getResponseCode: () => 402,
+    getContentText: () => JSON.stringify({ status: 402, msg: `Quota exceeded for token ${fakeToken} (${encodedFakeToken}) at ${reqUrl}` }),
+  });
+  const r402 = ctx.finMindFetch_("TaiwanStockInstitutionalInvestorsBuySell", "2330", "2026-11-15", "2026-12-05");
+  assert.equal(r402.limited, true);
+
+  ctx.UrlFetchApp.fetch = (reqUrl) => ({
+    getResponseCode: () => 500,
+    getContentText: () => JSON.stringify({ status: 500, msg: `Backend error token=${fakeToken} url=${reqUrl}` }),
+  });
+  const r500 = ctx.finMindFetch_("TaiwanStockMonthRevenue", "2330", "2024-01-01", "2026-12-05");
+  assert.equal(r500.ok, false);
+
+  const allLogStr = capturedLogs.join("\n");
+  const allToastStr = toastMessages.join("\n");
+  assert.ok(!allLogStr.includes(fakeToken), "日誌絕不得含假 token 原值");
+  assert.ok(!allLogStr.includes(encodedFakeToken), "日誌絕不得含編碼後的假 token");
+  assert.ok(!/https?:\/\//i.test(allLogStr), "日誌絕不得含 http/https 網址");
+  assert.ok(!allToastStr.includes(fakeToken) && !allToastStr.includes(encodedFakeToken) && !/https?:\/\//i.test(allToastStr), "toast 絕不得含 token 或網址");
+});
+
+test("s28d：writeIntelPart_ 持鎖範圍內 carryOver、讀既有列失敗中止寫入（不清空不發 TG）、並行交錯寫入不覆蓋較新值，且其他呼叫端不受影響", () => {
+  const env = loadBackend({
+    sheets: {
+      持股: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數"],
+        ["1001", "測試甲", 100000, 1000],
+        ["1002", "測試乙", 200000, 1000],
+      ],
+    },
+  });
+  const { ctx } = env;
+
+  const capturedLogs = [];
+  ctx.Logger.log = (msg) => capturedLogs.push(String(msg));
+
+  const tgHookCalls = [];
+  ctx.dispatchTelegramIntelHook_ = (part, date, session, rows) => {
+    tgHookCalls.push({
+      part,
+      date,
+      session,
+      rows: rows.map((r) => ({
+        cat: String(r[2]),
+        code: String(r[3]).replace(/^'/, ""),
+        title: String(r[5]).replace(/^'/, ""),
+        summary: String(r[6]).replace(/^'/, ""),
+        value: String(r[7]).replace(/^'/, ""),
+      })),
+    });
+  };
+
+  const makeInstItem = (code, name, dateStr, netLots) => ({
+    cat: "三大法人",
+    code,
+    name,
+    title: `${dateStr} 三大法人買賣超`,
+    summary: `外資 +${netLots} 張（5日 +500 張｜連買 3 日）　投信 +100 張（5日 +300 張｜連買 3 日）　自營商 0 張（5日 0 張｜持平）　合計 +${netLots + 100} 張（5日 +800 張）　【投信連買 ≥ 3 日】`,
+    value: `+${netLots + 100} 張（投信連買 ≥ 3 日）`,
+    url: "",
+    src: "FinMind",
+    level: "官方",
+    tc: "",
+    verify: false,
+  });
+  const makeRevItem = (code, name, monthKey, yoyPct) => ({
+    cat: "月營收",
+    code,
+    name,
+    title: `${monthKey} 月營收`,
+    summary: `${monthKey} 營收 10.00 億元　年增 +${yoyPct}%　月增 +5.0%　累計年增 +20.0%　【近12月新高】`,
+    value: `+${yoyPct}%（近12月新高）`,
+    url: "",
+    src: "FinMind",
+    level: "官方",
+    tc: "",
+    verify: false,
+  });
+
+  const ss = ctx.SpreadsheetApp.getActiveSpreadsheet();
+
+  // 0. 初始寫入 v0：1001(+100)、1002(+150) 與兩檔月營收
+  ctx.fetchFinMindInstitutionalItems_ = () => ({
+    items: [
+      makeInstItem("1001", "測試甲", "2026/12/01", 100),
+      makeInstItem("1002", "測試乙", "2026/12/01", 150),
+    ],
+    failed: [],
+    limited: false,
+  });
+  ctx.fetchFinMindRevenueItems_ = () => ({
+    items: [
+      makeRevItem("1001", "測試甲", "2026/10", "10.0"),
+      makeRevItem("1002", "測試乙", "2026/10", "12.0"),
+    ],
+    failed: [],
+    limited: false,
+  });
+  ctx.collectFinMindIntel();
+
+  let latest = ctx.readLatestIntel_(ss);
+  assert.equal(latest.items.length, 4);
+  assert.equal(tgHookCalls.length, 1);
+
+  // 1. 讀舊資料失敗時中止寫入：下次執行只有 1001 抓成功，模擬 getRange(2, ...).getValues() 拋錯
+  const intelSh = env.sheetMap["每日情報"];
+  const origGetRange = intelSh.getRange.bind(intelSh);
+  let throwOnRead = true;
+  intelSh.getRange = (row, col, numRows, numCols) => {
+    const rng = origGetRange(row, col, numRows, numCols);
+    if (throwOnRead && row === 2) {
+      return Object.assign({}, rng, {
+        getValues: () => {
+          throw new Error("Simulated Sheets transient read error SECRET_XYZ");
+        },
+      });
+    }
+    return rng;
+  };
+
+  // 直接驗證 writeIntelPart_ 回傳 read_existing_failed
+  const directFailRes = ctx.writeIntelPart_(
+    "籌碼財報",
+    "2026/12/05",
+    "盤後",
+    [makeInstItem("1001", "測試甲", "2026/12/05", 300)],
+    null,
+    {
+      carryOver: { targetCodes: ["1001", "1002"], cats: ["三大法人", "月營收"] },
+      telegramItems: [makeInstItem("1001", "測試甲", "2026/12/05", 300)],
+    }
+  );
+  assert.equal(directFailRes.ok, false);
+  assert.equal(directFailRes.error, "read_existing_failed");
+  assert.equal(tgHookCalls.length, 1, "讀取失敗時不得發送 Telegram");
+
+  // 透過 collectFinMindIntel 執行（僅 1001 成功，且讀既有列拋錯）
+  ctx.fetchFinMindInstitutionalItems_ = () => ({
+    items: [makeInstItem("1001", "測試甲", "2026/12/05", 300)],
+    failed: ["1002"],
+    limited: false,
+  });
+  ctx.fetchFinMindRevenueItems_ = () => ({
+    items: [],
+    failed: ["1001", "1002"],
+    limited: false,
+  });
+  ctx.collectFinMindIntel();
+  assert.equal(tgHookCalls.length, 1, "collectFinMindIntel 讀舊資料失敗時不得發送 Telegram");
+  assert.ok(
+    capturedLogs.some((l) => l.includes("⚠️ 每日情報讀取既有列失敗，中止寫入")),
+    "應記錄固定失敗日誌"
+  );
+  assert.ok(
+    !capturedLogs.some((l) => l.includes("SECRET_XYZ")),
+    "日誌不得洩漏原始讀取例外內容"
+  );
+
+  // 恢復正常 getRange，確認表中 1001 與 1002 的舊列（v0）原封不動保留
+  throwOnRead = false;
+  intelSh.getRange = origGetRange;
+  latest = ctx.readLatestIntel_(ss);
+  assert.equal(latest.items.length, 4, "讀取失敗中止後，表中既有 4 筆舊列必須完全不變");
+  assert.equal(
+    latest.items.find((it) => it.code === "1001" && it.cat === "三大法人").value,
+    "+200 張（投信連買 ≥ 3 日）",
+    "1001 法人仍為 v0 的 +200 張（未被覆寫）"
+  );
+  assert.equal(
+    latest.items.find((it) => it.code === "1002" && it.cat === "三大法人").value,
+    "+250 張（投信連買 ≥ 3 日）",
+    "1002 法人仍為 v0 的 +250 張（未被清空）"
+  );
+
+  // 2. 並行交錯執行（A 與 B 都在鎖外完成抓取，B 先進 writeIntelPart_ 寫入、A 後進 writeIntelPart_ 寫入）
+  // A 在鎖外抓到的結果：1002 失敗，只抓到 1001 法人 vA(+555)
+  const itemsFetchedByA = [makeInstItem("1001", "測試甲", "2026/12/06", 555)];
+  // B 在鎖外抓到的結果：1001 法人 vB(+777) 與 1002 法人 vB(+888) 皆成功，且兩檔 2026/11 月營收也成功
+  const itemsFetchedByB = [
+    makeInstItem("1001", "測試甲", "2026/12/05", 777),
+    makeInstItem("1002", "測試乙", "2026/12/05", 888),
+    makeRevItem("1001", "測試甲", "2026/11", "21.0"),
+    makeRevItem("1002", "測試乙", "2026/11", "22.0"),
+  ];
+  const carryOpts = { targetCodes: ["1001", "1002"], cats: ["三大法人", "月營收"] };
+
+  // B 先取得鎖並完成寫入
+  const resB = ctx.writeIntelPart_("籌碼財報", "2026/12/06", "盤後", itemsFetchedByB, null, {
+    carryOver: carryOpts,
+    telegramItems: itemsFetchedByB,
+  });
+  assert.equal(resB.ok, true);
+  assert.equal(resB.written, 4);
+  assert.equal(resB.carried, 0);
+
+  // A 隨後取得鎖並寫入（A 當時沒抓到 1002 法人與兩檔月營收）
+  const resA = ctx.writeIntelPart_("籌碼財報", "2026/12/06", "盤後", itemsFetchedByA, null, {
+    carryOver: carryOpts,
+    telegramItems: itemsFetchedByA,
+  });
+  assert.equal(resA.ok, true);
+  assert.equal(resA.written, 1);
+  assert.equal(resA.carried, 3, "A 在鎖內讀取時應沿用 B 剛寫入的 1002 法人與兩檔月營收（共 3 筆）");
+
+  latest = ctx.readLatestIntel_(ss);
+  assert.equal(latest.items.length, 4);
+  const after1001Inst = latest.items.find((it) => it.code === "1001" && it.cat === "三大法人");
+  const after1002Inst = latest.items.find((it) => it.code === "1002" && it.cat === "三大法人");
+  const after1002Rev = latest.items.find((it) => it.code === "1002" && it.cat === "月營收");
+  assert.equal(after1001Inst.value, "+655 張（投信連買 ≥ 3 日）", "1001 法人應為 A 的新值 vA");
+  assert.equal(
+    after1002Inst.value,
+    "+988 張（投信連買 ≥ 3 日）",
+    "1002 法人必須保留 B 剛寫入的新值 vB（+988 張），絕不能被 B 之前的舊值 v0（+250 張）覆蓋"
+  );
+  assert.equal(after1002Rev.title, "2026/11 月營收", "1002 營收必須保留 B 剛寫入的 2026/11 新值");
+
+  // 驗證 Telegram：B 只送 B 的 4 筆新項目；A 只送 A 的 1 筆新項目
+  assert.equal(tgHookCalls.length, 3);
+  assert.deepEqual(
+    Array.from(tgHookCalls[1].rows.map((r) => `${r.code}:${r.cat}:${r.value}`)),
+    [
+      "1001:三大法人:+877 張（投信連買 ≥ 3 日）",
+      "1002:三大法人:+988 張（投信連買 ≥ 3 日）",
+      "1001:月營收:+21.0%（近12月新高）",
+      "1002:月營收:+22.0%（近12月新高）",
+    ],
+    "B 的 Telegram 只送 B 的新項目"
+  );
+  assert.deepEqual(
+    Array.from(tgHookCalls[2].rows.map((r) => `${r.code}:${r.cat}:${r.value}`)),
+    ["1001:三大法人:+655 張（投信連買 ≥ 3 日）"],
+    "A 的 Telegram 只送 A 的唯一新項目（沿用的 B 列不重送）"
+  );
+
+  // 3. 其他呼叫端（未傳 opts.carryOver，如「台股」part）行為完全不變：整批取代同 part，且不影響「籌碼財報」
+  const resTw1 = ctx.writeIntelPart_("台股", "2026/12/06", "盤後", [
+    { cat: "個股", code: "1001", name: "測試甲", title: "台股舊研究1", summary: "摘要1", value: "", url: "", src: "人工", level: "官方" },
+    { cat: "個股", code: "1002", name: "測試乙", title: "台股舊研究2", summary: "摘要2", value: "", url: "", src: "人工", level: "官方" },
+  ]);
+  assert.equal(resTw1.ok, true);
+  assert.equal(resTw1.carried, 0);
+
+  const resTw2 = ctx.writeIntelPart_("台股", "2026/12/06", "盤後", [
+    { cat: "個股", code: "1001", name: "測試甲", title: "台股新研究1", summary: "新摘要1", value: "", url: "", src: "人工", level: "官方" },
+  ]);
+  assert.equal(resTw2.ok, true);
+  assert.equal(resTw2.carried, 0);
+
+  latest = ctx.readLatestIntel_(ss);
+  const twItems = latest.items.filter((it) => it.part === "台股");
+  const chipItems = latest.items.filter((it) => it.part === "籌碼財報");
+  assert.equal(twItems.length, 1, "未傳 carryOver 的台股 part 應整批取代為 1 筆，不沿用 1002");
+  assert.equal(twItems[0].title, "台股新研究1");
+  assert.equal(chipItems.length, 4, "籌碼財報 part 的 4 筆資料不受影響");
 });
