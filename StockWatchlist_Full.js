@@ -1,8 +1,8 @@
 // ==========================================
 // 全域設定區
 // ==========================================
-var APP_VERSION = "2026.12.06-2";
-var APP_FRONTEND_HASH = "c3cf3e2a8c806808";
+var APP_VERSION = "2026.12.06-3";
+var APP_FRONTEND_HASH = "973a3078a8c4a2e8";
 
 var CONFIG = {
   LIST_SHEET_NAME: "list",          // 自選股清單分頁名稱
@@ -5268,11 +5268,15 @@ function parseIntelInstLine_(item, diagDataDate) {
     var mSumLots = summary.match(/合計\s*([+-]?[\d,]+\s*張)/);
     if (mSumLots) totalLotsText = mSumLots[1].replace(/\s+/g, " ");
   }
-  if (!totalLotsText) totalLotsText = val || "-";
-
-  var numMatch = totalLotsText.replace(/,/g, "").match(/([+-]?\d+(?:\.\d+)?)/);
-  var totalLots = numMatch ? parseFloat(numMatch[1]) : 0;
-  if (isNaN(totalLots)) totalLots = 0;
+  var hasRecognizedTotalLots = Boolean(totalLotsText);
+  var totalLots = 0;
+  if (hasRecognizedTotalLots) {
+    var numMatch = totalLotsText.replace(/,/g, "").match(/([+-]?\d+(?:\.\d+)?)/);
+    totalLots = numMatch ? parseFloat(numMatch[1]) : 0;
+    if (isNaN(totalLots)) totalLots = 0;
+  }
+  var breakdownText = summary.replace(/\s*【[^】]+】\s*$/, "").trim();
+  if (!totalLotsText) totalLotsText = val || breakdownText || summary || title || "-";
 
   var tags = [];
   var addTag = function(t) {
@@ -5287,8 +5291,6 @@ function parseIntelInstLine_(item, diagDataDate) {
   if (mValParen && mValParen[1]) {
     mValParen[1].split(/[、,，]/).forEach(addTag);
   }
-
-  var breakdownText = summary.replace(/\s*【[^】]+】\s*$/, "").trim();
   var mDate = title.match(/^(\d{4}[\/\-]\d{2}[\/\-]\d{2})/);
   var rawDateText = mDate ? mDate[1] : String(item.date || "").trim();
   var normDateKey = function(s) {
@@ -5455,13 +5457,14 @@ function parseIntelInstLine_(item, diagDataDate) {
     totalSum5dSignedText: totalSum5dSignedText,
     totalSum5dText: totalSum5dText,
     collapsedLineText: collapsedLineText,
-    isUp: totalLots > 0,
-    isDown: totalLots < 0,
+    isUp: (parsedOk || hasRecognizedTotalLots) && totalLots > 0,
+    isDown: (parsedOk || hasRecognizedTotalLots) && totalLots < 0,
     tags: tags,
     rows: rows,
     breakdownText: breakdownText,
     rawSummary: summary,
-    rawValue: val
+    rawValue: val,
+    rawTitle: title
   };
 }
 
@@ -6674,6 +6677,14 @@ function buildMobileAppHtml(data, standalone) {
     .u6-notice-resolved { background: #11151f; border: 1px dashed #2e384d; border-radius: 8px; padding: 6px 9px; margin-bottom: 5px; font-size: 12px; color: #94a3b8; cursor: pointer; }
     .u6-notice-unresolved { background: rgba(127,29,29,0.22); border: 1px solid rgba(239,68,68,0.45); border-left: 3px solid #ef4444; border-radius: 8px; padding: 7px 9px; margin-bottom: 6px; }
     .u6-other-box { background: #141721; border: 1px dashed #2e384d; border-radius: 9px; padding: 7px 10px; margin-bottom: 10px; }
+    .u6-other-head { display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-size: 12px; font-weight: 700; color: #94a3b8; }
+    .u6-metric-toggle { font-size: 10px; color: #64748b; margin-left: auto; }
+    .u6-inst-empty { color: #64748b; font-size: 11px; }
+    .u6-sum-toggle { color: #60a5fa; font-size: 11px; }
+    .u6-notice-ok-badge { color: #4ade80; font-weight: 700; margin-right: 6px; }
+    .u6-notice-toggle { float: right; font-size: 11px; color: #64748b; }
+    .intel-theme-peers { font-size: 11px; color: #93c5fd; margin-top: 4px; }
+    .u6-card-flash { box-shadow: 0 0 0 2px #60a5fa, 0 0 12px rgba(96,165,250,0.45); transition: box-shadow 0.3s ease; }
     .rk-chip { display: inline-block; margin-left: 5px; padding: 1px 6px; border-radius: 8px; font-size: 10px; font-weight: 700; border: 1px solid; white-space: nowrap; vertical-align: middle; }
     .rk-c-disposed { background: #c2410c; border-color: #fb923c; color: #fff; }
     .rk-c-high { background: rgba(217,119,6,0.18); border-color: #d97706; color: #fbbf24; }
@@ -6717,8 +6728,12 @@ function buildMobileAppHtml(data, standalone) {
     .d-intel-badge { font-size: 10px; padding: 0 5px; border-radius: 8px; background: #1e293b; color: #93c5fd; margin-left: 4px; cursor: pointer; border: 1px solid #2e384d; }
     .d-intel-badge.pod { color: #c4b5fd; }
     .d-intel-list { margin-top: 5px; border-top: 1px dashed #2e384d; padding-top: 4px; }
+    .d-intel-extra-list, .d-intel-pod-list { margin-top: 4px; border-top: 1px dashed #1e293b; padding-top: 4px; }
+    .d-intel-jump { margin-top: 5px; padding-top: 4px; border-top: 1px dashed rgba(148,163,184,0.16); font-size: 11px; font-weight: 700; color: #60a5fa; text-align: right; cursor: pointer; user-select: none; }
     .d-intel-item { font-size: 11px; color: #cbd5e1; padding: 2px 0; line-height: 1.4; }
     .d-intel-item a { color: #60a5fa; text-decoration: none; }
+    .watch-reason { font-size: 11px; color: #cbd5e1; margin-top: 3px; }
+    .watch-extra-meta { font-size: 11px; color: #94a3b8; margin-top: 3px; }
     .d-diag-row {
       margin-top: 4px; padding-top: 4px; border-top: 1px dashed rgba(148,163,184,0.16);
       font-size: 11px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
@@ -6830,7 +6845,10 @@ function buildMobileAppHtml(data, standalone) {
     body.theme-paper .comp-card, body.theme-paper .comp-header,
     body.theme-paper .intel-card, body.theme-paper #alert-settings-box > div,
     body.theme-paper #alloc-treemap-card, body.theme-paper #alert-card,
-    body.theme-paper .perf-table {
+    body.theme-paper .perf-table,
+    body.theme-paper .u6-highlights-card,
+    body.theme-paper .u6-stock-card,
+    body.theme-paper .u6-other-box {
       background: #fffdf7; border-color: #e6dabd; box-shadow: 0 1px 2px rgba(90,70,30,0.05);
     }
     body.theme-paper .market-title, body.theme-paper .port-header, body.theme-paper .perf-tile-label,
@@ -6840,26 +6858,35 @@ function buildMobileAppHtml(data, standalone) {
     body.theme-paper .auto-badge, body.theme-paper .time-label, body.theme-paper .perf-table th {
       color: #75684a;
     }
+    body.theme-paper .comp-count { background: #f6efdc; }
+    body.theme-paper .comp-price { color: #2b2418; }
+    body.theme-paper .comp-date { color: #75684a; }
+    body.theme-paper .comp-card.expanded { border-color: #d9cdb0; }
+    body.theme-paper .node-dot { background: #2f5d8a; border-color: #f1e8d2; }
     body.theme-paper .port-card {
       background: linear-gradient(135deg, #fffaf0 0%, #f1e6cc 100%);
       border-color: #ddd0b0; box-shadow: 0 3px 10px rgba(90,70,30,0.08);
     }
     body.theme-paper .d-stock-name, body.theme-paper .comp-name,
-    body.theme-paper .today-chart-label, body.theme-paper .intel-sec-title {
+    body.theme-paper .today-chart-label, body.theme-paper .intel-sec-title,
+    body.theme-paper .u6-stock-name {
       color: #2b2418;
       font-family: "Songti TC", "PMingLiU", "Noto Serif TC", Georgia, serif;
     }
-    body.theme-paper .d-stock-code, body.theme-paper .comp-code { background: #f1e6cc; color: #75684a; }
+    body.theme-paper .d-stock-code, body.theme-paper .comp-code, body.theme-paper .u6-stock-code { background: #f1e6cc; color: #75684a; }
     body.theme-paper .sort-chip, body.theme-paper .range-chip, body.theme-paper .search-input,
-    body.theme-paper .ctrl-btn, body.theme-paper .custom-date-row input {
+    body.theme-paper .ctrl-btn, body.theme-paper .custom-date-row input,
+    body.theme-paper .u6-filter-bar button {
       background: #fffaf0; border-color: #ddd0b0; color: #75684a;
     }
-    body.theme-paper .sort-chip.active, body.theme-paper .range-chip.active {
+    body.theme-paper .custom-date-row input { color-scheme: light; }
+    body.theme-paper .sort-chip.active, body.theme-paper .range-chip.active,
+    body.theme-paper .u6-filter-bar button.active {
       background: #2b2418; color: #f7f1e3; border-color: #2b2418;
     }
     body.theme-paper .perf-table th, body.theme-paper .perf-table td { border-color: #e6dabd; color: #2b2418; }
     body.theme-paper .perf-table th { color: #75684a; }
-    body.theme-paper .comp-body { background: #f1e8d2; }
+    body.theme-paper .comp-body { background: #f1e8d2; border-top-color: #e6dabd; }
     body.theme-paper .d-weight-bar { background: #e6dabd; }
     body.theme-paper .d-weight-fill { background: #7a5230; }
     body.theme-paper .today-row { background: #f1e6cc; }
@@ -6899,18 +6926,54 @@ function buildMobileAppHtml(data, standalone) {
     body.theme-paper .perf-tip { background: #fffdf7; border-color: #ddd0b0; color: #3a3328; box-shadow: 0 2px 8px rgba(90,70,30,0.15); }
     body.theme-paper .perf-tip .tip-date { color: #75684a; }
     body.theme-paper .intel-card.third { background: #fff4de; border-left-color: #d97706; }
-    body.theme-paper .intel-value, body.theme-paper .intel-sum, body.theme-paper .d-intel-item { color: #5a4a2c; }
+    body.theme-paper .intel-card.official { border-left-color: #3f6b4a; }
+    body.theme-paper .intel-value, body.theme-paper .intel-sum, body.theme-paper .d-intel-item { color: #2b2418; }
     body.theme-paper .intel-title .ic-code, body.theme-paper .ic-codes, body.theme-paper .intel-meta a,
-    body.theme-paper .d-intel-item a { color: #2f5d8a; }
-    body.theme-paper .chip { border-color: #ddd0b0; color: #75684a; }
+    body.theme-paper .d-intel-item a, body.theme-paper .intel-theme-peers,
+    body.theme-paper .u6-sum-toggle, body.theme-paper .d-intel-jump { color: #2f5d8a; }
+    body.theme-paper .chip { border-color: #e6dabd; color: #75684a; }
     body.theme-paper .chip-off { color: #3f6b4a; border-color: #9fbfa8; }
-    body.theme-paper .chip-third { color: #8a5a00; border-color: #d9b36a; }
+    body.theme-paper .chip-third { color: #8a4b00; border-color: #d9b36a; }
     body.theme-paper .chip-verify { color: #a1402f; border-color: #d9a398; }
     body.theme-paper .chip-tc { color: #5b3fa0; border-color: #bfb0e0; }
     body.theme-paper .d-intel-badge { background: #efe6d1; color: #2f5d8a; border-color: #ddd0b0; }
     body.theme-paper .d-intel-badge.pod { color: #5b3fa0; }
+    body.theme-paper .d-intel-list, body.theme-paper .d-intel-extra-list, body.theme-paper .d-intel-pod-list, body.theme-paper .d-intel-jump { border-top-color: #e6dabd; }
     body.theme-paper .btn-refresh:active { background: #efe6d1; }
     body.theme-paper .dense-stock-card:active, body.theme-paper .comp-header:active { background: #f6efdc; }
+    /* ★ s29：淺色主題補齊情報頁 U6 樣式與觀察股附註 ★ */
+    body.theme-paper .u6-highlights-title { color: #8a4b00; }
+    body.theme-paper .u6-hl-row, body.theme-paper .u6-metric-line,
+    body.theme-paper .u6-news-title, body.theme-paper .u6-news-sum,
+    body.theme-paper .watch-reason { color: #2b2418; }
+    body.theme-paper .u6-hl-badge.official, body.theme-paper .u6-badge-off {
+      color: #3f6b4a; border-color: #9fbfa8; background: rgba(63, 107, 74, 0.10);
+    }
+    body.theme-paper .u6-hl-badge.risk {
+      color: #a1402f; border-color: rgba(161, 64, 47, 0.4); background: rgba(161, 64, 47, 0.10);
+    }
+    body.theme-paper .u6-hl-badge.chip_tag, body.theme-paper .u6-role-hold, body.theme-paper .u6-news-val {
+      color: #2f5d8a; border-color: rgba(47, 93, 138, 0.35); background: rgba(47, 93, 138, 0.10);
+    }
+    body.theme-paper .u6-role-watch, body.theme-paper .u6-badge-verify {
+      color: #8a4b00; border-color: rgba(217, 119, 6, 0.4); background: rgba(217, 119, 6, 0.12);
+    }
+    body.theme-paper .u6-theme-chip { color: #2b2418; border-color: #e6dabd; background: #f6efdc; }
+    body.theme-paper .u6-theme-chip.pending { color: #75684a; border-color: #d9cdb0; background: rgba(122, 82, 48, 0.06); }
+    body.theme-paper .u6-metric-label, body.theme-paper .u6-news-orig,
+    body.theme-paper .u6-metric-toggle, body.theme-paper .u6-inst-empty,
+    body.theme-paper .u6-other-head, body.theme-paper .u6-notice-toggle,
+    body.theme-paper .watch-extra-meta { color: #75684a; }
+    body.theme-paper .u6-metric-detail { color: #2b2418; background: #f6efdc; }
+    body.theme-paper .u6-inst-table { color: #2b2418; }
+    body.theme-paper .u6-inst-table .u6-it-name { color: #2b2418; }
+    body.theme-paper .u6-inst-table .u6-it-total td { border-top-color: #e6dabd; }
+    body.theme-paper .u6-news-list { border-top-color: #e6dabd; }
+    body.theme-paper .u6-news-item { background: rgba(122, 82, 48, 0.06); }
+    body.theme-paper .u6-notice-resolved { background: #f6efdc; border-color: #e6dabd; color: #75684a; }
+    body.theme-paper .u6-notice-unresolved { background: rgba(161, 64, 47, 0.08); border-color: rgba(161, 64, 47, 0.35); border-left-color: #a1402f; }
+    body.theme-paper .u6-notice-ok-badge { color: #3f6b4a; }
+    body.theme-paper .u6-card-flash { box-shadow: 0 0 0 2px #7a5230, 0 0 12px rgba(122, 82, 48, 0.35); }
     /* 注意/處置風險 */
     body.theme-paper .rk-head, body.theme-paper .intel-title { color: #2b2418; }
     body.theme-paper .d-stock-code.d-pocket-chip { background: #e3d8b8; color: #5a4a2c; }
@@ -6923,6 +6986,9 @@ function buildMobileAppHtml(data, standalone) {
     body.theme-paper .rk-c-high { background: rgba(217,119,6,0.12); border-color: #d97706; color: #8a4b00; }
     body.theme-paper .rk-c-watch { border-color: #a89a78; color: #5a4a2c; }
     body.theme-paper .rk-bt, body.theme-paper .rk-cell { background: #e8dec4; }
+    body.theme-paper .rk-bf { background: #a89a78; }
+    body.theme-paper .rk-bf.hot { background: #d97706; }
+    body.theme-paper .rk-bf.full { background: #dc2626; }
     body.theme-paper .rk-cell.s1 { background: #dc2626; }
     body.theme-paper .rk-cell.s2 { background: #d97706; }
     body.theme-paper .rk-cell.sx { background: transparent; }
@@ -6944,8 +7010,6 @@ function buildMobileAppHtml(data, standalone) {
     body.theme-paper .pl-far { color: #75684a; background: rgba(138, 124, 92, 0.10); border-color: #ddd0b0; }
     body.theme-paper .u6-inst-stale { color: #8a4b00; background: rgba(217, 119, 6, 0.12); border-color: rgba(217, 119, 6, 0.4); }
     body.theme-paper .u6-inst-5d { color: #75684a; }
-    body.theme-paper .u6-inst-table .u6-it-name { color: #2b2418; }
-    body.theme-paper .u6-inst-table .u6-it-total td { border-top-color: #ddd0b0; }
     body.theme-paper .version-update-banner {
       background: rgba(47, 93, 138, 0.12); border-color: rgba(47, 93, 138, 0.4); color: #2f5d8a;
     }
@@ -7341,9 +7405,108 @@ function buildMobileAppHtml(data, standalone) {
       });
       return m;
     }
+    function rerenderHoldingsKeepScroll_() {
+      var sy = (typeof window !== "undefined" && typeof window.pageYOffset === "number")
+        ? window.pageYOffset
+        : (typeof window !== "undefined" && typeof window.scrollY === "number" ? window.scrollY : 0);
+      renderStocks(currentData);
+      if (typeof window !== "undefined" && typeof window.scrollTo === "function" && sy > 0) {
+        window.scrollTo(0, sy);
+      }
+    }
     function toggleIntelCode(code) {
       openIntelCodes[code] = !openIntelCodes[code];
-      renderStocks(currentData);
+      rerenderHoldingsKeepScroll_();
+    }
+    function toggleHoldIntelInstDetail(code) {
+      if (!code) return;
+      expandedIntelInstCodes[code] = !expandedIntelInstCodes[code];
+      rerenderHoldingsKeepScroll_();
+    }
+    function toggleHoldIntelRevDetail(code) {
+      if (!code) return;
+      expandedIntelRevCodes[code] = !expandedIntelRevCodes[code];
+      rerenderHoldingsKeepScroll_();
+    }
+    var intelHighlightTimer_ = null;
+    var intelHighlightCardEl_ = null;
+    function clearIntelCardFlash_() {
+      if (intelHighlightCardEl_ && intelHighlightCardEl_.classList && typeof intelHighlightCardEl_.classList.remove === "function") {
+        intelHighlightCardEl_.classList.remove("u6-card-flash");
+      }
+      if (typeof document !== "undefined" && document && typeof document.querySelectorAll === "function") {
+        var flashed = document.querySelectorAll(".u6-card-flash");
+        for (var fi = 0; fi < flashed.length; fi++) {
+          if (flashed[fi] && flashed[fi].classList && typeof flashed[fi].classList.remove === "function") {
+            flashed[fi].classList.remove("u6-card-flash");
+          }
+        }
+      }
+      intelHighlightCardEl_ = null;
+      if (intelHighlightTimer_) {
+        clearTimeout(intelHighlightTimer_);
+        intelHighlightTimer_ = null;
+      }
+    }
+    function jumpToIntelStockCard(code) {
+      var targetCode = String(code === undefined || code === null ? "" : code).replace(/^'/, "").trim().toUpperCase();
+      clearIntelCardFlash_();
+      if (selectedIntelU6Filter !== "ALL") {
+        selectedIntelU6Filter = "ALL";
+        lsSet("APP_INTEL_U6_FILTER", "ALL");
+      }
+      if (selectedIntelTheme !== "ALL") {
+        selectedIntelTheme = "ALL";
+      }
+      if (targetCode && currentData && typeof buildIntelStockCards_ === "function" && typeof sortAndPartitionIntelCards_ === "function") {
+        var rToday = getTaipeiTodayDateKey_(currentData && currentData.today);
+        var cards = buildIntelStockCards_(currentData, rToday);
+        var part = sortAndPartitionIntelCards_(cards, rToday);
+        if ((part.otherCards || []).some(function(oc) { return oc && oc.code === targetCode; })) {
+          intelOtherStocksOpen = true;
+        }
+      }
+      switchTab("intel");
+      if (!targetCode) return;
+      var findCardEl = function() {
+        if (typeof document === "undefined" || !document) return null;
+        if (typeof document.querySelectorAll === "function") {
+          var list = document.querySelectorAll("#intel-list .u6-stock-card, .u6-stock-card");
+          for (var i = 0; i < list.length; i++) {
+            var el = list[i];
+            var dc = (el && typeof el.getAttribute === "function") ? el.getAttribute("data-code") : (el && el.dataset ? el.dataset.code : "");
+            if (String(dc || "").toUpperCase() === targetCode) return el;
+          }
+        }
+        if (typeof document.querySelector === "function") {
+          try {
+            return document.querySelector('.u6-stock-card[data-code="' + targetCode.replace(/"/g, '\\"') + '"]');
+          } catch (eQ) {}
+        }
+        return null;
+      };
+      var cardEl = findCardEl();
+      if (!cardEl && !intelOtherStocksOpen) {
+        intelOtherStocksOpen = true;
+        renderIntel(currentData);
+        cardEl = findCardEl();
+      }
+      if (!cardEl) return;
+      if (typeof cardEl.scrollIntoView === "function") {
+        try { cardEl.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (eS) { try { cardEl.scrollIntoView(); } catch (eS2) {} }
+      }
+      if (cardEl.classList && typeof cardEl.classList.add === "function") {
+        clearIntelCardFlash_();
+        intelHighlightCardEl_ = cardEl;
+        cardEl.classList.add("u6-card-flash");
+        intelHighlightTimer_ = setTimeout(function() {
+          if (cardEl && cardEl.classList && typeof cardEl.classList.remove === "function") {
+            cardEl.classList.remove("u6-card-flash");
+          }
+          if (intelHighlightCardEl_ === cardEl) intelHighlightCardEl_ = null;
+          intelHighlightTimer_ = null;
+        }, 1500);
+      }
     }
     function intelMetaHtml(it) {
       var h = "";
@@ -7356,6 +7519,150 @@ function buildMobileAppHtml(data, standalone) {
       return h;
     }
 
+    function renderIntelInstSectionHtml_(code, il, instExp, toggleFnName) {
+      var fnName = toggleFnName || "toggleIntelInstDetail";
+      var codeArg = esc(JSON.stringify(String(code)));
+      if (!il) {
+        return '<div class="u6-metric-line" style="cursor:default"><span class="u6-metric-label">三大法人</span><span class="u6-inst-empty">尚無法人資料</span></div>';
+      }
+      var lotsCls = colorClass(il.isUp, il.isDown);
+      var instDateLabel = il.shortDateText ? (' ' + esc(il.shortDateText)) : '';
+      var staleHtml = il.isStale ? '<span class="u6-inst-stale">尚未更新</span>' : '';
+      var instTagsHtml = (il.tags || []).map(function(t) {
+        return '<span class="chip chip-off" style="font-size:10px">' + esc(t) + '</span>';
+      }).join("");
+      if (il.parsedOk && Array.isArray(il.rows) && il.rows.length > 0) {
+        var sum5dCls = colorClass(il.totalSum5d > 0, il.totalSum5d < 0);
+        var detailTableHtml = '<div class="u6-metric-detail"><table class="u6-inst-table"><tbody>' +
+          il.rows.map(function(r) {
+            var netCls = colorClass(r.isUp, r.isDown);
+            var s5Cls = colorClass(r.sum5dUp, r.sum5dDown);
+            var stCls = colorClass(r.streakDir > 0, r.streakDir < 0);
+            var stCell = r.streakText
+              ? (r.streakBold ? ('<b>' + esc(r.streakText) + '</b>') : esc(r.streakText))
+              : '';
+            var trCls = r.label === "合計" ? ' class="u6-it-total"' : '';
+            return '<tr' + trCls + '>' +
+              '<td class="u6-it-name">' + esc(r.label) + '</td>' +
+              '<td class="u6-it-net ' + netCls + '">' + esc(r.latestText) + '</td>' +
+              '<td class="u6-it-5d ' + s5Cls + '">' + (r.sum5dText ? ('5日 ' + esc(r.sum5dSignedText)) : '') + '</td>' +
+              '<td class="u6-it-streak ' + stCls + '">' + stCell + '</td>' +
+            '</tr>';
+          }).join("") +
+        '</tbody></table></div>';
+        return '<div class="u6-metric-line" onclick="' + fnName + '(' + codeArg + ')">' +
+          '<span class="u6-metric-label">三大法人' + instDateLabel + '</span>' +
+          staleHtml +
+          '<b class="' + lotsCls + '">' + esc(il.collapsedTotalText) + '</b>' +
+          '<span class="u6-inst-5d">5日 <b class="' + sum5dCls + '">' + esc(il.totalSum5dSignedText) + '</b></span>' +
+          instTagsHtml +
+          '<span class="u6-metric-toggle">' + (instExp ? '▾ 收合明細' : '▸ 展開明細') + '</span>' +
+        '</div>' + (instExp ? detailTableHtml : '');
+      }
+      var fallbackTxt = il.breakdownText || il.rawSummary || il.rawValue || il.rawTitle || il.totalLotsText || "-";
+      return '<div class="u6-metric-line" onclick="' + fnName + '(' + codeArg + ')">' +
+        '<span class="u6-metric-label">三大法人' + instDateLabel + '</span>' +
+        staleHtml +
+        '<b class="' + lotsCls + '">' + esc(il.totalLotsText) + '</b>' +
+        instTagsHtml +
+        '<span class="u6-metric-toggle">' + (instExp ? '▾ 收合明細' : '▸ 展開明細') + '</span>' +
+      '</div>' +
+      (instExp && fallbackTxt ? '<div class="u6-metric-detail">' + esc(fallbackTxt) + '</div>' : '');
+    }
+
+    function renderIntelRevSectionHtml_(code, rl, revExp, toggleFnName) {
+      if (!rl) return "";
+      var fnName = toggleFnName || "toggleIntelRevDetail";
+      var codeArg = esc(JSON.stringify(String(code)));
+      var yoyCls = colorClass(rl.isUp, rl.isDown);
+      var revTagsHtml = (rl.tags || []).map(function(t) {
+        return '<span class="chip chip-third" style="font-size:10px">' + esc(t) + '</span>';
+      }).join("");
+      return '<div class="u6-metric-line" onclick="' + fnName + '(' + codeArg + ')">' +
+        '<span class="u6-metric-label">' + esc(rl.monthKey ? (rl.monthKey + " 營收") : "月營收") + '</span>' +
+        '<span>年增 <b class="' + yoyCls + '">' + esc(rl.yoyText) + '</b></span>' +
+        revTagsHtml +
+        '<span class="u6-metric-toggle">' + (revExp ? '▾ 收合' : '▸ 明細') + '</span>' +
+      '</div>' +
+      (revExp && rl.detailText ? '<div class="u6-metric-detail">' + esc(rl.detailText) + '</div>' : '');
+    }
+
+    function renderIntelNewsItemHtml_(n, opts) {
+      if (!n || typeof n !== "object") return "";
+      opts = opts || {};
+      var showSummary = opts.showSummary !== false;
+      var bType = n.badgeType || ((n.level === "官方" && !n.verify) ? "official" : (n.verify ? "verify" : "third"));
+      var bLabel = n.badgeLabel || ((n.level === "官方" && !n.verify) ? "官方" : (n.verify ? "需查證" : "第三方"));
+      var badgeHtml = bType === "official"
+        ? '<span class="u6-badge-off">官方</span>'
+        : '<span class="u6-badge-verify">' + esc(bLabel) + '</span>';
+      var sDate = n.shortDate || (n.date ? (String(n.date).length >= 10 ? String(n.date).slice(5) : String(n.date)) : "");
+      var oldDateBadge = (n.isToday === false && sDate)
+        ? '<span class="chip" style="font-size:10px">' + esc(sDate) + '</span>'
+        : '';
+      var valBadge = n.value ? '<span class="u6-news-val">' + esc(n.value) + '</span>' : '';
+      var origHtml = n.origTitle ? '<div class="u6-news-orig">原題：' + esc(n.origTitle) + '</div>' : '';
+      var sumHtml = "";
+      if (showSummary) {
+        var nIdArg = esc(JSON.stringify(String(n.id || "")));
+        var isExp = Boolean(n.id && expandedIntelNewsIds[n.id]);
+        var sumFmt = formatIntelSummaryTwoLines_(n.summary, isExp, 76);
+        if (sumFmt.displayText) {
+          sumHtml = '<div class="u6-news-sum' + (sumFmt.isClamped ? ' clamped' : '') + '" onclick="toggleIntelNewsSummary(' + nIdArg + ')">' +
+            esc(sumFmt.displayText) +
+            (sumFmt.needsClamp ? ' <span class="u6-sum-toggle">' + (isExp ? '收合' : '展開') + '</span>' : '') +
+          '</div>';
+        }
+      }
+      var linkHtml = (n.url && String(n.url).toLowerCase().indexOf("https://") === 0)
+        ? '<div class="intel-meta"><a href="' + esc(n.url) + '" target="_blank" rel="noopener noreferrer">' + esc(n.src || "來源") + ' ↗</a></div>'
+        : (n.src ? '<div class="intel-meta"><span class="chip">' + esc(n.src) + '</span></div>' : '');
+      return '<div class="u6-news-item">' +
+        '<div class="u6-news-head">' + oldDateBadge + badgeHtml + '<span class="u6-news-title">' + esc(n.title) + '</span>' + valBadge + '</div>' +
+        origHtml + sumHtml + linkHtml +
+      '</div>';
+    }
+
+    function renderHoldingIntelDetailHtml_(c, extraItems) {
+      if (!c) return "";
+      var instExp = Boolean(expandedIntelInstCodes[c.code]);
+      var revExp = Boolean(expandedIntelRevCodes[c.code]);
+      var instHtml = renderIntelInstSectionHtml_(c.code, c.instLine, instExp, "toggleHoldIntelInstDetail");
+      var revHtml = renderIntelRevSectionHtml_(c.code, c.revLine, revExp, "toggleHoldIntelRevDetail");
+      var newsHtml = "";
+      if (c.newsItems && c.newsItems.length > 0) {
+        newsHtml = '<div class="u6-news-list">' + c.newsItems.map(function(n) {
+          return renderIntelNewsItemHtml_(n, { showSummary: false });
+        }).join("") + '</div>';
+      }
+      var extraHtml = "";
+      if (Array.isArray(extraItems) && extraItems.length > 0) {
+        extraHtml = '<div class="d-intel-extra-list">' + extraItems.map(function(it) {
+          var safeItUrl = (it.url && String(it.url).toLowerCase().indexOf("https://") === 0) ? String(it.url) : "";
+          return '<div class="d-intel-item">📰 ' + esc(it.title) +
+            (it.verify ? ' <span class="chip chip-verify">需查證</span>' : '') +
+            (safeItUrl ? ' <a href="' + esc(safeItUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(it.src || "來源") + ' ↗</a>' : '') +
+          '</div>';
+        }).join("") + '</div>';
+      }
+      var podHtml = "";
+      if (c.podItems && c.podItems.length > 0) {
+        podHtml = '<div class="d-intel-pod-list">' + c.podItems.map(function(it) {
+          var tcHtml = it.tc
+            ? ' <span class="chip ' + (it.tc === "無時間碼" ? "chip-notc" : "chip-tc") + '">' + (it.tc === "無時間碼" ? "無時間碼" : "⏱ " + esc(it.tc)) + '</span>'
+            : '';
+          var verifyHtml = it.verify ? ' <span class="chip chip-verify">需查證</span>' : '';
+          var urlHtml = (it.url && String(it.url).toLowerCase().indexOf("https://") === 0)
+            ? ' <a href="' + esc(it.url) + '" target="_blank" rel="noopener noreferrer">' + esc(it.src || "來源") + ' ↗</a>'
+            : (it.src ? ' <span class="chip">' + esc(it.src) + '</span>' : '');
+          return '<div class="d-intel-item">🎙 ' + esc(it.title) + tcHtml + verifyHtml + urlHtml + '</div>';
+        }).join("") + '</div>';
+      }
+      var codeArg = esc(JSON.stringify(String(c.code)));
+      var jumpHtml = '<div class="d-intel-jump" onclick="jumpToIntelStockCard(' + codeArg + ')">在情報頁查看 ›</div>';
+      return '<div class="d-intel-list">' + instHtml + revHtml + newsHtml + extraHtml + podHtml + jumpHtml + '</div>';
+    }
+
     function renderIntelStockCardHtml_(c) {
       var roleCls = c.role === "持股" ? "u6-role-hold" : "u6-role-watch";
       var themeChipsHtml = (c.themes || []).map(function(th) {
@@ -7363,106 +7670,17 @@ function buildMobileAppHtml(data, standalone) {
         return '<span class="u6-theme-chip' + pCls + '">🏷 ' + esc(th.displayText) + '</span>';
       }).join("");
 
-      var codeArg = esc(JSON.stringify(String(c.code)));
-      // 第一行：三大法人（s28b：收合顯示「三大法人 MM/dd　合計買超/賣超 N 張 / 持平　5日 ±N」、過期標示「尚未更新」，點擊展開小表格；解析失敗退回原文）
-      var instHtml = "";
-      if (c.instLine) {
-        var il = c.instLine;
-        var lotsCls = colorClass(il.isUp, il.isDown);
-        var instExp = Boolean(expandedIntelInstCodes[c.code]);
-        var instDateLabel = il.shortDateText ? (' ' + esc(il.shortDateText)) : '';
-        var staleHtml = il.isStale ? '<span class="u6-inst-stale">尚未更新</span>' : '';
-        var instTagsHtml = (il.tags || []).map(function(t) {
-          return '<span class="chip chip-off" style="font-size:10px">' + esc(t) + '</span>';
-        }).join("");
-        if (il.parsedOk && Array.isArray(il.rows) && il.rows.length > 0) {
-          var sum5dCls = colorClass(il.totalSum5d > 0, il.totalSum5d < 0);
-          var detailTableHtml = '<div class="u6-metric-detail"><table class="u6-inst-table"><tbody>' +
-            il.rows.map(function(r) {
-              var netCls = colorClass(r.isUp, r.isDown);
-              var s5Cls = colorClass(r.sum5dUp, r.sum5dDown);
-              var stCls = colorClass(r.streakDir > 0, r.streakDir < 0);
-              var stCell = r.streakText
-                ? (r.streakBold ? ('<b>' + esc(r.streakText) + '</b>') : esc(r.streakText))
-                : '';
-              var trCls = r.label === "合計" ? ' class="u6-it-total"' : '';
-              return '<tr' + trCls + '>' +
-                '<td class="u6-it-name">' + esc(r.label) + '</td>' +
-                '<td class="u6-it-net ' + netCls + '">' + esc(r.latestText) + '</td>' +
-                '<td class="u6-it-5d ' + s5Cls + '">' + (r.sum5dText ? ('5日 ' + esc(r.sum5dSignedText)) : '') + '</td>' +
-                '<td class="u6-it-streak ' + stCls + '">' + stCell + '</td>' +
-              '</tr>';
-            }).join("") +
-          '</tbody></table></div>';
-          instHtml = '<div class="u6-metric-line" onclick="toggleIntelInstDetail(' + codeArg + ')">' +
-            '<span class="u6-metric-label">三大法人' + instDateLabel + '</span>' +
-            staleHtml +
-            '<b class="' + lotsCls + '">' + esc(il.collapsedTotalText) + '</b>' +
-            '<span class="u6-inst-5d">5日 <b class="' + sum5dCls + '">' + esc(il.totalSum5dSignedText) + '</b></span>' +
-            instTagsHtml +
-            '<span style="font-size:10px;color:#64748b;margin-left:auto">' + (instExp ? '▾ 收合明細' : '▸ 展開明細') + '</span>' +
-          '</div>' + (instExp ? detailTableHtml : '');
-        } else {
-          var fallbackTxt = il.breakdownText || il.rawSummary || il.rawValue || il.totalLotsText || "-";
-          instHtml = '<div class="u6-metric-line" onclick="toggleIntelInstDetail(' + codeArg + ')">' +
-            '<span class="u6-metric-label">三大法人' + instDateLabel + '</span>' +
-            staleHtml +
-            '<b class="' + lotsCls + '">' + esc(il.totalLotsText) + '</b>' +
-            instTagsHtml +
-            '<span style="font-size:10px;color:#64748b;margin-left:auto">' + (instExp ? '▾ 收合明細' : '▸ 展開明細') + '</span>' +
-          '</div>' +
-          (instExp && fallbackTxt ? '<div class="u6-metric-detail">' + esc(fallbackTxt) + '</div>' : '');
-        }
-      } else {
-        instHtml = '<div class="u6-metric-line" style="cursor:default"><span class="u6-metric-label">三大法人</span><span style="color:#64748b;font-size:11px">尚無法人資料</span></div>';
-      }
+      // 第一行：三大法人（與持股卡共用 renderIntelInstSectionHtml_）
+      var instHtml = renderIntelInstSectionHtml_(c.code, c.instLine, Boolean(expandedIntelInstCodes[c.code]), "toggleIntelInstDetail");
 
-      // 第二行：月營收（只顯示月份、年增率 %、近 12 月新高或連 N 月年增標籤，點擊展開明細）
-      var revHtml = "";
-      if (c.revLine) {
-        var rl = c.revLine;
-        var yoyCls = colorClass(rl.isUp, rl.isDown);
-        var revExp = Boolean(expandedIntelRevCodes[c.code]);
-        var revTagsHtml = (rl.tags || []).map(function(t) {
-          return '<span class="chip chip-third" style="font-size:10px">' + esc(t) + '</span>';
-        }).join("");
-        revHtml = '<div class="u6-metric-line" onclick="toggleIntelRevDetail(' + codeArg + ')">' +
-          '<span class="u6-metric-label">' + esc(rl.monthKey ? (rl.monthKey + " 營收") : "月營收") + '</span>' +
-          '<span>年增 <b class="' + yoyCls + '">' + esc(rl.yoyText) + '</b></span>' +
-          revTagsHtml +
-          '<span style="font-size:10px;color:#64748b;margin-left:auto">' + (revExp ? '▾ 收合' : '▸ 明細') + '</span>' +
-        '</div>' +
-        (revExp && rl.detailText ? '<div class="u6-metric-detail">' + esc(rl.detailText) + '</div>' : '');
-      }
+      // 第二行：月營收（與持股卡共用 renderIntelRevSectionHtml_）
+      var revHtml = renderIntelRevSectionHtml_(c.code, c.revLine, Boolean(expandedIntelRevCodes[c.code]), "toggleIntelRevDetail");
 
-      // 下方：這檔股票的新聞列表（舊日期新聞標示日期如 12/01；結論粗體 + value 標籤 + 原標題小字淡色 + 兩行摘要點擊展開）
+      // 下方：這檔股票的新聞列表（與持股卡共用 renderIntelNewsItemHtml_；情報頁顯示摘要 showSummary: true）
       var newsListHtml = "";
       if (c.newsItems && c.newsItems.length > 0) {
         newsListHtml = '<div class="u6-news-list">' + c.newsItems.map(function(n) {
-          var nIdArg = esc(JSON.stringify(String(n.id)));
-          var isExp = Boolean(expandedIntelNewsIds[n.id]);
-          var sumFmt = formatIntelSummaryTwoLines_(n.summary, isExp, 76);
-          var badgeHtml = n.badgeType === "official"
-            ? '<span class="u6-badge-off">官方</span>'
-            : '<span class="u6-badge-verify">' + esc(n.badgeLabel || "需查證") + '</span>';
-          var oldDateBadge = (n.isToday === false && n.shortDate)
-            ? '<span class="chip" style="font-size:10px">' + esc(n.shortDate) + '</span>'
-            : '';
-          var valBadge = n.value ? '<span class="u6-news-val">' + esc(n.value) + '</span>' : '';
-          var origHtml = n.origTitle ? '<div class="u6-news-orig">原題：' + esc(n.origTitle) + '</div>' : '';
-          var sumHtml = sumFmt.displayText
-            ? '<div class="u6-news-sum' + (sumFmt.isClamped ? ' clamped' : '') + '" onclick="toggleIntelNewsSummary(' + nIdArg + ')">' +
-                esc(sumFmt.displayText) +
-                (sumFmt.needsClamp ? ' <span style="color:#60a5fa;font-size:11px">' + (isExp ? '收合' : '展開') + '</span>' : '') +
-              '</div>'
-            : '';
-          var linkHtml = (n.url && String(n.url).toLowerCase().indexOf("https://") === 0)
-            ? '<div class="intel-meta"><a href="' + esc(n.url) + '" target="_blank" rel="noopener noreferrer">' + esc(n.src || "來源") + ' ↗</a></div>'
-            : (n.src ? '<div class="intel-meta"><span class="chip">' + esc(n.src) + '</span></div>' : '');
-          return '<div class="u6-news-item">' +
-            '<div class="u6-news-head">' + oldDateBadge + badgeHtml + '<span class="u6-news-title">' + esc(n.title) + '</span>' + valBadge + '</div>' +
-            origHtml + sumHtml + linkHtml +
-          '</div>';
+          return renderIntelNewsItemHtml_(n, { showSummary: true });
         }).join("") + '</div>';
       }
 
@@ -7550,7 +7768,7 @@ function buildMobileAppHtml(data, standalone) {
         var segs = [];
         if (holdArr.length) segs.push("持股：" + holdArr.join("、"));
         if (watchArr.length) segs.push("觀察：" + watchArr.join("、"));
-        return '<div class="intel-theme-peers" style="font-size:11px;color:#93c5fd;margin-top:4px;">🏷 同題材（' + esc(themeName) + '）｜' + esc(segs.join("　")) + '</div>';
+        return '<div class="intel-theme-peers">🏷 同題材（' + esc(themeName) + '）｜' + esc(segs.join("　")) + '</div>';
       };
 
       // U6-6：評估【通知】項目是否已由同日同時段更晚寫入的消息摘要補跑解決
@@ -7562,17 +7780,17 @@ function buildMobileAppHtml(data, standalone) {
           var userOpen = Boolean(expandedIntelNoticeIds[nt.id]);
           if (nt.resolved && !userOpen) {
             return '<div class="u6-notice-resolved" onclick="toggleIntelNoticeDetail(' + ntIdArg + ')">' +
-              '<span style="color:#4ade80;font-weight:700;margin-right:6px">' + esc(nt.badgeText) + '</span>' +
+              '<span class="u6-notice-ok-badge">' + esc(nt.badgeText) + '</span>' +
               '<span>' + esc(nt.title) + '</span>' +
-              '<span style="float:right;font-size:11px;color:#64748b">▸ 展開</span>' +
+              '<span class="u6-notice-toggle">▸ 展開</span>' +
             '</div>';
           }
           var clsName = nt.resolved ? "u6-notice-resolved" : "u6-notice-unresolved";
           return '<div class="' + clsName + '"' + (nt.resolved ? (' onclick="toggleIntelNoticeDetail(' + ntIdArg + ')"') : '') + '>' +
             '<div class="intel-title">' +
-              (nt.resolved ? '<span style="color:#4ade80;font-weight:700;margin-right:6px">' + esc(nt.badgeText) + '</span>' : '<span class="u6-badge-verify" style="margin-right:5px">系統通知</span>') +
+              (nt.resolved ? '<span class="u6-notice-ok-badge">' + esc(nt.badgeText) + '</span>' : '<span class="u6-badge-verify" style="margin-right:5px">系統通知</span>') +
               esc(nt.title) +
-              (nt.resolved ? '<span style="float:right;font-size:11px;color:#64748b">▾ 收合</span>' : '') +
+              (nt.resolved ? '<span class="u6-notice-toggle">▾ 收合</span>' : '') +
             '</div>' +
             (nt.value ? '<div class="intel-value">' + esc(nt.value) + '</div>' : '') +
             (nt.summary ? '<div class="intel-sum">' + esc(nt.summary) + '</div>' : '') +
@@ -7613,7 +7831,7 @@ function buildMobileAppHtml(data, standalone) {
         });
         if (partitioned.otherCards.length > 0 && (selectedIntelU6Filter === "ALL" || !selectedIntelU6Filter)) {
           stockSecHtml += '<div class="u6-other-box">' +
-            '<div style="display:flex;justify-content:space-between;align-items:center;cursor:pointer;font-size:12px;font-weight:700;color:#94a3b8" onclick="toggleIntelOtherStocks()">' +
+            '<div class="u6-other-head" onclick="toggleIntelOtherStocks()">' +
               '<span>📁 其他 ' + partitioned.otherCards.length + ' 檔（今日無新聞與標籤）</span>' +
               '<span>' + (intelOtherStocksOpen ? '▾ 收合' : '▸ 展開') + '</span>' +
             '</div>' +
@@ -7679,7 +7897,7 @@ function buildMobileAppHtml(data, standalone) {
             origHtml +
             peersHtml +
             (it.value ? '<div class="intel-value">' + esc(it.value) + '</div>' : '') +
-            (sumFmt.displayText ? '<div class="u6-news-sum' + (sumFmt.isClamped ? ' clamped' : '') + '" onclick="toggleIntelNewsSummary(' + extIdArg + ')">' + esc(sumFmt.displayText) + (sumFmt.needsClamp ? ' <span style="color:#60a5fa;font-size:11px">' + (isExp ? '收合' : '展開') + '</span>' : '') + '</div>' : '') +
+            (sumFmt.displayText ? '<div class="u6-news-sum' + (sumFmt.isClamped ? ' clamped' : '') + '" onclick="toggleIntelNewsSummary(' + extIdArg + ')">' + esc(sumFmt.displayText) + (sumFmt.needsClamp ? ' <span class="u6-sum-toggle">' + (isExp ? '收合' : '展開') + '</span>' : '') + '</div>' : '') +
             '<div class="intel-meta">' + intelMetaHtml(it) + '</div>' +
           '</div>';
         });
@@ -7824,6 +8042,15 @@ function buildMobileAppHtml(data, standalone) {
         sHtml += '<div class="diag-run-fail-banner" style="margin-bottom:8px;padding:8px 10px;border-radius:8px;background:rgba(245,158,11,0.15);border:1px solid rgba(245,158,11,0.45);color:#fbbf24;font-size:12px;font-weight:600">⚠️ 今日體檢未完成（' + esc(failReasonTxt) + '），顯示的是 ' + esc(shownDateTxt) + ' 的資料</div>';
       }
       var holdingsTodayKey = getTaipeiTodayDateKey_(data && data.today);
+      var intelCardMap = {};
+      if (typeof buildIntelStockCards_ === "function" && data && data.intel && Array.isArray(data.intel.items) && data.intel.items.length > 0) {
+        var builtCards = buildIntelStockCards_(data, holdingsTodayKey);
+        if (Array.isArray(builtCards)) {
+          builtCards.forEach(function(ic) {
+            if (ic && ic.code) intelCardMap[ic.code] = ic;
+          });
+        }
+      }
 
       sortedStocks.forEach(function(s) {
         var pnlTier = getPnlTier(s.pnlRate);
@@ -7834,17 +8061,57 @@ function buildMobileAppHtml(data, standalone) {
         var buyDateHtml = buyDateLabel
           ? '<span class="d-sub-group"><span class="d-dot">•</span><span class="d-sub-item d-buy-date">' + esc(buyDateLabel) + '</span></span>'
           : '';
-        var im = intelMap[s.code];
+        var normSCode = String(s.code === undefined || s.code === null ? "" : s.code).replace(/^'/, "").trim().toUpperCase();
+        var ic = intelCardMap[normSCode] || intelCardMap[s.code] || null;
+        var im = intelMap[s.code] || intelMap[normSCode] || null;
         var iBadge = "", iList = "";
-        if (im) {
-          var codeArg = esc(JSON.stringify(String(s.code)));
-          if (im.news) iBadge += '<span class="d-intel-badge" onclick="toggleIntelCode(' + codeArg + ')">📰 ' + im.news + '</span>';
-          if (im.pod) iBadge += '<span class="d-intel-badge pod" onclick="toggleIntelCode(' + codeArg + ')">🎙 ' + im.pod + '</span>';
-          if (openIntelCodes[s.code]) {
-            iList = '<div class="d-intel-list">' + im.items.map(function(it) {
+        var codeArg = esc(JSON.stringify(String(s.code)));
+        if (ic) {
+          var CARD_COVERED_CATS = { "三大法人": 1, "月營收": 1, "個股": 1, "待查證": 1, "股癌": 1, "交叉比對": 1 };
+          var extraItems = [];
+          if (im && Array.isArray(im.items)) {
+            im.items.forEach(function(it) {
+              if (!it || typeof it !== "object") return;
+              var tStr = String(it.title || "").trim();
+              if (tStr.indexOf("【通知】") === 0 || it.part === "通知") return;
+              var catStr = String(it.cat || "").trim();
+              if (CARD_COVERED_CATS[catStr]) return;
+              extraItems.push(it);
+            });
+          }
+          var icNewsCount = (Array.isArray(ic.newsItems) ? ic.newsItems.length : 0) + extraItems.length;
+          var icPodCount = Array.isArray(ic.podItems) ? ic.podItems.length : 0;
+          var icHasChip = Boolean(ic.instLine || ic.revLine || ic.instItem || ic.revItem);
+          if (icNewsCount > 0) {
+            iBadge += '<span class="d-intel-badge" onclick="toggleIntelCode(' + codeArg + ')">📰 ' + icNewsCount + '</span>';
+          } else if (icHasChip) {
+            iBadge += '<span class="d-intel-badge" onclick="toggleIntelCode(' + codeArg + ')">📊 籌碼</span>';
+          }
+          if (icPodCount > 0) {
+            iBadge += '<span class="d-intel-badge pod" onclick="toggleIntelCode(' + codeArg + ')">🎙 ' + icPodCount + '</span>';
+          }
+          if ((icNewsCount > 0 || icHasChip || icPodCount > 0) && openIntelCodes[s.code]) {
+            iList = renderHoldingIntelDetailHtml_(ic, extraItems);
+          }
+        } else if (im) {
+          var fallbackItems = (im.items || []).filter(function(it) {
+            if (!it || typeof it !== "object") return false;
+            var tStr = String(it.title || "").trim();
+            return tStr.indexOf("【通知】") !== 0 && it.part !== "通知";
+          });
+          var fbNews = 0, fbPod = 0;
+          fallbackItems.forEach(function(it) {
+            if (it.cat === "股癌" || it.cat === "交叉比對") fbPod++;
+            else fbNews++;
+          });
+          if (fbNews) iBadge += '<span class="d-intel-badge" onclick="toggleIntelCode(' + codeArg + ')">📰 ' + fbNews + '</span>';
+          if (fbPod) iBadge += '<span class="d-intel-badge pod" onclick="toggleIntelCode(' + codeArg + ')">🎙 ' + fbPod + '</span>';
+          if ((fbNews || fbPod) && openIntelCodes[s.code]) {
+            iList = '<div class="d-intel-list">' + fallbackItems.map(function(it) {
+              var safeItUrl = (it.url && String(it.url).toLowerCase().indexOf("https://") === 0) ? String(it.url) : "";
               return '<div class="d-intel-item">' + (it.cat === "股癌" || it.cat === "交叉比對" ? "🎙 " : "📰 ") + esc(it.title) +
                 (it.verify ? ' <span class="chip chip-verify">需查證</span>' : '') +
-                (it.url ? ' <a href="' + esc(it.url) + '" target="_blank" rel="noopener noreferrer">' + esc(it.src || "來源") + ' ↗</a>' : '') + '</div>';
+                (safeItUrl ? ' <a href="' + esc(safeItUrl) + '" target="_blank" rel="noopener noreferrer">' + esc(it.src || "來源") + ' ↗</a>' : '') + '</div>';
             }).join("") + '</div>';
           }
         }
@@ -8151,8 +8418,8 @@ function buildMobileAppHtml(data, standalone) {
               (w.addedDate ? '<span class="d-sub-group"><span class="d-dot">•</span><span class="d-sub-item">加入 ' + esc(w.addedDate) + '</span></span>' : '') +
             '</div>' +
           '</div>' +
-          (w.reason ? '<div style="font-size:11px;color:#cbd5e1;margin-top:3px">📌 理由：' + esc(w.reason) + (w.note ? '（' + esc(w.note) + '）' : '') + '</div>' : '') +
-          (extraMeta.length ? '<div style="font-size:11px;color:#94a3b8;margin-top:3px">' + esc(extraMeta.join(" ｜ ")) + '</div>' : '') +
+          (w.reason ? '<div class="watch-reason">📌 理由：' + esc(w.reason) + (w.note ? '（' + esc(w.note) + '）' : '') + '</div>' : '') +
+          (extraMeta.length ? '<div class="watch-extra-meta">' + esc(extraMeta.join(" ｜ ")) + '</div>' : '') +
           diagSummary +
         '</div>';
       });

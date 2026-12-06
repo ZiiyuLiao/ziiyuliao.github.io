@@ -6071,3 +6071,557 @@ test("s28d：writeIntelPart_ 持鎖範圍內 carryOver、讀既有列失敗中�
   assert.equal(twItems[0].title, "台股新研究1");
   assert.equal(chipItems.length, 4, "籌碼財報 part 的 4 筆資料不受影響");
 });
+
+test("s29：淺色主題情報頁 CSS 覆寫、持股卡情報展開與情報頁共用渲染（法人/營收/新聞/徽章/退回原列法/XSS/在情報頁查看）", () => {
+  const { ctx } = loadBackend({});
+  const fullHtml = ctx.buildMobileAppHtml(null, true);
+
+  // 1. 檢查淺色主題 body.theme-paper 是否已覆寫 U6 情報頁與相關元素，且移除寫死深色行內樣式
+  const requiredPaperSelectors = [
+    "body.theme-paper .u6-highlights-card",
+    "body.theme-paper .u6-highlights-title",
+    "body.theme-paper .u6-hl-row",
+    "body.theme-paper .u6-hl-badge.official",
+    "body.theme-paper .u6-hl-badge.risk",
+    "body.theme-paper .u6-hl-badge.chip_tag",
+    "body.theme-paper .u6-stock-card",
+    "body.theme-paper .u6-stock-name",
+    "body.theme-paper .u6-stock-code",
+    "body.theme-paper .u6-role-hold",
+    "body.theme-paper .u6-role-watch",
+    "body.theme-paper .u6-theme-chip",
+    "body.theme-paper .u6-theme-chip.pending",
+    "body.theme-paper .u6-metric-line",
+    "body.theme-paper .u6-metric-label",
+    "body.theme-paper .u6-metric-detail",
+    "body.theme-paper .u6-inst-table",
+    "body.theme-paper .u6-news-list",
+    "body.theme-paper .u6-news-item",
+    "body.theme-paper .u6-news-title",
+    "body.theme-paper .u6-news-val",
+    "body.theme-paper .u6-news-orig",
+    "body.theme-paper .u6-news-sum",
+    "body.theme-paper .u6-badge-off",
+    "body.theme-paper .u6-badge-verify",
+    "body.theme-paper .u6-other-box",
+    "body.theme-paper .u6-metric-toggle",
+    "body.theme-paper .u6-inst-empty",
+    "body.theme-paper .u6-sum-toggle",
+    "body.theme-paper .d-intel-jump",
+  ];
+  for (const sel of requiredPaperSelectors) {
+    assert.ok(fullHtml.includes(sel), `CSS 必須包含淺色主題規則：${sel}`);
+  }
+
+  // 建立前端沙箱環境
+  const scriptMatch = fullHtml.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch);
+  const elements = {};
+  const cardMockMap = {};
+  const getEl = (id) => {
+    if (!elements[id]) {
+      elements[id] = {
+        id,
+        innerHTML: "",
+        innerText: "",
+        textContent: "",
+        style: {},
+        className: "",
+        offsetParent: null,
+        getBoundingClientRect: () => ({ top: 0 }),
+        classList: { toggle: () => {} },
+        querySelectorAll: () => [],
+      };
+    }
+    return elements[id];
+  };
+  const lsStore = {};
+  const scrollCalls = [];
+  const timeoutCallbacks = [];
+  const sb = {
+    console, Date, Math, JSON, String, Number, Boolean, Array, Object, RegExp, Error,
+    parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
+    setTimeout: (fn, ms) => {
+      timeoutCallbacks.push({ fn, ms });
+      return timeoutCallbacks.length;
+    },
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    location: { hash: "", pathname: "/realstock.html", search: "" },
+    history: { replaceState: () => {} },
+    window: {
+      innerHeight: 800,
+      pageYOffset: 320,
+      scrollY: 320,
+      scrollTo: (x, y) => scrollCalls.push({ x, y }),
+      addEventListener: () => {},
+    },
+    document: {
+      visibilityState: "hidden",
+      body: { classList: { toggle: () => {} } },
+      addEventListener: () => {},
+      getElementById: getEl,
+      querySelector: (sel) => {
+        const m = String(sel).match(/data-code="([^"]+)"/);
+        if (m && cardMockMap[m[1]]) return cardMockMap[m[1]];
+        return { innerText: "", textContent: "", style: {}, querySelectorAll: () => [] };
+      },
+      querySelectorAll: (sel) => {
+        if (String(sel).includes(".u6-stock-card")) {
+          // 依據 intel-list.innerHTML 內的 data-code 動態建立卡片元素 mock
+          const html = getEl("intel-list").innerHTML || "";
+          const re = /class="u6-stock-card" data-code="([^"]+)"/g;
+          const out = [];
+          let m;
+          while ((m = re.exec(html)) !== null) {
+            const c = m[1];
+            if (!cardMockMap[c]) {
+              const classes = new Set(["u6-stock-card"]);
+              cardMockMap[c] = {
+                code: c,
+                scrolled: false,
+                classes,
+                getAttribute: (attr) => (attr === "data-code" ? c : ""),
+                scrollIntoView: () => { cardMockMap[c].scrolled = true; },
+                classList: {
+                  add: (cls) => classes.add(cls),
+                  remove: (cls) => classes.delete(cls),
+                  contains: (cls) => classes.has(cls),
+                },
+              };
+            }
+            out.push(cardMockMap[c]);
+          }
+          return out;
+        }
+        return [];
+      },
+      createDocumentFragment: () => ({ appendChild: () => {} }),
+      createElement: () => ({ style: {}, appendChild: () => {} }),
+    },
+    localStorage: {
+      getItem: (k) => (Object.prototype.hasOwnProperty.call(lsStore, k) ? lsStore[k] : null),
+      setItem: (k, v) => { lsStore[k] = String(v); },
+      removeItem: (k) => { delete lsStore[k]; },
+    },
+  };
+  sb.window.document = sb.document;
+  vm.createContext(sb);
+  vm.runInContext(scriptMatch[1], sb);
+
+  // 確認抽出的共用函式存在
+  assert.equal(typeof sb.renderIntelInstSectionHtml_, "function");
+  assert.equal(typeof sb.renderIntelRevSectionHtml_, "function");
+  assert.equal(typeof sb.renderIntelNewsItemHtml_, "function");
+  assert.equal(typeof sb.renderHoldingIntelDetailHtml_, "function");
+  assert.equal(typeof sb.jumpToIntelStockCard, "function");
+
+  // 2. 測試資料：涵蓋買超/賣超/持平/連買>=4/標籤/尚未更新/無法人資料/解析失敗退回原文/營收/新聞三種標籤/舊日期/原題/非https/股癌/無情報
+  const testData = {
+    today: "2026/12/04",
+    pocket: "1",
+    diagnosis: { dataDate: "2026/12/04" },
+    stocks: [
+      { code: "2330", name: "台積電", shares: "1,000", avgPrice: "1,000", cost: "1,000,000", costNum: 1000000, price: "1,050", rateText: "+1.94%", pnlFormatted: "+50,000", pnlRate: "+5.00%", weightNum: 40, weightText: "40.0%" },
+      { code: "3017", name: "奇鋐", shares: "1,000", avgPrice: "600", cost: "600,000", costNum: 600000, price: "650", rateText: "+2.00%", pnlFormatted: "+50,000", pnlRate: "+8.33%", weightNum: 25, weightText: "25.0%" },
+      { code: "2454", name: "聯發科", shares: "1,000", avgPrice: "1,200", cost: "1,200,000", costNum: 1200000, price: "1,250", rateText: "+0.00%", pnlFormatted: "+50,000", pnlRate: "+4.17%", weightNum: 20, weightText: "20.0%" },
+      { code: "2382", name: "廣達", shares: "1,000", avgPrice: "280", cost: "280,000", costNum: 280000, price: "300", rateText: "+1.00%", pnlFormatted: "+20,000", pnlRate: "+7.14%", weightNum: 10, weightText: "10.0%" },
+      { code: "2308", name: "台達電", shares: "1,000", avgPrice: "380", cost: "380,000", costNum: 380000, price: "390", rateText: "+0.50%", pnlFormatted: "+10,000", pnlRate: "+2.63%", weightNum: 3, weightText: "3.0%" },
+      { code: "2412", name: "中華電", shares: "1,000", avgPrice: "120", cost: "120,000", costNum: 1200000, price: "122", rateText: "+0.00%", pnlFormatted: "+2,000", pnlRate: "+1.67%", weightNum: 2, weightText: "2.0%" },
+    ],
+    watchlist: [],
+    themes: {
+      items: [{ code: "2330", name: "台積電", themes: ["AI晶片"], status: "已確認", isConfirmed: true }],
+      confirmedThemes: ["AI晶片"],
+      codeThemes: { "2330": ["AI晶片"] },
+      themeStocks: {},
+    },
+    intel: {
+      date: "2026/12/04",
+      writtenAt: "2026/12/04 20:30",
+      parts: {
+        籌碼財報: { date: "2026/12/04", sessions: ["盤後"] },
+        消息摘要: { date: "2026/12/04", sessions: ["盤後"] },
+      },
+      items: [
+        // 2330：法人買超（含 >=4 日、標籤）、月營收、3 則新聞（官方今日、需查證非今日+原題、第三方非https）+ 1 則股癌
+        {
+          part: "籌碼財報", date: "2026/12/04", session: "盤後",
+          cat: "三大法人", code: "2330", name: "台積電",
+          title: "2026/12/04 三大法人買賣超",
+          summary: "外資 +1,200 張（5日 +3,500 張｜連買 ≥4 日）　投信 +300 張（5日 +800 張｜連買 3 日）　自營商 -266 張（5日 -1,090 張｜連賣 2 日）　合計 +1,234 張（5日 +3,210 張）　【投信連買 ≥ 3 日、土洋同買】",
+          value: "+1,234 張（投信連買 ≥ 3 日、土洋同買）", level: "官方", verify: false,
+        },
+        {
+          part: "籌碼財報", date: "2026/12/04", session: "盤後",
+          cat: "月營收", code: "2330", name: "台積電",
+          title: "2026/10 月營收",
+          summary: "2026/10 營收 3,142.40 億元　年增 +12.3%　月增 +5.1%　累計年增 +20.0%　【近12月新高】",
+          value: "+12.3%（近12月新高）", level: "官方", verify: false,
+        },
+        {
+          cat: "個股", code: "2330", name: "台積電", date: "2026/12/04",
+          title: "擴充先進封裝產能 <script>alert(1)</script>",
+          origTitle: "原標題含惡意標籤 <img src=x onerror=alert(2)>",
+          summary: "這是一段很長的新聞摘要，在情報頁會顯示，但在持股卡展開時不應該輸出這段摘要文字。",
+          value: "重訊 <b onmouseover=alert(3)>",
+          url: "https://mops.twse.com.tw/mops/web/t05st01",
+          src: "公開觀測站 <svg onload=alert(4)>",
+          level: "官方", verify: false,
+        },
+        {
+          cat: "個股", code: "2330", name: "台積電", date: "2026/12/01",
+          title: "外資看好明年資本支出",
+          origTitle: "美系外資最新報告",
+          summary: "第二則摘要不應出現在持股卡。",
+          value: "外資報告",
+          url: "http://insecure.example.com/news", // 非 https 不得輸出 <a>
+          src: "某媒體",
+          level: "第三方", verify: true,
+        },
+        {
+          cat: "個股", code: "2330", name: "台積電", date: "2026/12/04",
+          title: "供應鏈設備交期縮短",
+          origTitle: "",
+          summary: "第三則摘要（第三方且 verify=false）。",
+          value: "",
+          url: "https://news.example.com/3",
+          src: "產業日報",
+          level: "第三方", verify: false,
+        },
+        {
+          cat: "股癌", code: "2330", name: "台積電", date: "2026/12/04",
+          title: "EP502 討論先進封裝",
+          summary: "Podcast 筆記",
+          tc: "15:20",
+          url: "https://podcasts.apple.com/tw/podcast",
+          src: "Apple Podcast",
+          level: "第三方", verify: true,
+        },
+        // 3017：只有籌碼（無新聞），且法人為賣超、日期 12/01 早於 12/04（尚未更新）
+        {
+          part: "籌碼財報", date: "2026/12/01", session: "盤後",
+          cat: "三大法人", code: "3017", name: "奇鋐",
+          title: "2026/12/01 三大法人買賣超",
+          summary: "外資 -500 張（5日 -1,000 張｜連賣 3 日）　投信 +100 張（5日 +300 張｜連買 3 日）　自營商 0 張（5日 0 張｜持平）　合計 -400 張（5日 -700 張）　【投信連買 ≥ 3 日】",
+          value: "-400 張（投信連買 ≥ 3 日）", level: "官方", verify: false,
+        },
+        // 2454：法人合計持平（0 張），無新聞無標籤（在情報頁會被收進「其他 N 檔」）
+        {
+          part: "籌碼財報", date: "2026/12/04", session: "盤後",
+          cat: "三大法人", code: "2454", name: "聯發科",
+          title: "2026/12/04 三大法人買賣超",
+          summary: "外資 0 張（5日 +100 張｜持平）　投信 0 張（5日 -50 張｜持平）　自營商 0 張（5日 -50 張｜持平）　合計 0 張（5日 0 張）",
+          value: "0 張", level: "官方", verify: false,
+        },
+        // 2382：只有新聞，沒有法人資料（應顯示「尚無法人資料」）
+        {
+          cat: "個股", code: "2382", name: "廣達", date: "2026/12/04",
+          title: "GB200 出貨順暢",
+          summary: "廣達新聞摘要",
+          value: "營收利多",
+          url: "https://mops.twse.com.tw",
+          src: "重訊",
+          level: "官方", verify: false,
+        },
+        // 2308：法人格式異常無法解析為表格 -> 退回原文
+        {
+          part: "籌碼財報", date: "2026/12/04", session: "盤後",
+          cat: "三大法人", code: "2308", name: "台達電",
+          title: "2026/12/04 三大法人買賣超",
+          summary: "外資與投信自訂格式原文 <script>evil()</script>",
+          value: "", level: "官方", verify: false,
+        },
+        // 2412：完全沒有任何情報項目 -> 不顯示徽章
+      ],
+    },
+  };
+
+  sb.currentData = testData;
+
+  // 驗證 renderStocks 每次渲染只呼叫 buildIntelStockCards_ 一次
+  let buildCardsCallCount = 0;
+  const origBuildCards = sb.buildIntelStockCards_;
+  sb.buildIntelStockCards_ = function (d, t) {
+    buildCardsCallCount++;
+    return origBuildCards(d, t);
+  };
+  sb.renderStocks(testData);
+  assert.equal(buildCardsCallCount, 1, "renderStocks 每次渲染只應計算 buildIntelStockCards_ 一次，不得每檔重算");
+
+  // 3. 驗證徽章規則
+  const stocksHtmlCollapsed = getEl("stock-list").innerHTML;
+  // 2330 有 3 則新聞 + 法人 + 營收 + 1 則股癌 -> 📰 3（只算新聞則數，不算籌碼）與 🎙 1
+  assert.ok(stocksHtmlCollapsed.includes('toggleIntelCode(&quot;2330&quot;)">📰 3</span>'), "2330 應顯示 📰 3（只算新聞則數）");
+  assert.ok(stocksHtmlCollapsed.includes('toggleIntelCode(&quot;2330&quot;)">🎙 1</span>'), "2330 應同時顯示 🎙 1");
+  // 3017 無新聞但有法人 -> 顯示 📊 籌碼
+  assert.ok(stocksHtmlCollapsed.includes('toggleIntelCode(&quot;3017&quot;)">📊 籌碼</span>'), "3017 無新聞但有法人應顯示 📊 籌碼");
+  // 2382 只有 1 則新聞 -> 顯示 📰 1
+  assert.ok(stocksHtmlCollapsed.includes('toggleIntelCode(&quot;2382&quot;)">📰 1</span>'), "2382 只有新聞應顯示 📰 1");
+  // 2412 無任何情報 -> 不顯示任何 d-intel-badge
+  assert.ok(!stocksHtmlCollapsed.includes('toggleIntelCode(&quot;2412&quot;)'), "2412 無任何情報時不得顯示情報徽章");
+
+  // 4. 展開各檔持股情報並與情報頁比對法人行、營收行文字一致性
+  sb.renderIntel(testData);
+  const builtCards = origBuildCards(testData, "2026/12/04");
+  const cardByCode = {};
+  builtCards.forEach((c) => { cardByCode[c.code] = c; });
+
+  for (const code of ["2330", "3017", "2454", "2382", "2308"]) {
+    const c = cardByCode[code];
+    // 情報頁與持股卡抽出的共用法人行與營收行（僅 onclick 函式名不同，顯示文字與結構完全一致）
+    const intelInst = sb.renderIntelInstSectionHtml_(code, c.instLine, false, "toggleIntelInstDetail");
+    const holdInst = sb.renderIntelInstSectionHtml_(code, c.instLine, false, "toggleHoldIntelInstDetail");
+    assert.equal(
+      holdInst.replace(/toggleHoldIntelInstDetail/g, "toggleIntelInstDetail"),
+      intelInst,
+      `${code} 持股卡與情報頁的法人行渲染輸出必須完全一致`
+    );
+    const intelRev = sb.renderIntelRevSectionHtml_(code, c.revLine, false, "toggleIntelRevDetail");
+    const holdRev = sb.renderIntelRevSectionHtml_(code, c.revLine, false, "toggleHoldIntelRevDetail");
+    assert.equal(
+      holdRev.replace(/toggleHoldIntelRevDetail/g, "toggleIntelRevDetail"),
+      intelRev,
+      `${code} 持股卡與情報頁的營收行渲染輸出必須完全一致`
+    );
+  }
+
+  // 展開 2330、3017、2454、2382、2308 的持股卡情報
+  for (const code of ["2330", "3017", "2454", "2382", "2308"]) {
+    sb.toggleIntelCode(code);
+  }
+  const stocksHtmlOpen = getEl("stock-list").innerHTML;
+
+  // 法人與營收各情境檢查
+  assert.ok(stocksHtmlOpen.includes("合計買超 1,234 張"), "2330 應顯示合計買超 1,234 張");
+  assert.ok(stocksHtmlOpen.includes("+3,210"), "2330 應顯示 5日 +3,210");
+  assert.ok(stocksHtmlOpen.includes("投信連買 ≥ 3 日"), "2330 應顯示法人標籤");
+  assert.ok(!stocksHtmlOpen.includes("三大法人買賣超"), "解析成功時不再出現原始標題『三大法人買賣超』");
+  assert.ok(stocksHtmlOpen.includes("合計賣超 400 張"), "3017 應顯示合計賣超 400 張");
+  assert.ok(stocksHtmlOpen.includes('<span class="u6-inst-stale">尚未更新</span>'), "3017 應顯示尚未更新");
+  assert.ok(stocksHtmlOpen.includes("合計持平"), "2454 應顯示合計持平");
+  assert.ok(stocksHtmlOpen.includes("尚無法人資料"), "2382 無法人資料時應顯示『尚無法人資料』");
+  assert.ok(stocksHtmlOpen.includes("外資與投信自訂格式原文 &lt;script&gt;evil()&lt;/script&gt;"), "2308 解析失敗時應退回跳脫後的原文");
+  assert.ok(stocksHtmlOpen.includes("2026/10 營收") && stocksHtmlOpen.includes("+12.3%") && stocksHtmlOpen.includes("近12月新高"), "2330 應顯示月營收單行摘要與標籤");
+
+  // 持股卡點擊展開法人小表格與營收明細：只重繪持股頁、不重繪情報頁，且保留 scrollY 不跳回頂端
+  getEl("intel-list").innerHTML = "INTEL_PAGE_SENTINEL";
+  scrollCalls.length = 0;
+  sb.toggleHoldIntelInstDetail("2330");
+  sb.toggleHoldIntelRevDetail("2330");
+  assert.equal(getEl("intel-list").innerHTML, "INTEL_PAGE_SENTINEL", "在持股卡點擊展開法人/營收明細時不得重繪情報頁");
+  assert.ok(scrollCalls.length >= 2 && scrollCalls.every((s) => s.y === 320), "重繪持股頁時應維持原捲動位置 320，不得跳回頂端");
+  const stocksHtmlTableOpen = getEl("stock-list").innerHTML;
+  assert.ok(stocksHtmlTableOpen.includes('<table class="u6-inst-table">'), "點擊後應展開三大法人小表格");
+  assert.ok(stocksHtmlTableOpen.includes("<b>連買 ≥4 日</b>"), "小表格內應包含『連買 ≥4 日』粗體");
+  assert.ok(stocksHtmlTableOpen.includes("3,142.40 億元"), "點擊後應展開月營收明細");
+
+  // 再點一次收合小表格
+  sb.toggleHoldIntelInstDetail("2330");
+  assert.ok(!getEl("stock-list").innerHTML.includes('<table class="u6-inst-table">'), "再點一次應收合三大法人小表格");
+
+  // 5. 新聞與 XSS 驗證（持股卡展開不輸出摘要、非 https 不輸出 <a>、標籤/日期/原題齊備）
+  assert.ok(stocksHtmlOpen.includes('<span class="u6-badge-off">官方</span>'), "應顯示官方標籤");
+  assert.ok(stocksHtmlOpen.includes('<span class="u6-badge-verify">需查證</span>'), "應顯示需查證標籤");
+  assert.ok(stocksHtmlOpen.includes('<span class="u6-badge-verify">第三方</span>'), "應顯示第三方標籤");
+  assert.ok(stocksHtmlOpen.includes(">12/01</span>"), "非今日新聞應顯示日期 12/01");
+  assert.ok(stocksHtmlOpen.includes("原題：原標題含惡意標籤 &lt;img src=x onerror=alert(2)&gt;"), "應顯示跳脫後的原題");
+  assert.ok(stocksHtmlOpen.includes("擴充先進封裝產能 &lt;script&gt;alert(1)&lt;/script&gt;"), "標題惡意文字應被跳脫");
+  assert.ok(stocksHtmlOpen.includes("重訊 &lt;b onmouseover=alert(3)&gt;"), "value 標籤惡意文字應被跳脫");
+  assert.ok(stocksHtmlOpen.includes("公開觀測站 &lt;svg onload=alert(4)&gt; ↗</a>"), "https 連結應輸出 <a> 且來源名稱經過跳脫");
+  assert.ok(!stocksHtmlOpen.includes("http://insecure.example.com"), "非 https 連結不得輸出 <a>");
+  assert.ok(stocksHtmlOpen.includes('<span class="chip">某媒體</span>'), "非 https 連結時若有來源名稱應退回純文字 chip");
+  assert.ok(!stocksHtmlOpen.includes("在持股卡展開時不應該輸出這段摘要文字"), "持股卡展開不得輸出新聞摘要");
+  assert.ok(!stocksHtmlOpen.includes("u6-news-sum"), "持股卡展開不得包含 .u6-news-sum 元素");
+  assert.ok(stocksHtmlOpen.includes("🎙 EP502 討論先進封裝") && stocksHtmlOpen.includes("⏱ 15:20"), "應保留股癌項目、時間碼與連結");
+  assert.ok(stocksHtmlOpen.includes("在情報頁查看 ›"), "最後一列應顯示『在情報頁查看 ›』");
+
+  // 6. 找不到卡片模型時退回原列法
+  sb.buildIntelStockCards_ = () => [];
+  sb.renderStocks(testData);
+  const fallbackHtml = getEl("stock-list").innerHTML;
+  assert.ok(fallbackHtml.includes("📰 2026/12/04 三大法人買賣超"), "找不到卡片模型時應退回原列法顯示標題");
+  sb.buildIntelStockCards_ = origBuildCards;
+
+  // 7. 測試「在情報頁查看 ›」（jumpToIntelStockCard）：
+  // 先切回 holdings、將情報頁篩選設為 OFFICIAL、題材設為 AI晶片、收合「其他 N 檔」
+  sb.switchTab("holdings");
+  sb.setIntelU6Filter("OFFICIAL");
+  sb.setIntelThemeFilter("AI晶片");
+  sb.intelOtherStocksOpen = false;
+  // 2454 無新聞且無法人標籤，被收在「其他 N 檔」裡
+  sb.jumpToIntelStockCard("2454");
+  assert.equal(sb.currentTab, "intel", "應切換頁籤到 intel");
+  assert.equal(sb.selectedIntelU6Filter, "ALL", "頂部篩選應重設回 ALL");
+  assert.equal(sb.selectedIntelTheme, "ALL", "題材篩選應重設回 ALL");
+  assert.equal(sb.intelOtherStocksOpen, true, "目標股在『其他 N 檔』中時應自動展開");
+  assert.ok(cardMockMap["2454"] && cardMockMap["2454"].scrolled === true, "應捲動到目標個股卡 .u6-stock-card[data-code='2454']");
+  assert.ok(cardMockMap["2454"].classList.contains("u6-card-flash"), "應加上 u6-card-flash 短暫醒目標示");
+  // 執行 1.5 秒計時器後應移除 u6-card-flash
+  const lastTimer = timeoutCallbacks[timeoutCallbacks.length - 1];
+  assert.equal(lastTimer.ms, 1500);
+  lastTimer.fn();
+  assert.ok(!cardMockMap["2454"].classList.contains("u6-card-flash"), "1.5 秒後應移除 u6-card-flash");
+
+  // 找不到卡片時只切換頁籤、不拋錯
+  sb.switchTab("holdings");
+  assert.doesNotThrow(() => {
+    sb.jumpToIntelStockCard("9999");
+  }, "找不到卡片時不得拋錯");
+  assert.equal(sb.currentTab, "intel", "找不到卡片時仍應切換到情報頁籤");
+
+  // 8. s29b 修正驗證：
+  // (8-1) 阻擋項 1：parseIntelInstLine_ 退回原文時不得誤把日期年分或單一法人張數當成合計買賣超方向，必須維持中性色 text-flat
+  const fbDateOnly = sb.parseIntelInstLine_(
+    { title: "2026/12/04 三大法人買賣超", summary: "", value: "", date: "2026/12/04" },
+    "2026/12/04"
+  );
+  assert.equal(fbDateOnly.parsedOk, false);
+  assert.equal(fbDateOnly.isUp, false, "退回含年份標題時 isUp 必須為 false（不得抓 2026 變紅色）");
+  assert.equal(fbDateOnly.isDown, false, "退回含年份標題時 isDown 必須為 false");
+  assert.equal(fbDateOnly.totalLotsText, "2026/12/04 三大法人買賣超");
+
+  const fbSingleInst = sb.parseIntelInstLine_(
+    { title: "2026/12/04 三大法人買賣超", summary: "外資賣超 -100 張", value: "", date: "2026/12/04" },
+    "2026/12/04"
+  );
+  assert.equal(fbSingleInst.parsedOk, false);
+  assert.equal(fbSingleInst.isUp, false, "退回單一法人文字時 isUp 必須為 false");
+  assert.equal(fbSingleInst.isDown, false, "退回單一法人文字時 isDown 必須為 false（不得把單一法人當成合計變綠色）");
+  assert.equal(fbSingleInst.totalLotsText, "外資賣超 -100 張");
+
+  // 驗證情報頁與持股卡渲染退回文字時皆為 <b class="text-flat">...</b>，不得為 text-up 或 text-down
+  for (const fbLine of [fbDateOnly, fbSingleInst]) {
+    const intelFbHtml = sb.renderIntelInstSectionHtml_("2308", fbLine, false, "toggleIntelInstDetail");
+    const holdFbHtml = sb.renderIntelInstSectionHtml_("2308", fbLine, false, "toggleHoldIntelInstDetail");
+    for (const h of [intelFbHtml, holdFbHtml]) {
+      assert.ok(h.includes(`<b class="text-flat">${fbLine.totalLotsText}</b>`), `退回原文應使用中性色 text-flat：${fbLine.totalLotsText}`);
+      assert.ok(!h.includes("text-up") && !h.includes("text-down"), "退回原文時不得出現 text-up 或 text-down");
+    }
+  }
+  // 同時確認 2308 在實際 renderIntel 與 renderStocks 中的退回列也是 text-flat
+  const intelListHtml = getEl("intel-list").innerHTML;
+  assert.ok(
+    intelListHtml.includes('<b class="text-flat">外資與投信自訂格式原文 &lt;script&gt;evil()&lt;/script&gt;</b>'),
+    "情報頁 2308 退回原文應為 text-flat"
+  );
+  assert.ok(
+    stocksHtmlOpen.includes('<b class="text-flat">外資與投信自訂格式原文 &lt;script&gt;evil()&lt;/script&gt;</b>'),
+    "持股卡 2308 退回原文應為 text-flat"
+  );
+
+  // (8-2) Head 要修項 2：當 buildIntelStockCards_ 找到個股卡 ic 時，其他有填代號的分類（如 ADR、題材）不應遺漏，且【通知】應排除
+  testData.intel.items.push(
+    {
+      part: "台股", date: "2026/12/04", session: "早盤",
+      cat: "ADR", code: "2330", name: "台積電",
+      title: "台積電 ADR 溢價 +18.5% <img src=x onerror=alert(9)>",
+      summary: "ADR 收盤表現",
+      url: "https://www.nyse.com/quote/XNYS:TSM",
+      src: "NYSE <b onclick=evil()>",
+      level: "第三方", verify: true,
+    },
+    {
+      part: "通知", date: "2026/12/04", session: "盤後",
+      cat: "待查證", code: "2330", name: "台積電",
+      title: "【通知】排程測試訊息不應進入個股情報",
+      summary: "系統通知",
+      level: "官方", verify: true,
+    }
+  );
+  sb.renderStocks(testData);
+  const stocksWithAdrHtml = getEl("stock-list").innerHTML;
+  // 2330 原本 3 則新聞 + 新增 1 則 ADR（【通知】排除）-> 徽章應為 📰 4
+  assert.ok(
+    stocksWithAdrHtml.includes('toggleIntelCode(&quot;2330&quot;)">📰 4</span>'),
+    "加入 ADR 項目後，2330 的新聞徽章應計入並顯示 📰 4（且排除【通知】）"
+  );
+  assert.ok(
+    stocksWithAdrHtml.includes("📰 台積電 ADR 溢價 +18.5% &lt;img src=x onerror=alert(9)&gt;"),
+    "展開的 2330 持股情報應在新聞後列出 ADR 項目並跳脫標題"
+  );
+  assert.ok(
+    stocksWithAdrHtml.includes('href="https://www.nyse.com/quote/XNYS:TSM"') &&
+      stocksWithAdrHtml.includes("NYSE &lt;b onclick=evil()&gt; ↗</a>"),
+    "ADR 項目應保留 https 連結並跳脫來源名稱"
+  );
+  assert.ok(
+    !stocksWithAdrHtml.includes("【通知】排程測試訊息不應進入個股情報"),
+    "【通知】開頭的項目不得出現在持股卡情報展開區"
+  );
+
+  // (8-3) Codex 建議項 4-2：快速連續跳轉兩張卡時，前一張卡的 u6-card-flash 應立即清除，只留最後一張
+  sb.jumpToIntelStockCard("2330");
+  assert.ok(cardMockMap["2330"].classList.contains("u6-card-flash"), "第一次跳轉 2330 應有 u6-card-flash");
+  sb.jumpToIntelStockCard("2454");
+  assert.equal(cardMockMap["2330"].classList.contains("u6-card-flash"), false, "快速連續跳轉到 2454 時，2330 的 u6-card-flash 應立即移除");
+  assert.equal(cardMockMap["2454"].classList.contains("u6-card-flash"), true, "快速連續跳轉後只有最後一張 2454 保留 u6-card-flash");
+
+  // (8-4) Codex 建議項 4-1 & s29c：讀取固定基準檔 tools/test/fixtures/s29_baseline.json（基準 commit 5f74248），
+  // 比對情報頁 renderIntelStockCardHtml_ 抽出共用函式前後的實際輸出，不依賴 git 或 child_process
+  const baselinePath = path.join(__dirname, "fixtures", "s29_baseline.json");
+  const baseline = JSON.parse(fs.readFileSync(baselinePath, "utf8"));
+  assert.equal(baseline.baselineCommit, "5f74248");
+
+  const normalizeText = (html) =>
+    String(html || "")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+  // 對照組資料（法人解析成功、營收、新聞含 >80 字長摘要可展開/收合、無法人資料）
+  const compareData = JSON.parse(JSON.stringify(testData));
+  compareData.intel.items[2].summary =
+    "這是一段超過八十字的很長的新聞摘要，用來驗證情報頁個股卡在未展開摘要（顯示 ▸ 展開摘要）以及展開摘要後（顯示 ▾ 收合摘要）的渲染輸出文字，與修改前 HEAD 完全一致，但在持股卡展開時不應該輸出這段摘要文字。";
+  const curCards = origBuildCards(compareData, "2026/12/04");
+  const curCardMap = {};
+  curCards.forEach((c) => { curCardMap[c.code] = c; });
+
+  // 1) 2330（含法人解析成功、月營收、3 則新聞）未展開與展開後文字與 5f74248 基準完全一致
+  sb.expandedIntelInstCodes = {};
+  sb.expandedIntelRevCodes = {};
+  sb.expandedIntelNewsIds = {};
+  assert.equal(
+    normalizeText(sb.renderIntelStockCardHtml_(curCardMap["2330"], "2026/12/04")),
+    baseline.outputs["2330_collapsed"],
+    "2330（法人成功＋月營收＋新聞）未展開時，情報頁個股卡輸出文字應與 5f74248 基準完全一致"
+  );
+
+  // 展開 2330 法人小表格、營收明細與全部新聞摘要後再比對
+  sb.expandedIntelInstCodes = { "2330": true };
+  sb.expandedIntelRevCodes = { "2330": true };
+  for (const nItem of curCardMap["2330"].newsItems) {
+    sb.expandedIntelNewsIds[nItem.id] = true;
+  }
+  assert.equal(
+    normalizeText(sb.renderIntelStockCardHtml_(curCardMap["2330"], "2026/12/04")),
+    baseline.outputs["2330_expanded"],
+    "2330（法人小表格＋月營收明細＋新聞摘要全部展開）時，情報頁個股卡輸出文字應與 5f74248 基準完全一致"
+  );
+
+  // 2) 3017（法人賣超＋尚未更新）、2454（法人持平）、2382（尚無法人資料）與 5f74248 基準完全一致
+  for (const code of ["3017", "2454", "2382"]) {
+    assert.equal(
+      normalizeText(sb.renderIntelStockCardHtml_(curCardMap[code], "2026/12/04")),
+      baseline.outputs[code],
+      `${code} 情報頁個股卡輸出文字應與 5f74248 基準完全一致`
+    );
+  }
+
+  // 3) 2308（法人解析失敗退回原文）：驗證蓄意行為變更（5f74248 基準收合行顯示 "-"，新版直接退回顯示 summary/title 原文且中性色 text-flat）
+  const head2308Text = baseline.outputs["2308_inst_fallback"];
+  const cur2308Html = sb.renderIntelStockCardHtml_(curCardMap["2308"], "2026/12/04");
+  const cur2308Text = normalizeText(cur2308Html);
+  assert.ok(head2308Text.includes("三大法人 12/04 - ▸ 展開明細"), "5f74248 基準在 value 為空且無『合計 ±N 張』時收合行顯示『-』");
+  assert.ok(
+    cur2308Text.includes("三大法人 12/04 外資與投信自訂格式原文 &lt;script&gt;evil()&lt;/script&gt; ▸ 展開明細"),
+    "s29/s29b 蓄意行為變更：解析失敗時收合行直接退回顯示跳脫後的 summary/title 原文"
+  );
+  assert.ok(
+    cur2308Html.includes('<b class="text-flat">外資與投信自訂格式原文 &lt;script&gt;evil()&lt;/script&gt;</b>') &&
+      !cur2308Html.includes("text-up") &&
+      !cur2308Html.includes("text-down"),
+    "2308 退回原文時必須維持中性色 text-flat"
+  );
+});
