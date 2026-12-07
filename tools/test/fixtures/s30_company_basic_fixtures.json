@@ -1,0 +1,123 @@
+{
+  "twseCompanyBasic": [
+    {
+      "出表日期": "1151206",
+      "公司代號": "2330",
+      "公司名稱": "台灣積體電路製造股份有限公司",
+      "公司簡稱": "台積電",
+      "產業別": "24",
+      "英文簡稱": "TSMC"
+    },
+    {
+      "出表日期": "1151206",
+      "公司代號": "2317",
+      "公司名稱": "鴻海精密工業股份有限公司",
+      "公司簡稱": "鴻海",
+      "產業別": "31",
+      "英文簡稱": "HON HAI"
+    },
+    {
+      "出表日期": "1151206",
+      "公司代號": "2454",
+      "公司名稱": "聯發科技股份有限公司",
+      "公司簡稱": "聯發科",
+      "產業別": "24",
+      "英文簡稱": "MediaTek Inc."
+    },
+    {
+      "出表日期": "1151206",
+      "公司代號": "3017",
+      "公司名稱": "奇鋐科技股份有限公司",
+      "公司簡稱": "奇鋐",
+      "產業別": "25",
+      "英文簡稱": "Asia Vital Components Co., Ltd."
+    },
+    {
+      "出表日期": "1151206",
+      "公司代號": "2308",
+      "公司名稱": "台達電子工業股份有限公司",
+      "公司簡稱": "台達電",
+      "產業別": "28",
+      "英文簡稱": "DELTA"
+    }
+  ],
+  "tpexCompanyBasic": [
+    {
+      "Date": "1151206",
+      "SecuritiesCompanyCode": "6488",
+      "CompanyName": "環球晶圓股份有限公司",
+      "CompanyAbbreviation": "環球晶",
+      "SecuritiesIndustryCode": "24",
+      "Symbol": "GWC"
+    },
+    {
+      "Date": "1151206",
+      "SecuritiesCompanyCode": "5274",
+      "CompanyName": "信驊科技股份有限公司",
+      "CompanyAbbreviation": "信驊",
+      "SecuritiesIndustryCode": "24",
+      "Symbol": "ASPEED Technology Inc."
+    },
+    {
+      "Date": "1151206",
+      "SecuritiesCompanyCode": "3105",
+      "CompanyName": "穩懋半導體股份有限公司",
+      "CompanyAbbreviation": "穩懋",
+      "SecuritiesIndustryCode": "24",
+      "Symbol": "WIN　　"
+    }
+  ],
+  "sampleEnglishRssXml": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss version=\"2.0\"><channel><item><title>TSMC expansion won't ease U.S. reliance on Taiwan during Trump term: Scholar - Focus Taiwan</title><link>https://focustaiwan.tw/business/202612060001</link><pubDate>Sun, 06 Dec 2026 09:58:00 GMT</pubDate><source url=\"https://focustaiwan.tw\">Focus Taiwan</source></item><item><title>Hon Hai Precision Industry Co., Ltd. announced unaudited consolidated revenue for November 2026 - Reuters</title><link>https://www.reuters.com/technology/honhai-rev-2026-12-06</link><pubDate>Sun, 06 Dec 2026 08:30:00 GMT</pubDate><source url=\"https://www.reuters.com\">Reuters</source></item></channel></rss>",
+  "probeCandidateBSamples": {
+    "2330": {
+      "code": "2330",
+      "englishName": "TSMC",
+      "items": [
+        { "title": "TSMC expansion won't ease U.S. reliance on Taiwan during Trump term: Scholar", "source": "Focus Taiwan", "expectMatch": true },
+        { "title": "U.S. Tech CEOs Demand More Wafers at TSMC Arizona Groundbreaking", "source": "조선일보", "expectMatch": true },
+        { "title": "Researcher says US will remain reliant on Taiwan's chips under Trump", "source": "Taiwan News", "expectMatch": false },
+        { "title": "TSMC pledges another $100 billion for Arizona as Trump touts a historic U.S. chipmaking investment", "source": "Latin Times", "expectMatch": true },
+        { "title": "TSMC reiterates US$265 billion investment in US", "source": "Taipei Times", "expectMatch": true },
+        { "title": "TSMC Investment Celebrated, Set To Make Arizona “Silicon Desert”", "source": "Arizona Daily Independent", "expectMatch": true },
+        { "title": "TSMC Arizona Expansion Puts Taiwan Visa Pipeline in Focus", "source": "immigration-analytics.com", "expectMatch": true },
+        { "title": "Trump touts TSMC investment in US chip plant to support AI boom", "source": "The Straits Times", "expectMatch": true },
+        { "title": "SK hynix upgrades Japan operations to advance custom AI memory", "source": "The Korea Herald", "expectMatch": false },
+        { "title": "Trump Sees America Regaining Tech Dominance With The New US$365 Billion TSMC Arizona Facility", "source": "BusinessToday Malaysia", "expectMatch": true }
+      ]
+    },
+    "2454": {
+      "code": "2454",
+      "englishName": "MediaTek",
+      "items": [
+        { "title": "MediaTek Inc. (2454.TW) Stock Price, News, Quote & History", "source": "Yahoo! Finance Canada", "expectMatch": true },
+        { "title": "Bike movement is reshaping the US’ bike culture", "source": "Taipei Times", "expectMatch": false },
+        { "title": "欣興 News | TAIFEX_IRF Real-time News & Related Reports", "source": "finance.biggo.com", "expectMatch": false },
+        { "title": "Somalian bank uses gold as route to loans for women", "source": "Taipei Times", "expectMatch": false },
+        { "title": "From Bordeaux to Bollywood: French winemakers target India", "source": "Taipei Times", "expectMatch": false },
+        { "title": "S&P 500 Earnings Seen Hitting Record in 2027", "source": "Wisevoter", "expectMatch": false }
+      ]
+    },
+    "2317": {
+      "code": "2317",
+      "englishName": "HON HAI",
+      "items": [
+        { "title": "欣興 News | TAIFEX_IRF Real-time News & Related Reports", "source": "finance.biggo.com", "expectMatch": false },
+        { "title": "Hon Hai Precision Industry Co., Ltd. announced unaudited consolidated revenue for November 2026", "source": "鴻海科技集團", "expectMatch": true },
+        { "title": "MediaTek Inc. (2454.TW) Stock Price, News, Quote & History", "source": "Yahoo! Finance Canada", "expectMatch": false },
+        { "title": "Lightwave Logic Delays Volume Production to 2028", "source": "Wisevoter", "expectMatch": false }
+      ]
+    },
+    "2308": {
+      "code": "2308",
+      "englishName": "DELTA",
+      "items": [
+        { "title": "MediaTek Inc. (2454.TW) Stock Price, News, Quote & History", "source": "Yahoo! Finance Canada", "expectMatch": false },
+        { "title": "Nvidia reviews compliance of some Taiwan chip shipments with US rules", "source": "联合早报", "expectMatch": false },
+        { "title": "欣興 News | TAIFEX_IRF Real-time News & Related Reports", "source": "finance.biggo.com", "expectMatch": false },
+        { "title": "Nvidia flags Taiwan chip shipments in compliance review", "source": "Taipei Times", "expectMatch": false },
+        { "title": "Nvidia reviews Taiwan shipments amid US scrutiny over China chips", "source": "The Economic Times", "expectMatch": false },
+        { "title": "Why NVIDIA is reviewing its chip shipments in Taiwan", "source": "NewsBytes", "expectMatch": false }
+      ]
+    }
+  }
+}

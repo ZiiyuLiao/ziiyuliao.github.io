@@ -3763,6 +3763,8 @@ test("s24 Google 新聞 RSS 放慢請求、限流等待 60 秒重試一次、時
       blockedAt: "",
       retried: false,
       retryResult: "none",
+      zh: { requested: 12, sent: 12, ok: 12, failed: 0, blocked: 0, timeBudget: 0, skipped: 0 },
+      en: { requested: 0, sent: 0, ok: 0, failed: 0, blocked: 0, timeBudget: 0, skipped: 0, noNameCount: 0, filteredOut: 0, skippedReasons: [] },
     });
     for (const h of allReqHeaders) {
       assert.equal(h.headers["User-Agent"], undefined, "所有請求皆不得帶自訂 User-Agent");
@@ -3844,6 +3846,8 @@ test("s24 Google 新聞 RSS 放慢請求、限流等待 60 秒重試一次、時
       blockedAt: "2360:HTTP_429",
       retried: true,
       retryResult: "ok",
+      zh: { requested: 14, sent: 14, ok: 14, failed: 0, blocked: 0, timeBudget: 0, skipped: 0 },
+      en: { requested: 0, sent: 0, ok: 0, failed: 0, blocked: 0, timeBudget: 0, skipped: 0, noNameCount: 0, filteredOut: 0, skippedReasons: [] },
     });
     const savedRows2 = ctx.readRawNews_(null, 30);
     assert.equal(savedRows2.length, 14, "同一批已成功與重試成功的全部 14 筆皆須保留於消息原始");
@@ -4320,6 +4324,8 @@ test("s24b 修正驗證：三階段短鎖與擷取租約、冷卻期間鎖競爭
       blockedAt: "2330:HTTP_429",
       retried: true,
       retryResult: "blocked",
+      zh: { requested: 7, sent: 7, ok: 6, failed: 0, blocked: 1, timeBudget: 0, skipped: 0 },
+      en: { requested: 0, sent: 0, ok: 0, failed: 0, blocked: 0, timeBudget: 0, skipped: 0, noNameCount: 0, filteredOut: 0, skippedReasons: [] },
     });
     const saved4a = ctx4a.readRawNews_(null, 30);
     assert.equal(saved4a.length, 6, "重試批次中 429 後面的 2 個 200 回應也必須被保留，共 6 筆成功");
@@ -4360,6 +4366,8 @@ test("s24b 修正驗證：三階段短鎖與擷取租約、冷卻期間鎖競爭
       blockedAt: "2317:HTTP_429",
       retried: true,
       retryResult: "blocked",
+      zh: { requested: 7, sent: 6, ok: 5, failed: 0, blocked: 2, timeBudget: 0, skipped: 1 },
+      en: { requested: 0, sent: 0, ok: 0, failed: 0, blocked: 0, timeBudget: 0, skipped: 0, noNameCount: 0, filteredOut: 0, skippedReasons: [] },
     });
     const saved4b = ctx4b.readRawNews_(null, 30);
     assert.equal(saved4b.length, 5);
@@ -4416,7 +4424,7 @@ test("s24b 修正驗證：三階段短鎖與擷取租約、冷卻期間鎖競爭
           ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
         ],
         消息原始: [
-          ["日期", "代號", "題材", "標題", "連結", "來源名稱", "來源等級", "擷取時間"],
+          ["日期", "代號", "題材", "標題", "連結", "來源名稱", "來源等級", "擷取時間", "語言"],
           ["2026/09/01", "'2330", "", "過期舊聞1", "https://news.google.com/rss/articles/EXP_1", "經濟日報", "第三方", "2026/09/01 07:00:00"],
           ["2026/09/02", "'2330", "", "過期舊聞2", "https://news.google.com/rss/articles/EXP_2", "經濟日報", "第三方", "2026/09/02 07:00:00"],
           ["2026/12/02", "'2330", "", "昨日有效新聞", "https://news.google.com/rss/articles/VALID_OLD", "經濟日報", "第三方", "2026/12/02 07:00:00"],
@@ -4747,6 +4755,8 @@ test("s24c 修正驗證：每時段獨立租約交錯 (A1->B->A2) 與刪除失�
       blockedAt: "2330:HTTP_429",
       retried: true,
       retryResult: "failed",
+      zh: { requested: 5, sent: 5, ok: 0, failed: 5, blocked: 0, timeBudget: 0, skipped: 0 },
+      en: { requested: 0, sent: 0, ok: 0, failed: 0, blocked: 0, timeBudget: 0, skipped: 0, noNameCount: 0, filteredOut: 0, skippedReasons: [] },
     });
     assert.equal(resRetryEx.ingestStatus.sources.rss, "failed", "5 個任務皆因重試例外標為 failed，sources.rss 應為 failed");
     assert.equal(resRetryEx.noticeText, "", "非重試被擋時不產生『重試 1 次仍被限流』通知");
@@ -4899,6 +4909,8 @@ test("s24d 修正驗證：逐筆區分「重試時實際被擋」與「因重試
       blockedAt: "2330:HTTP_429",
       retried: true,
       retryResult: "blocked",
+      zh: { requested: 5, sent: 5, ok: 2, failed: 0, blocked: 3, timeBudget: 0, skipped: 0 },
+      en: { requested: 0, sent: 0, ok: 0, failed: 0, blocked: 0, timeBudget: 0, skipped: 0, noNameCount: 0, filteredOut: 0, skippedReasons: [] },
     });
     assert.equal(callCounts["2382"], 1, "第 4 個任務 (2382) 在重試階段因第 1 批限流而未送出");
     assert.equal(callCounts["3017"], 1, "第 5 個任務 (3017) 在重試階段因第 1 批限流而未送出");
@@ -6879,4 +6891,2635 @@ test("s26d 上市處置主要來源：公布日可早於查詢起日（處置迄
       ]
     );
   }
+});
+
+test("s30 持股英文新聞完整驗證：OpenAPI 英文簡稱與正規化、題材對照新欄、取用順序與快取補查、早盤持股任務排序與限時、消息原始語言欄、後端驗證與前端英文小標籤（涵蓋 §1~§6）", async () => {
+  const s30Fixture = JSON.parse(
+    fs.readFileSync(path.join(__dirname, "fixtures", "s30_company_basic_fixtures.json"), "utf8")
+  );
+
+  // =========================================================================
+  // 1. 英文名稱正規化與 OpenAPI 解析 (parseOfficialCompanyBasic_)
+  // =========================================================================
+  {
+    const { ctx } = loadBackend({});
+    assert.equal(ctx.normalizeCompanyEnglishName_("TSMC"), "TSMC");
+    assert.equal(ctx.normalizeCompanyEnglishName_("MediaTek Inc."), "MediaTek");
+    assert.equal(ctx.normalizeCompanyEnglishName_("Asia Vital Components Co., Ltd."), "Asia Vital Components");
+    assert.equal(ctx.normalizeCompanyEnglishName_("  Quanta   Computer   Corporation,  "), "Quanta Computer");
+    assert.equal(ctx.normalizeCompanyEnglishName_("WIN\u3000\u3000"), "WIN");
+    assert.equal(ctx.normalizeCompanyEnglishName_("Hon Hai Precision Industry Co., Ltd. and Subsidiaries"), "Hon Hai Precision Industry");
+    assert.equal(ctx.normalizeCompanyEnglishName_(""), "");
+
+    const parsedBasic = ctx.parseOfficialCompanyBasic_(
+      s30Fixture.twseCompanyBasic,
+      s30Fixture.tpexCompanyBasic
+    );
+    assert.equal(parsedBasic["2330"].englishName, "TSMC");
+    assert.equal(parsedBasic["2330"].officialIndustry, "半導體業");
+    assert.equal(parsedBasic["2330"].market, "上市");
+    assert.equal(parsedBasic["2454"].englishName, "MediaTek");
+    assert.equal(parsedBasic["3017"].englishName, "Asia Vital Components");
+    assert.equal(parsedBasic["6488"].englishName, "GWC");
+    assert.equal(parsedBasic["6488"].market, "上櫃");
+    assert.equal(parsedBasic["5274"].englishName, "ASPEED Technology");
+    assert.equal(parsedBasic["3105"].englishName, "WIN");
+  }
+
+  // =========================================================================
+  // 2. 題材對照尾端新增「英文名稱」「英文搜尋詞」：sync 只寫英文名稱、不碰英文搜尋詞、既有已確認題材不變
+  // =========================================================================
+  {
+    const { ctx, sheetMap } = loadBackend({
+      sheets: {
+        持股: [
+          ["表頭1"],
+          ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+          ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+          ["3017", "奇鋐", 600000, 1000, 600, 650, 50000, 0.08],
+        ],
+        觀察清單: [
+          ["代號", "名稱", "加入日", "加入理由", "所屬題材", "預計進場價", "備註", "啟用"],
+          ["6488", "環球晶", "2026/11/20", "矽晶圓復甦", "矽晶圓", 500, "", "Y"],
+        ],
+        // 既有 8 欄工作表，其中 3017 我們先帶第 10 欄使用者維護的英文搜尋詞
+        題材對照: [
+          ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日"],
+          ["'2330", "台積電", "上市", "半導體業", "CoWoS、先進封裝", "使用者", "已確認", "2026/11/01"],
+          ["'3017", "奇鋐", "上市", "電腦及週邊設備業", "AI散熱", "使用者", "已確認", "2026/11/01", "OLD_EN", '"Asia Vital Components" liquid cooling'],
+        ],
+      },
+      fetch: (url) => {
+        if (url.includes("t187ap03_L")) {
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(s30Fixture.twseCompanyBasic) };
+        }
+        if (url.includes("mopsfin_t187ap03_O")) {
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(s30Fixture.tpexCompanyBasic) };
+        }
+        return { getResponseCode: () => 200, getContentText: () => "[]" };
+      },
+    });
+
+    assert.deepEqual(Array.from(ctx.THEME_HEADERS), [
+      "代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "英文搜尋詞",
+    ]);
+
+    const syncRes = ctx.syncOfficialIndustryToThemeSheet([{ code: "2330", themes: ["AI被忽略建議"] }]);
+    assert.equal(syncRes.ok, true);
+
+    const themeRows = sheetMap["題材對照"].getDataRange().getValues();
+    assert.deepEqual(themeRows[0], [
+      "代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "英文搜尋詞",
+    ]);
+    const row2330 = themeRows.find((r) => String(r[0]).replace(/^'/, "") === "2330");
+    const row3017 = themeRows.find((r) => String(r[0]).replace(/^'/, "") === "3017");
+    const row6488 = themeRows.find((r) => String(r[0]).replace(/^'/, "") === "6488");
+    assert.equal(row2330[4], "CoWoS、先進封裝", "已確認的概念題材不得被覆蓋");
+    assert.equal(row2330[6], "已確認");
+    assert.equal(row2330[8], "TSMC", "應寫入正規化後的英文名稱 TSMC");
+    assert.equal(row2330[9], "", "未填英文搜尋詞時維持空白");
+
+    assert.equal(row3017[8], "Asia Vital Components", "3017 英文名稱應由 OpenAPI 更新為 Asia Vital Components");
+    assert.equal(
+      row3017[9],
+      '"Asia Vital Components" liquid cooling',
+      "使用者維護的英文搜尋詞絕對不可被 sync 覆蓋或清空"
+    );
+    assert.equal(row6488[8], "GWC", "上櫃 6488 應從 Symbol 寫入英文名稱 GWC");
+
+    // 呼叫 suggestConceptThemes 時也不得清空英文名稱或英文搜尋詞
+    ctx.suggestConceptThemes([{ code: "6488", themes: ["SiC碳化矽"] }]);
+    const afterSuggestRows = sheetMap["題材對照"].getDataRange().getValues();
+    const row3017After = afterSuggestRows.find((r) => String(r[0]).replace(/^'/, "") === "3017");
+    const row6488After = afterSuggestRows.find((r) => String(r[0]).replace(/^'/, "") === "6488");
+    assert.equal(row3017After[8], "Asia Vital Components");
+    assert.equal(row3017After[9], '"Asia Vital Components" liquid cooling');
+    assert.equal(row6488After[8], "GWC");
+  }
+
+  // =========================================================================
+  // 3. 取用順序、使用者搜尋詞 when: 規則、早盤 vs 盤後、排序與時間預算、中英分計與語言欄
+  // =========================================================================
+  {
+    const requestedUrls = [];
+    const cachePutCalls = [];
+    const cacheStore = {};
+
+    const { ctx, sheetMap } = loadBackend({
+      sheets: {
+        持股: [
+          ["表頭1"],
+          ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+          // 2330：題材對照有「英文名稱」(TSMC)
+          ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+          // 3017：題材對照同時有「英文名稱」與「英文搜尋詞」（未帶 when: -> 應自動補 when:1d）
+          ["3017", "奇鋐", 600000, 1000, 600, 650, 50000, 0.08],
+          // 2454：題材對照有「英文搜尋詞」且已含 when:3d -> 不重複補 when:1d
+          ["2454", "聯發科", 1200000, 1000, 1200, 1300, 100000, 0.08],
+          // 2317：新買進持股，不在題材對照內 -> 應透過 OpenAPI 補查拿到 HON HAI 並寫入 CacheService 24h，不寫回題材對照
+          ["2317", "鴻海", 200000, 1000, 200, 210, 10000, 0.05],
+          // 2412：既不在題材對照、OpenAPI 也無英文名稱 -> 略過並在 rssStats.en.skippedReasons 記錄原因
+          ["2412", "中華電", 120000, 1000, 120, 122, 2000, 0.01],
+        ],
+        觀察清單: [
+          ["代號", "名稱", "加入日", "加入理由", "所屬題材", "預計進場價", "備註", "啟用"],
+          // 6488 為觀察股 -> 早盤也只抓中文，不得產生英文任務
+          ["6488", "環球晶", "2026/11/20", "矽晶圓", "矽晶圓", 500, "", "Y"],
+        ],
+        題材對照: [
+          ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "英文搜尋詞"],
+          ["'2330", "台積電", "上市", "半導體業", "先進封裝", "使用者", "已確認", "2026/12/01", "TSMC", ""],
+          ["'3017", "奇鋐", "上市", "電腦及週邊設備業", "", "官方", "待確認", "2026/12/01", "Asia Vital Components", '"Asia Vital Components" OR "AVC" server'],
+          ["'2454", "聯發科", "上市", "半導體業", "", "官方", "待確認", "2026/12/01", "MediaTek", '"MediaTek" Dimensity when:3d'],
+          ["'6488", "環球晶", "上櫃", "半導體業", "", "官方", "待確認", "2026/12/01", "GWC", ""],
+        ],
+        // 既有 8 欄「消息原始」（含 1 筆無語言欄的舊列 + 1 筆多餘舊列用來測試先覆寫再清尾）
+        消息原始: [
+          ["日期", "代號", "題材", "標題", "連結", "來源名稱", "來源等級", "擷取時間"],
+          ["2026/12/05", "'2330", "", "舊中文新聞無語言欄", "https://news.example.com/old-zh", "經濟日報", "第三方", "2026/12/05 06:30:00"],
+          ["2026/10/01", "'2330", "", "超過30天過期新聞1", "https://news.example.com/expired-1", "舊媒體", "第三方", "2026/10/01 06:30:00"],
+          ["2026/10/02", "'2330", "", "超過30天過期新聞2", "https://news.example.com/expired-2", "舊媒體", "第三方", "2026/10/02 06:30:00"],
+          ["2026/10/03", "'2330", "", "超過30天過期新聞3", "https://news.example.com/expired-3", "舊媒體", "第三方", "2026/10/03 06:30:00"],
+          ["2026/10/04", "'2330", "", "超過30天過期新聞4", "https://news.example.com/expired-4", "舊媒體", "第三方", "2026/10/04 06:30:00"],
+        ],
+      },
+      fetch: (url) => {
+        requestedUrls.push(url);
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        if (url.includes("t187ap03_L")) {
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(s30Fixture.twseCompanyBasic) };
+        }
+        if (url.includes("mopsfin_t187ap03_O")) {
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(s30Fixture.tpexCompanyBasic) };
+        }
+        // Google News RSS 回應
+        const isEn = url.includes("hl=en-US&gl=US&ceid=US:en");
+        const mQ = url.match(/[?&]q=([^&]+)/);
+        const decQ = mQ ? decodeURIComponent(mQ[1]) : "";
+        if (isEn && decQ.includes("TSMC")) {
+          // 含一筆與中文同連結的項目 + 一筆以 "=" 開頭測試公式注入防護的英文新聞
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>
+              <item>
+                <title>TSMC expansion won't ease U.S. reliance on Taiwan - Focus Taiwan</title>
+                <link>https://focustaiwan.tw/business/202612060001</link>
+                <pubDate>Sun, 06 Dec 2026 09:58:00 GMT</pubDate>
+                <source>Focus Taiwan</source>
+              </item>
+              <item>
+                <title>=TSMC formula injection test title - +ReutersSource</title>
+                <link>https://www.reuters.com/technology/tsmc-2026-12-06</link>
+                <pubDate>Sun, 06 Dec 2026 09:59:00 GMT</pubDate>
+                <source>+ReutersSource</source>
+              </item>
+              <item>
+                <title>TSMC duplicate link with zh news - SharedSource</title>
+                <link>https://shared.example.com/same-url</link>
+                <pubDate>Sun, 06 Dec 2026 10:00:00 GMT</pubDate>
+                <source>SharedSource</source>
+              </item>
+            </channel></rss>`,
+          };
+        }
+        if (!isEn && decQ.includes("2330")) {
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>
+              <item>
+                <title>台積電先進封裝擴產進度超前 - 工商時報</title>
+                <link>https://shared.example.com/same-url</link>
+                <pubDate>Sun, 06 Dec 2026 08:00:00 GMT</pubDate>
+                <source>工商時報</source>
+              </item>
+            </channel></rss>`,
+          };
+        }
+        return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+      },
+    });
+
+    ctx.CacheService = {
+      getScriptCache: () => ({
+        get: (k) => (Object.prototype.hasOwnProperty.call(cacheStore, k) ? cacheStore[k] : null),
+        put: (k, v, ttl) => {
+          cacheStore[k] = String(v);
+          cachePutCalls.push({ key: k, value: String(v), ttl });
+        },
+      }),
+    };
+
+    // (3a) 盤後時段（19 點）：不得送出任何英文 RSS 請求，也不得呼叫 OpenAPI 補查
+    requestedUrls.length = 0;
+    const resEvening = ctx.collectRawNews(true, new Date("2026-12-06T19:10:00+08:00"), "盤後");
+    assert.equal(resEvening.ok, true);
+    assert.equal(
+      requestedUrls.some((u) => u.includes("hl=en-US")),
+      false,
+      "盤後時段不得送出任何英文 RSS 請求"
+    );
+    assert.equal(
+      requestedUrls.some((u) => u.includes("t187ap03_L") || u.includes("mopsfin_t187ap03_O")),
+      false,
+      "盤後時段不得呼叫公司基本資料 OpenAPI"
+    );
+    assert.equal(resEvening.rssStats.en.requested, 0);
+    assert.equal(resEvening.rssStats.en.sent, 0);
+
+    // (3b) 早盤時段（06 點）：
+    requestedUrls.length = 0;
+    const resMorning = ctx.collectRawNews(true, new Date("2026-12-06T06:15:00+08:00"), "早盤");
+    assert.equal(resMorning.ok, true);
+
+    // 檢查 OpenAPI 補查：最多 2 個請求，存 CacheService 6 小時 (21600 秒)，只存對象代號，且不寫回題材對照
+    const basicApiCalls = requestedUrls.filter((u) => u.includes("t187ap03_L") || u.includes("mopsfin_t187ap03_O"));
+    assert.equal(basicApiCalls.length, 2, "早盤補查未知英文名稱時，OpenAPI 最多送出 2 個請求");
+    const mapCachePut = cachePutCalls.find((c) => c.key === "S30_EN_NAMES_MAP_V1");
+    assert.ok(mapCachePut, "應將補查到的對象英文名稱寫入 CacheService");
+    assert.equal(mapCachePut.ttl, 21600, "CacheService 快取時間應為 6 小時 (21600 秒)");
+    const cachedMapObj = JSON.parse(mapCachePut.value);
+    assert.equal(cachedMapObj["2317"], "HON HAI");
+    assert.equal(cachedMapObj["5274"], undefined, "非對象代號 (如 5274) 不得存入快取");
+    const themeSheetValsAfterMorning = sheetMap["題材對照"].getDataRange().getValues();
+    assert.equal(
+      themeSheetValsAfterMorning.some((r) => String(r[0]).replace(/^'/, "") === "2317"),
+      false,
+      "擷取補查英文名稱時不得寫回題材對照工作表"
+    );
+
+    // 檢查 RSS 任務排序與查詢樣式：所有中文任務在前，英文任務排在最後，且觀察股 6488 無英文任務
+    const rssUrls = requestedUrls.filter((u) => u.includes("news.google.com/rss/search"));
+    const firstEnIdx = rssUrls.findIndex((u) => u.includes("hl=en-US"));
+    const lastZhIdx = rssUrls.map((u) => u.includes("hl=zh-TW")).lastIndexOf(true);
+    assert.ok(firstEnIdx > lastZhIdx, "所有英文 RSS 任務必須排在所有中文個股與題材任務之後");
+
+    const enQueries = rssUrls
+      .filter((u) => u.includes("hl=en-US"))
+      .map((u) => decodeURIComponent(u.match(/[?&]q=([^&]+)/)[1]));
+    assert.deepEqual(enQueries, [
+      // 2330：題材對照英文名稱 -> 候選 B 樣式
+      '"TSMC" (2330.TW OR Taiwan) when:1d',
+      // 3017：使用者英文搜尋詞原樣 + 自動補 when:1d
+      '"Asia Vital Components" OR "AVC" server when:1d',
+      // 2454：使用者英文搜尋詞已含 when:3d -> 不重複補 when:1d
+      '"MediaTek" Dimensity when:3d',
+      // 2317：OpenAPI 補查英文名稱 -> 候選 B 樣式
+      '"HON HAI" (2317.TW OR Taiwan) when:1d',
+    ]);
+    assert.equal(
+      enQueries.some((q) => q.includes("6488") || q.includes("GWC")),
+      false,
+      "觀察股 6488 不得產生英文搜尋任務"
+    );
+
+    // 檢查 rssStats 中英文分開計數與略過原因
+    // 中文：5 檔持股 + 1 檔觀察股 + 1 個已確認題材 (先進封裝) = 7 個任務
+    // 英文：4 檔有英文名/搜尋詞的持股送出，1 檔 (2412) 無英文名略過
+    assert.deepEqual(JSON.parse(JSON.stringify(resMorning.rssStats.zh)), {
+      requested: 7,
+      sent: 7,
+      ok: 7,
+      failed: 0,
+      blocked: 0,
+      timeBudget: 0,
+      skipped: 0,
+    });
+    assert.deepEqual(JSON.parse(JSON.stringify(resMorning.rssStats.en)), {
+      requested: 4,
+      sent: 4,
+      ok: 4,
+      failed: 0,
+      blocked: 0,
+      timeBudget: 0,
+      skipped: 1,
+      noNameCount: 1,
+      filteredOut: 0,
+      skippedReasons: ["2412:no_english_name"],
+    });
+
+    // 第二次執行早盤擷取時，2317 應直接命中 CacheService，不再送出 OpenAPI 請求
+    requestedUrls.length = 0;
+    const resMorningCached = ctx.collectRawNews(true, new Date("2026-12-07T06:15:00+08:00"), "早盤");
+    assert.equal(resMorningCached.ok, true);
+    assert.equal(
+      requestedUrls.some((u) => u.includes("t187ap03_L") || u.includes("mopsfin_t187ap03_O")),
+      false,
+      "24 小時快取命中時不得再呼叫 OpenAPI"
+    );
+
+    // 檢查「消息原始」工作表：第 9 欄標題為「語言」、先覆寫再清尾欄寬為 9、公式注入防護、同連結保留先寫入的 zh、舊空白列視為 zh
+    const rawNewsSheetVals = sheetMap["消息原始"].getDataRange().getValues();
+    assert.equal(rawNewsSheetVals[0].length, 9);
+    assert.equal(rawNewsSheetVals[0][8], "語言", "既有工作表應自動補上第 9 欄標題『語言』");
+    const nonEmptyRawRows = rawNewsSheetVals.slice(1).filter((r) => r.some((c) => String(c || "").trim() !== ""));
+    assert.equal(nonEmptyRawRows.length, 4, "過期尾端列應被全長 9 欄清除，保留 4 筆有效列");
+
+    const rowOldZh = nonEmptyRawRows.find((r) => String(r[4]) === "https://news.example.com/old-zh");
+    const rowShared = nonEmptyRawRows.find((r) => String(r[4]) === "https://shared.example.com/same-url");
+    const rowEnFocus = nonEmptyRawRows.find((r) => String(r[4]) === "https://focustaiwan.tw/business/202612060001");
+    const rowEnFormula = nonEmptyRawRows.find((r) => String(r[4]) === "https://www.reuters.com/technology/tsmc-2026-12-06");
+
+    assert.equal(rowOldZh[8], "zh", "既有空白語言列應視為 zh");
+    assert.equal(rowShared[8], "zh", "中英文同一個連結時應保留先寫入的中文筆 (zh)");
+    assert.equal(rowShared[3], "台積電先進封裝擴產進度超前");
+    assert.equal(rowEnFocus[8], "en", "英文新聞語言欄應為 en");
+    assert.equal(rowEnFocus[5], "Focus Taiwan", "來源名稱應取自 <source>");
+    assert.equal(rowEnFocus[6], "第三方", "來源等級應為第三方");
+    assert.equal(rowEnFormula[3], "'=TSMC formula injection test title", "英文標題以 = 開頭時應加單引號防公式注入");
+    assert.equal(rowEnFormula[5], "'+ReutersSource", "英文來源名稱以 + 開頭時應加單引號防公式注入");
+    assert.equal(rowEnFormula[8], "en");
+
+    // 檢查 stage3_context (getStage3AiContext_) 每筆 rawNews 皆帶 lang 欄位
+    const aiCtx = ctx.getStage3AiContext_(3, false, false);
+    assert.equal(aiCtx.ok, true);
+    const ctxEnItem = aiCtx.rawNews.find((r) => r.url === "https://focustaiwan.tw/business/202612060001");
+    const ctxZhItem = aiCtx.rawNews.find((r) => r.url === "https://shared.example.com/same-url");
+    assert.equal(ctxEnItem.lang, "en", "stage3_context 的英文新聞應帶 lang: 'en'");
+    assert.equal(ctxZhItem.lang, "zh", "stage3_context 的中文新聞應帶 lang: 'zh'");
+  }
+
+  // =========================================================================
+  // 4. 時間不足（240 秒期限）時先犧牲排在最後的英文任務
+  // =========================================================================
+  {
+    let fakeNowMs = Date.parse("2026-12-06T06:00:00+08:00");
+    const sentUrls = [];
+    const { ctx } = loadBackend({
+      sheets: {
+        持股: [
+          ["表頭1"],
+          ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+          ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+          ["2317", "鴻海", 200000, 1000, 200, 210, 10000, 0.05],
+          ["2454", "聯發科", 1200000, 1000, 1200, 1300, 100000, 0.08],
+          ["2382", "廣達", 300000, 1000, 300, 310, 10000, 0.03],
+          ["3017", "奇鋐", 600000, 1000, 600, 650, 50000, 0.08],
+        ],
+        題材對照: [
+          ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "英文搜尋詞"],
+          ["'2330", "台積電", "上市", "半導體業", "", "官方", "待確認", "2026/12/01", "TSMC", ""],
+          ["'2317", "鴻海", "上市", "其他電子業", "", "官方", "待確認", "2026/12/01", "HON HAI", ""],
+          ["'2454", "聯發科", "上市", "半導體業", "", "官方", "待確認", "2026/12/01", "MediaTek", ""],
+          ["'2382", "廣達", "上市", "電腦及週邊設備業", "", "官方", "待確認", "2026/12/01", "Quanta Computer", ""],
+          ["'3017", "奇鋐", "上市", "電腦及週邊設備業", "", "官方", "待確認", "2026/12/01", "Asia Vital Components", ""],
+        ],
+      },
+      fetch: (url) => {
+        sentUrls.push(url);
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+      },
+    });
+    ctx.Date.now = () => fakeNowMs;
+    ctx.Utilities.sleep = () => {
+      // 第 1 批（5 個中文任務）送完後 sleep 時推進時間超過 240 秒，讓第 2 批（5 個英文任務）因 time_budget 全部略過
+      fakeNowMs += 245000;
+    };
+
+    const resBudget = ctx.collectRawNews(true, new Date("2026-12-06T06:00:00+08:00"), "早盤");
+    assert.equal(resBudget.rssStats.zh.sent, 5, "5 個中文任務應在第 1 批全部送出");
+    assert.equal(resBudget.rssStats.zh.ok, 5);
+    assert.equal(resBudget.rssStats.en.requested, 5);
+    assert.equal(resBudget.rssStats.en.sent, 0, "時間不足時排在最後的 5 個英文任務應先被犧牲（sent=0）");
+    assert.equal(resBudget.rssStats.en.timeBudget, 5);
+    assert.equal(resBudget.rssStats.en.skipped, 5);
+    assert.equal(sentUrls.some((u) => u.includes("hl=en-US")), false);
+  }
+
+  // =========================================================================
+  // 5. 後端驗證與 s18 縮短流程：英文 origTitle + 24 字中文標題通過；origTitle 不符時整批拒絕
+  // =========================================================================
+  {
+    const { ctx } = loadBackend({
+      sheets: {
+        消息原始: [
+          ["日期", "代號", "題材", "標題", "連結", "來源名稱", "來源等級", "擷取時間", "語言"],
+          [
+            "2026/12/06",
+            "'2330",
+            "",
+            "TSMC expansion won't ease U.S. reliance on Taiwan during Trump term: Scholar",
+            "https://focustaiwan.tw/business/202612060001",
+            "Focus Taiwan",
+            "第三方",
+            "2026/12/06 06:20:00",
+            "en",
+          ],
+        ],
+      },
+    });
+
+    const validCheck = ctx.validateBackendAiIntelItems_("消息摘要", [
+      {
+        cat: "個股",
+        code: "2330",
+        name: "台積電",
+        title: "學者指美廠擴產難減對台依賴",
+        origTitle: "TSMC expansion won't ease U.S. reliance on Taiwan during Trump term: Scholar",
+        summary: "外電報導學者分析指出，即使赴美擴大設廠，美國在先進製程上短期仍高度依賴台灣產能。",
+        value: "",
+        url: "https://focustaiwan.tw/business/202612060001",
+        src: "Focus Taiwan",
+        level: "第三方",
+        tc: "",
+        verify: true,
+      },
+    ]);
+    assert.equal(validCheck.ok, true, "英文 origTitle 與 24 字中文標題應通過後端驗證");
+
+    const mismatchCheck = ctx.validateBackendAiIntelItems_("消息摘要", [
+      {
+        cat: "個股",
+        code: "2330",
+        name: "台積電",
+        title: "學者指美廠擴產難減對台依賴",
+        origTitle: "Modified English Title That Does Not Match Raw News",
+        summary: "摘要內容...",
+        value: "",
+        url: "https://focustaiwan.tw/business/202612060001",
+        src: "Focus Taiwan",
+        level: "第三方",
+        tc: "",
+        verify: true,
+      },
+    ]);
+    assert.equal(mismatchCheck.ok, false, "英文 origTitle 與消息原始不符時必須整批拒絕");
+    assert.ok(mismatchCheck.violations.some((v) => v.includes("orig_title_mismatch")));
+
+    // 驗證 runner 的 s18 縮短流程 + 自動帶入英文 origTitle
+    const scheduleRunner = require("../schedule/run_intel_schedule");
+    const mockContext = {
+      today: "2026/12/06",
+      holdingsCodes: [{ code: "2330", name: "台積電" }],
+      watchlist: [],
+      confirmedThemes: [],
+      rawNews: [
+        {
+          date: "2026/12/06",
+          code: "2330",
+          theme: "",
+          title: "TSMC expansion won't ease U.S. reliance on Taiwan during Trump term: Scholar",
+          url: "https://focustaiwan.tw/business/202612060001",
+          src: "Focus Taiwan",
+          level: "第三方",
+          lang: "en",
+        },
+      ],
+    };
+    const overLenAiOutput = {
+      stockItems: [
+        {
+          cat: "個股",
+          code: "2330",
+          name: "台積電",
+          title: "學者分析指出赴美擴大投資設廠仍難以在川普任內降低美國對台灣先進晶片的依賴程度",
+          summary: "外電報導學者分析指出，即使赴美擴大設廠，美國在先進製程上短期仍高度依賴台灣產能。",
+          value: "",
+          url: "https://focustaiwan.tw/business/202612060001",
+          src: "Focus Taiwan",
+          level: "第三方",
+          verify: true,
+        },
+      ],
+      themeItems: [],
+      themeProposals: [],
+    };
+    const normStep1 = scheduleRunner.normalizeAiTitles(overLenAiOutput, mockContext);
+    assert.equal(normStep1.overLength.length, 1);
+    const resolvedStep2 = await scheduleRunner.resolveOverLengthAiTitles(normStep1, {
+      getRemainingMs: () => 300000,
+      runAgyFn: async () => '```json\n{"titles":[{"i":0,"title":"學者指赴美擴廠難減對台晶片依賴"}]}\n```',
+    });
+    assert.equal(resolvedStep2.stats.shortenedByAi, 1);
+    const finalValidated = scheduleRunner.validateAiSummaryOutput(resolvedStep2.parsed, mockContext);
+    assert.equal(finalValidated.ok, true);
+    assert.equal(finalValidated.stockItems[0].title, "學者指赴美擴廠難減對台晶片依賴");
+    assert.equal(
+      finalValidated.stockItems[0].origTitle,
+      "TSMC expansion won't ease U.S. reliance on Taiwan during Trump term: Scholar",
+      "s18 縮短中文結論標題後，origTitle 仍應自動帶入原樣的英文原標題"
+    );
+  }
+
+  // =========================================================================
+  // 6. 前端 isEnglishNewsTitle_ 純函式與「英文」小標籤渲染（情報頁與持股卡共用、XSS 跳脫）
+  // =========================================================================
+  {
+    const { ctx } = loadBackend({});
+    // 純英文
+    assert.equal(
+      ctx.isEnglishNewsTitle_("TSMC expansion won't ease U.S. reliance on Taiwan: Scholar"),
+      true
+    );
+    // 中英混合（含中日韓字元 -> false）
+    assert.equal(ctx.isEnglishNewsTitle_("TSMC 台積電 announces Q4 revenue"), false);
+    assert.equal(ctx.isEnglishNewsTitle_("TSMC 熊本廠 JASM カメラ"), false);
+    assert.equal(ctx.isEnglishNewsTitle_("TSMC 반도체 웨이퍼"), false);
+    // 含數字與符號，且英文字母占非空白字元 >= 60%（20/32 = 62.5%） -> true
+    assert.equal(ctx.isEnglishNewsTitle_("TSMC Q4 revenue rises +29.2% to $31.4B"), true);
+    // 60% 邊界測試：19/32 = 59.375% < 60% -> false
+    assert.equal(ctx.isEnglishNewsTitle_("TSMC Q4 revenue rose +29.2% to $31.4B!"), false);
+    // 數字與符號過多，英文字母 < 60% -> false
+    assert.equal(ctx.isEnglishNewsTitle_("2026/12/06 +12.34% $100,000,000 AB"), false);
+    // 空字串 / null
+    assert.equal(ctx.isEnglishNewsTitle_(""), false);
+    assert.equal(ctx.isEnglishNewsTitle_("   "), false);
+    assert.equal(ctx.isEnglishNewsTitle_(null), false);
+
+    // 載入前端沙箱渲染情報頁與持股卡展開區，確認 .u6-badge-en 出現在來源等級標籤後，且惡意原題被跳脫
+    const fullHtml = ctx.buildMobileAppHtml(null, true);
+    assert.ok(fullHtml.includes(".u6-badge-en"), "CSS 必須包含深色 .u6-badge-en 樣式");
+    assert.ok(fullHtml.includes("body.theme-paper .u6-badge-en"), "CSS 必須包含淺色 body.theme-paper .u6-badge-en 樣式");
+
+    const scriptMatch = fullHtml.match(/<script>([\s\S]*?)<\/script>/);
+    const elements = {};
+    const getEl = (id) => {
+      if (!elements[id]) {
+        elements[id] = {
+          id,
+          innerHTML: "",
+          style: {},
+          offsetParent: null,
+          getBoundingClientRect: () => ({ top: 0 }),
+          classList: { toggle: () => {} },
+          querySelectorAll: () => [],
+        };
+      }
+      return elements[id];
+    };
+    const sb = {
+      console, Date, Math, JSON, String, Number, Boolean, Array, Object, RegExp, Error,
+      parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
+      setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+      location: { hash: "", pathname: "/realstock.html", search: "" },
+      history: { replaceState: () => {} },
+      window: { innerHeight: 800, scrollTo: () => {}, addEventListener: () => {} },
+      document: {
+        visibilityState: "hidden",
+        body: { classList: { toggle: () => {} } },
+        addEventListener: () => {},
+        getElementById: getEl,
+        querySelector: () => ({ innerText: "", textContent: "", style: {}, querySelectorAll: () => [] }),
+        querySelectorAll: () => [],
+      },
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    };
+    const vm = require("node:vm");
+    sb.window.document = sb.document;
+    vm.createContext(sb);
+    vm.runInContext(scriptMatch[1], sb);
+
+    const uiData = {
+      today: "2026/12/06",
+      pocket: "1",
+      diagnosis: { dataDate: "2026/12/06" },
+      stocks: [
+        { code: "2330", name: "台積電", shares: "1,000", avgPrice: "1,000", cost: "1,000,000", costNum: 1000000, price: "1,050", rateText: "+1.94%", pnlFormatted: "+50,000", pnlRate: "+5.00%", weightNum: 100, weightText: "100.0%" },
+      ],
+      watchlist: [],
+      themes: { items: [], confirmedThemes: [], codeThemes: {}, themeStocks: {} },
+      intel: {
+        date: "2026/12/06",
+        writtenAt: "2026/12/06 07:35",
+        parts: { 消息摘要: { date: "2026/12/06", sessions: ["早盤"] } },
+        items: [
+          {
+            cat: "個股", code: "2330", name: "台積電", date: "2026/12/06",
+            title: "學者指赴美擴廠難減對台晶片依賴",
+            origTitle: "TSMC expansion won't ease U.S. reliance <img src=x onerror=alert(1)>",
+            summary: "外電報導學者分析指出，美國短期仍高度依賴台灣先進製程。",
+            value: "",
+            url: "https://focustaiwan.tw/business/202612060001",
+            src: "Focus Taiwan",
+            level: "第三方",
+            verify: true,
+          },
+          {
+            cat: "個股", code: "2330", name: "台積電", date: "2026/12/06",
+            title: "先進封裝產能持續擴充",
+            origTitle: "台積電竹南與嘉義廠擴產",
+            summary: "中文新聞不應出現英文小標籤。",
+            value: "重訊",
+            url: "https://mops.twse.com.tw/mops/web/t05st01",
+            src: "公開觀測站",
+            level: "官方",
+            verify: false,
+          },
+        ],
+      },
+    };
+    sb.currentData = uiData;
+    sb.renderIntel(uiData);
+    sb.toggleIntelCode("2330");
+
+    const intelPageHtml = getEl("intel-list").innerHTML;
+    const holdPageHtml = getEl("stock-list").innerHTML;
+
+    for (const [label, html] of [["情報頁", intelPageHtml], ["持股卡展開區", holdPageHtml]]) {
+      assert.ok(
+        html.includes('<span class="u6-badge-verify">需查證</span><span class="u6-badge-en">英文</span><span class="u6-news-title">學者指赴美擴廠難減對台晶片依賴</span>'),
+        `${label}應在來源等級標籤後緊接顯示 <span class="u6-badge-en">英文</span>`
+      );
+      assert.ok(
+        !html.includes('<span class="u6-badge-off">官方</span><span class="u6-badge-en">英文</span>'),
+        `${label}的中文新聞不得顯示英文小標籤`
+      );
+      assert.ok(
+        html.includes("原題：TSMC expansion won&#39;t ease U.S. reliance &lt;img src=x onerror=alert(1)&gt;"),
+        `${label}的英文原標題惡意標籤必須被完整跳脫`
+      );
+    }
+  }
+});
+
+test("s30b 修正驗證：英文任務失敗隔離（rssEn 不影響 rss / overallStatus / blockedOrFailed / 早盤 runner）、英文標題比對過濾（isEnglishNewsTitleMatch_ + s30 實測樣本）、歧義英文名提示（isAmbiguousEnglishName_）", async () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const s30Fixture = JSON.parse(
+    fs.readFileSync(path.join(__dirname, "fixtures", "s30_company_basic_fixtures.json"), "utf8")
+  );
+  const scheduleRunner = require("../schedule/run_intel_schedule");
+
+  const makeTwoHoldingSheets = () => ({
+    持股: [
+      ["表頭1"],
+      ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+      ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+      ["2454", "聯發科", 1200000, 1000, 1200, 1300, 100000, 0.08],
+    ],
+    題材對照: [
+      ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "英文搜尋詞"],
+      ["'2330", "台積電", "上市", "半導體業", "", "官方", "待確認", "2026/12/01", "TSMC", ""],
+      ["'2454", "聯發科", "上市", "半導體業", "", "官方", "待確認", "2026/12/01", "MediaTek", ""],
+    ],
+  });
+
+  // =========================================================================
+  // 1. 英文任務失敗不得讓整次擷取變成「部分來源」或發【通知】（涵蓋 4 種情境 + runner 驗證）
+  // =========================================================================
+  {
+    // (1a) 只有英文任務被擋（429）：
+    //      整體 ok、sourceStatus.rss === "ok"、sourceStatus.rssEn === "blocked"、blockedOrFailed 為空、runner 不標部分來源、不發通知
+    const { ctx: ctxEnBlocked, sheetMap: smEnBlocked } = loadBackend({
+      sheets: makeTwoHoldingSheets(),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        if (url.includes("hl=en-US")) {
+          return { getResponseCode: () => 429, getContentText: () => "Too Many Requests" };
+        }
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>
+            <item>
+              <title>台積電早盤中文新聞 - 經濟日報</title>
+              <link>https://news.example.com/zh-2330</link>
+              <pubDate>Sun, 06 Dec 2026 06:00:00 GMT</pubDate>
+              <source>經濟日報</source>
+            </item>
+          </channel></rss>`,
+        };
+      },
+    });
+    const resEnBlocked = ctxEnBlocked.collectRawNews(true, new Date("2026-12-06T06:15:00+08:00"), "早盤");
+    assert.equal(resEnBlocked.ok, true);
+    assert.equal(resEnBlocked.ingestStatus.status, "ok", "只有英文任務被擋時，overallStatus 必須為 ok");
+    assert.equal(resEnBlocked.ingestStatus.sources.rss, "ok", "只有英文任務被擋時，sourceStatus.rss 必須為 ok");
+    assert.equal(resEnBlocked.ingestStatus.sources.rssEn, "blocked", "只有英文任務被擋時，sourceStatus.rssEn 應為 blocked");
+    assert.deepEqual(Array.from(resEnBlocked.blockedOrFailed), [], "只有英文任務被擋時，blockedOrFailed 必須為空");
+    assert.equal(resEnBlocked.noticeText, "", "只有英文任務被擋時，不得產生【通知】文字");
+    assert.equal(smEnBlocked["每日情報"], undefined, "只有英文任務被擋時，不得寫入【通知】");
+    assert.equal(resEnBlocked.rssStats.zh.ok, 2);
+    assert.equal(resEnBlocked.rssStats.en.blocked, 2);
+    assert.equal(resEnBlocked.rssStats.ok, 2, "頂層 rssStats.ok 維持只計中文任務");
+    assert.equal(resEnBlocked.rssStats.blocked, 0, "頂層 rssStats.blocked 不計入英文任務");
+
+    // 確認早盤 AI 摘要 runner 讀取該 ingestStatus 時視為 complete（不標「（部分來源）」）
+    const waitResEnBlocked = await scheduleRunner.waitForIngestCompletion(
+      async ({ statusOnly }) => {
+        const c = ctxEnBlocked.getStage3AiContext_(3, false, statusOnly);
+        c.today = "2026/12/06";
+        c.isTradingDay = true;
+        return c;
+      },
+      "morning",
+      {
+        maxPolls: 1,
+        intervalMs: 1,
+        sleepFn: async () => {},
+      }
+    );
+    assert.equal(waitResEnBlocked.ingestState, "complete", "只有英文任務被擋時，早盤 runner 必須判定 ingestState 為 complete（不標部分來源）");
+
+    // (1b) 只有英文任務因 time_budget 略過：
+    //      整體 ok、sourceStatus.rss === "ok"、sourceStatus.rssEn === "failed"、blockedOrFailed 為空、不發通知
+    let fakeNowMs = Date.parse("2026-12-06T06:00:00+08:00");
+    const fiveHoldingsSheets = {
+      持股: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+        ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+        ["2317", "鴻海", 200000, 1000, 200, 210, 10000, 0.05],
+        ["2454", "聯發科", 1200000, 1000, 1200, 1300, 100000, 0.08],
+        ["2382", "廣達", 300000, 1000, 300, 310, 10000, 0.03],
+        ["3017", "奇鋐", 600000, 1000, 600, 650, 50000, 0.08],
+      ],
+      題材對照: [
+        ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "英文搜尋詞"],
+        ["'2330", "台積電", "上市", "半導體業", "", "官方", "待確認", "2026/12/01", "TSMC", ""],
+        ["'2317", "鴻海", "上市", "其他電子業", "", "官方", "待確認", "2026/12/01", "HON HAI", ""],
+        ["'2454", "聯發科", "上市", "半導體業", "", "官方", "待確認", "2026/12/01", "MediaTek", ""],
+        ["'2382", "廣達", "上市", "電腦及週邊設備業", "", "官方", "待確認", "2026/12/01", "Quanta Computer", ""],
+        ["'3017", "奇鋐", "上市", "電腦及週邊設備業", "", "官方", "待確認", "2026/12/01", "Asia Vital Components", ""],
+      ],
+    };
+    const { ctx: ctxEnBudget, sheetMap: smEnBudget } = loadBackend({
+      sheets: fiveHoldingsSheets,
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+      },
+    });
+    ctxEnBudget.Date.now = () => fakeNowMs;
+    ctxEnBudget.Utilities.sleep = () => {
+      // 第 1 批（5 個中文任務）完成後跨過 240 秒期限，使第 2 批（5 個英文任務）全部因 time_budget 略過
+      fakeNowMs += 245000;
+    };
+    const resEnBudget = ctxEnBudget.collectRawNews(true, new Date("2026-12-06T06:00:00+08:00"), "早盤");
+    assert.equal(resEnBudget.ok, true);
+    assert.equal(resEnBudget.ingestStatus.status, "ok", "只有英文任務因 time_budget 略過時，overallStatus 必須為 ok");
+    assert.equal(resEnBudget.ingestStatus.sources.rss, "ok", "只有英文任務因 time_budget 略過時，sourceStatus.rss 必須為 ok");
+    assert.equal(resEnBudget.ingestStatus.sources.rssEn, "skipped", "英文任務全部因 time_budget 略過時，sourceStatus.rssEn 應為 skipped");
+    assert.deepEqual(Array.from(resEnBudget.blockedOrFailed), [], "只有英文任務因 time_budget 略過時，blockedOrFailed 必須為空");
+    assert.equal(resEnBudget.noticeText, "", "只有英文任務因 time_budget 略過時，不得產生【通知】文字");
+    assert.equal(smEnBudget["每日情報"], undefined, "只有英文任務因 time_budget 略過時，不得寫入【通知】");
+    assert.equal(resEnBudget.rssStats.en.timeBudget, 5);
+    assert.equal(resEnBudget.rssStats.timeBudget, 0, "頂層 rssStats.timeBudget 不計入英文任務");
+
+    // (1c) 中文任務被擋：維持原本的 partial / blocked 與【通知】
+    const { ctx: ctxZhBlocked, sheetMap: smZhBlocked } = loadBackend({
+      sheets: makeTwoHoldingSheets(),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        if (url.includes("hl=zh-TW")) {
+          return { getResponseCode: () => 429, getContentText: () => "Too Many Requests" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+      },
+    });
+    const resZhBlocked = ctxZhBlocked.collectRawNews(true, new Date("2026-12-06T06:15:00+08:00"), "早盤");
+    assert.equal(resZhBlocked.ingestStatus.status, "partial", "中文任務被擋時，overallStatus 維持 partial");
+    assert.equal(resZhBlocked.ingestStatus.sources.rss, "blocked", "中文任務被擋時，sourceStatus.rss 維持 blocked");
+    assert.ok(resZhBlocked.blockedOrFailed.length > 0, "中文任務被擋時，blockedOrFailed 應記錄中文被擋項目");
+    assert.ok(resZhBlocked.noticeText.includes("error_code=ingest_incomplete"), "中文任務被擋時，應產生【通知】摘要文字");
+    assert.ok(smZhBlocked["每日情報"].getLastRow() >= 2, "中文任務被擋時，應寫入每日情報【通知】");
+
+    // (1d) 中文與英文同時被擋：由中文任務決定 partial / blocked，且 blockedOrFailed 只列中文項目
+    const { ctx: ctxBothBlocked } = loadBackend({
+      sheets: makeTwoHoldingSheets(),
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        // 2330 中文成功，2454 中文與所有英文回 429
+        const decUrl = decodeURIComponent(url);
+        if (url.includes("hl=zh-TW") && decUrl.includes("2330")) {
+          return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+        }
+        return { getResponseCode: () => 429, getContentText: () => "Too Many Requests" };
+      },
+    });
+    const resBothBlocked = ctxBothBlocked.collectRawNews(true, new Date("2026-12-06T06:15:00+08:00"), "早盤");
+    assert.equal(resBothBlocked.ingestStatus.status, "partial", "中英文同時被擋時，由中文任務決定 overallStatus 為 partial");
+    assert.equal(resBothBlocked.ingestStatus.sources.rss, "blocked", "中文任務被擋 -> sourceStatus.rss 為 blocked");
+    assert.equal(resBothBlocked.ingestStatus.sources.rssEn, "blocked", "英文全部被擋 -> sourceStatus.rssEn 為 blocked");
+    const bfBoth = Array.from(resBothBlocked.blockedOrFailed);
+    assert.equal(bfBoth.length, 1, "blockedOrFailed 只應包含中文被擋的 2454，不含英文任務");
+    assert.ok(bfBoth[0].includes("2454") && !bfBoth[0].includes(":en"), "blockedOrFailed 只列中文任務");
+  }
+
+  // =========================================================================
+  // 2. 英文標題比對過濾（isEnglishNewsTitleMatch_ 純函式 + s30 實測樣本 + 邊界案例 + 無雙引號搜尋詞不套用）
+  // =========================================================================
+  {
+    const { ctx } = loadBackend({});
+    const samples = s30Fixture.probeCandidateBSamples;
+
+    // (2a) 對照 s30 實測的 4 檔樣本（TSMC、MediaTek、HON HAI、DELTA）
+    const tsmcKept = samples["2330"].items.filter((it) =>
+      ctx.isEnglishNewsTitleMatch_(it.title, [samples["2330"].englishName], "2330")
+    );
+    assert.equal(tsmcKept.length, 8, "TSMC 10 筆實測樣本應保留 8 筆、過濾掉 2 筆無關新聞");
+    assert.equal(
+      tsmcKept.some((it) => it.title.includes("SK hynix upgrades Japan operations")),
+      false,
+      "TSMC 的 SK hynix upgrades Japan operations... 應被過濾掉"
+    );
+    assert.equal(
+      tsmcKept.some((it) => it.title.includes("Researcher says US will remain reliant")),
+      false,
+      "標題不含 TSMC 或 2330 的 Researcher says... 應被過濾掉"
+    );
+
+    const mtkKept = samples["2454"].items.filter((it) =>
+      ctx.isEnglishNewsTitleMatch_(it.title, [samples["2454"].englishName], "2454")
+    );
+    assert.equal(mtkKept.length, 1, "MediaTek 6 筆實測樣本應只保留 1 筆相關新聞，過濾掉 5 筆無關台灣新聞");
+    assert.ok(mtkKept[0].title.includes("MediaTek Inc. (2454.TW)"));
+    assert.equal(
+      mtkKept.some((it) => it.title.includes("Bike movement") || it.title.includes("欣興 News")),
+      false,
+      "MediaTek 的 Bike movement... 與 欣興 News... 應被過濾掉"
+    );
+
+    const honHaiKept = samples["2317"].items.filter((it) =>
+      ctx.isEnglishNewsTitleMatch_(it.title, [samples["2317"].englishName], "2317")
+    );
+    assert.equal(honHaiKept.length, 1, "HON HAI 4 筆實測樣本應保留 1 筆（Hon Hai Precision Industry...）");
+    assert.ok(honHaiKept[0].title.includes("Hon Hai Precision Industry Co., Ltd."));
+
+    const deltaKept = samples["2308"].items.filter((it) =>
+      ctx.isEnglishNewsTitleMatch_(it.title, [samples["2308"].englishName], "2308")
+    );
+    assert.equal(deltaKept.length, 0, "DELTA 6 筆實測樣本（Nvidia reviews compliance... 等）應全部被過濾掉");
+
+    // (2b) 邊界案例測試：
+    // - <= 3 個大寫字母縮寫（如 WIN、AVC、GWC）採大小寫敏感單字邊界比對
+    assert.equal(ctx.isEnglishNewsTitleMatch_("Taiwan team wins gold medal in tournament", ["WIN"], "3105"), false, "WIN 不應命中 wins");
+    assert.equal(ctx.isEnglishNewsTitleMatch_("Win for global chipmakers as demand rebounds", ["WIN"], "3105"), false, "WIN 不應命中首字大寫 Win");
+    assert.equal(ctx.isEnglishNewsTitleMatch_("WIN Semiconductors reports strong Q3 revenue", ["WIN"], "3105"), true, "WIN 應命中全大寫 WIN Semiconductors");
+    assert.equal(ctx.isEnglishNewsTitleMatch_("AVC expands liquid cooling capacity in Vietnam", ["AVC"], "3017"), true, "AVC 應命中全大寫 AVC");
+    assert.equal(ctx.isEnglishNewsTitleMatch_("avc codec update released", ["AVC"], "3017"), false, "AVC 不應命中全小寫 avc");
+
+    // - 一般英文名稱（> 3 字元或非純大寫縮寫）採不分大小寫單字邊界比對
+    assert.equal(ctx.isEnglishNewsTitleMatch_("TSMCX index fund rises 2%", ["TSMC"], "2330"), false, "TSMC 不應命中 TSMCX");
+    assert.equal(ctx.isEnglishNewsTitleMatch_("TSMC's Arizona fab hits milestone", ["TSMC"], "2330"), true, "TSMC 應命中 TSMC's");
+    assert.equal(ctx.isEnglishNewsTitleMatch_("New MediaTek-based Chromebook launches", ["MediaTek"], "2454"), true, "MediaTek 應命中 MediaTek-based");
+
+    // - 股票代號單字邊界比對（2330、2330.TW、2330.TWO）
+    assert.equal(ctx.isEnglishNewsTitleMatch_("Foreign investors buy 2330.TW shares", ["TSMC"], "2330"), true, "標題含 2330.TW 應命中");
+    assert.equal(ctx.isEnglishNewsTitleMatch_("GlobalWafers (6488.TWO) signs wafer supply deal", ["GWC"], "6488"), true, "標題含 6488.TWO 應命中");
+    assert.equal(ctx.isEnglishNewsTitleMatch_("Taiwan Semiconductor (2330) expands CoWoS", ["TSMC"], "2330"), true, "標題含 (2330) 應命中");
+    assert.equal(ctx.isEnglishNewsTitleMatch_("Index closes at 22330.50 points today", ["TSMC"], "2330"), false, "22330.50 不應誤命中代號 2330");
+    assert.equal(ctx.isEnglishNewsTitleMatch_("Gold price reaches 2330.50 per ounce", ["TSMC"], "2330"), false, "小數價格 2330.50 不應誤命中代號 2330");
+
+    // (2c) 端到端驗證 collectRawNews 的 rssStats.en.filteredOut 與「無雙引號搜尋詞不套用標題過濾」
+    const buildRssXmlFromItems = (items, code) =>
+      `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>` +
+      items
+        .map(
+          (it, idx) => `<item>
+            <title>${it.title} - ${it.source || it.src}</title>
+            <link>https://news.example.com/${code}/${idx}</link>
+            <pubDate>Sun, 06 Dec 2026 05:00:00 GMT</pubDate>
+            <source>${it.source || it.src}</source>
+          </item>`
+        )
+        .join("") +
+      `</channel></rss>`;
+
+    const { ctx: ctxFilterE2E, sheetMap: smFilterE2E } = loadBackend({
+      sheets: {
+        持股: [
+          ["表頭1"],
+          ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+          ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+          ["2454", "聯發科", 1200000, 1000, 1200, 1300, 100000, 0.08],
+          ["2317", "鴻海", 200000, 1000, 200, 210, 10000, 0.05],
+          ["2308", "台達電", 400000, 1000, 400, 420, 20000, 0.05],
+          ["3017", "奇鋐", 600000, 1000, 600, 650, 50000, 0.08],
+        ],
+        題材對照: [
+          ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "英文搜尋詞"],
+          ["'2330", "台積電", "上市", "半導體業", "", "官方", "待確認", "2026/12/01", "TSMC", ""],
+          ["'2454", "聯發科", "上市", "半導體業", "", "官方", "待確認", "2026/12/01", "MediaTek", ""],
+          ["'2317", "鴻海", "上市", "其他電子業", "", "官方", "待確認", "2026/12/01", "HON HAI", ""],
+          ["'2308", "台達電", "上市", "電子零組件業", "", "官方", "待確認", "2026/12/01", "DELTA", ""],
+          // 3017 使用者自訂英文搜尋詞不含雙引號 -> 不套用標題過濾
+          ["'3017", "奇鋐", "上市", "電腦及週邊設備業", "", "官方", "待確認", "2026/12/01", "Asia Vital Components", "liquid cooling server rack"],
+        ],
+      },
+      fetch: (url) => {
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        if (!url.includes("hl=en-US")) {
+          return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+        }
+        const decQ = decodeURIComponent(url.match(/[?&]q=([^&]+)/)[1]);
+        if (decQ.includes("2330.TW")) {
+          return { getResponseCode: () => 200, getContentText: () => buildRssXmlFromItems(samples["2330"].items, "2330") };
+        }
+        if (decQ.includes("2454.TW")) {
+          return { getResponseCode: () => 200, getContentText: () => buildRssXmlFromItems(samples["2454"].items, "2454") };
+        }
+        if (decQ.includes("2317.TW")) {
+          return { getResponseCode: () => 200, getContentText: () => buildRssXmlFromItems(samples["2317"].items, "2317") };
+        }
+        if (decQ.includes("2308.TW")) {
+          return { getResponseCode: () => 200, getContentText: () => buildRssXmlFromItems(samples["2308"].items, "2308") };
+        }
+        if (decQ.includes("liquid cooling server rack")) {
+          return {
+            getResponseCode: () => 200,
+            getContentText: () =>
+              buildRssXmlFromItems(
+                [{ title: "Next-gen AI server rack thermal design trends", src: "TechNews" }],
+                "3017"
+              ),
+          };
+        }
+        return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+      },
+    });
+
+    const resFilterE2E = ctxFilterE2E.collectRawNews(true, new Date("2026-12-06T06:15:00+08:00"), "早盤");
+    assert.equal(resFilterE2E.ok, true);
+    // 過濾掉筆數：TSMC(2) + MediaTek(5) + HON HAI(3) + DELTA(6) + 3017無雙引號(0) = 16 筆
+    assert.equal(resFilterE2E.rssStats.en.filteredOut, 16, "rssStats.en.filteredOut 應精確記錄被標題比對過濾掉的 16 筆");
+    // 保留筆數（每檔最多取 4 筆）：TSMC(8->取4) + MediaTek(1) + HON HAI(1) + DELTA(0) + 3017無雙引號(1) = 7 筆
+    const savedEnRows = smFilterE2E["消息原始"].getDataRange().getValues().slice(1);
+    assert.equal(savedEnRows.length, 7, "消息原始應寫入通過過濾且每檔上限 4 筆的 6 筆 + 無雙引號搜尋詞保留的 1 筆 = 7 筆");
+    assert.ok(
+      savedEnRows.some((r) => String(r[1]).replace(/^'/, "") === "3017"),
+      "使用者英文搜尋詞不含雙引號時，不套用標題過濾，應保留搜尋結果"
+    );
+    assert.equal(
+      savedEnRows.some((r) => String(r[1]).replace(/^'/, "") === "2308"),
+      false,
+      "DELTA 無關新聞應全部被過濾掉，不寫入消息原始"
+    );
+  }
+
+  // =========================================================================
+  // 3. 容易撞名的英文名稱提示（isAmbiguousEnglishName_ + syncOfficialIndustryToThemeSheet 回傳與日誌）
+  // =========================================================================
+  {
+    const { ctx, logs } = loadBackend({
+      sheets: {
+        持股: [
+          ["表頭1"],
+          ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+          ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+          ["2308", "台達電", 400000, 1000, 400, 420, 20000, 0.05],
+          ["3105", "穩懋", 300000, 1000, 300, 310, 10000, 0.03],
+          ["3017", "奇鋐", 600000, 1000, 600, 650, 50000, 0.08],
+        ],
+        觀察清單: [
+          ["代號", "名稱", "加入日", "加入理由", "所屬題材", "預計進場價", "備註", "啟用"],
+          ["6488", "環球晶", "2026/12/01", "矽晶圓", "半導體", 500, "", "Y"],
+        ],
+        題材對照: [
+          ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "英文搜尋詞"],
+        ],
+      },
+      fetch: (url) => {
+        if (url.includes("t187ap03_L")) {
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify(s30Fixture.twseCompanyBasic),
+          };
+        }
+        if (url.includes("mopsfin_t187ap03_O")) {
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify(s30Fixture.tpexCompanyBasic),
+          };
+        }
+        throw new Error("unexpected url: " + url);
+      },
+    });
+
+    // 純函式驗證
+    assert.equal(ctx.isAmbiguousEnglishName_("AVC"), true, "<= 3 字元縮寫 AVC 應判定為容易撞名");
+    assert.equal(ctx.isAmbiguousEnglishName_("GWC"), true, "<= 3 字元縮寫 GWC 應判定為容易撞名");
+    assert.equal(ctx.isAmbiguousEnglishName_("WIN"), true, "<= 3 字元且日常單字 WIN 應判定為容易撞名");
+    assert.equal(ctx.isAmbiguousEnglishName_("DELTA"), true, "日常單字 DELTA 應判定為容易撞名");
+    assert.equal(ctx.isAmbiguousEnglishName_("ACE"), true, "ACE 應判定為容易撞名");
+    assert.equal(ctx.isAmbiguousEnglishName_("TSMC"), false, "4 字元專有縮寫 TSMC 不應判定為撞名");
+    assert.equal(ctx.isAmbiguousEnglishName_("MediaTek"), false, "MediaTek 不應判定為撞名");
+    assert.equal(ctx.isAmbiguousEnglishName_("LITE-ON"), false, "含連字號的專有名稱 LITE-ON 不應判定為撞名");
+    assert.equal(ctx.isAmbiguousEnglishName_(""), false, "空字串回傳 false");
+
+    // 執行 syncOfficialIndustryToThemeSheet：
+    // 持股中 2308 (DELTA) 與 3105 (WIN) 英文搜尋詞為空且名稱容易撞名 -> 列入 ambiguousEnglishNames 與日誌
+    // 3017 (Asia Vital Components) 不撞名、觀察股 6488 (GWC) 非持股 -> 不列入
+    const syncRes = ctx.syncOfficialIndustryToThemeSheet();
+    assert.equal(syncRes.ok, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(syncRes.ambiguousEnglishNames)), [
+      { code: "2308", name: "台達電", englishName: "DELTA" },
+      { code: "3105", name: "穩懋", englishName: "WIN" },
+    ]);
+    assert.ok(
+      logs.some((l) => l.includes("建議填寫英文搜尋詞") && l.includes("2308 台達電(DELTA)") && l.includes("3105 穩懋(WIN)")),
+      "Logger.log 應列出容易撞名的持股並提示可填英文搜尋詞"
+    );
+  }
+});
+
+test("s30c 修正驗證：題材對照 J 欄永不寫入/不清空/不改格式且列序穩定（兩呼叫端完整驗證）、英文補查與英文任務移至中文擷取與重試後（90 秒守門與慢回應隔離）、6 小時快取與彙總快取只保留當次對象", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const s30Fixture = JSON.parse(
+    fs.readFileSync(path.join(__dirname, "fixtures", "s30_company_basic_fixtures.json"), "utf8")
+  );
+
+  // =========================================================================
+  // 1. 阻擋項 1：「題材對照」的「英文搜尋詞」（J 欄）程式永遠不碰（覆蓋 syncOfficialIndustryToThemeSheet 與 suggestConceptThemes）
+  // =========================================================================
+  for (const callerMode of ["syncOfficialIndustryToThemeSheet", "suggestConceptThemes"]) {
+    const initialThemeRows = [
+      ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "英文搜尋詞"],
+      // 列 2：已不在持股/觀察清單中的舊代號 1101，仍須留在第 2 列，不得刪除或移動
+      ["'1101", "台泥", "上市", "水泥工業", "綠能", "使用者", "已確認", "2026/11/20", "TCC", '"Taiwan Cement"'],
+      // 列 3：空白代號列，仍須留在第 3 列，確保下方列的 J 欄不位移
+      ["", "", "", "", "", "", "", "", "", "KeepRow3Note"],
+      // 列 4：持股 2330，J 欄為公式 =CONCAT("\"", I4, "\" chip")
+      ["'2330", "台積電", "上市", "半導體業", "CoWoS", "使用者", "已確認", "2026/12/01", "TSMC", '=CONCAT("\\"", I4, "\\" chip")'],
+      // 列 5：持股 3017，測試讀取 A:I 之後、寫入 A:I 之前，使用者即時修改了第 5 列 J 欄
+      ["'3017", "奇鋐", "上市", "", "AI散熱", "AI 建議", "待確認", "2026/12/01", "", '"AVC" old query'],
+    ];
+    const jFormulas = {
+      4: '=CONCAT("\\"", I4, "\\" chip")',
+    };
+
+    const { ctx, sheetMap } = loadBackend({
+      sheets: {
+        持股: [
+          ["表頭1"],
+          ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+          ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+          ["3017", "奇鋐", 600000, 1000, 600, 650, 50000, 0.08],
+          // 新增代號 2454（原本不在題材對照表內，應接在最後面第 6 列）
+          ["2454", "聯發科", 1200000, 1000, 1200, 1300, 100000, 0.08],
+        ],
+        觀察清單: [
+          ["代號", "名稱", "加入日", "加入理由", "所屬題材", "預計進場價", "備註", "啟用"],
+          // 新增觀察股 6488（應接在最後面第 7 列）
+          ["6488", "環球晶", "2026/12/01", "矽晶圓", "半導體", 500, "", "Y"],
+        ],
+        題材對照: JSON.parse(JSON.stringify(initialThemeRows)),
+      },
+      fetch: (url) => {
+        if (url.includes("t187ap03_L")) {
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(s30Fixture.twseCompanyBasic) };
+        }
+        if (url.includes("mopsfin_t187ap03_O")) {
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(s30Fixture.tpexCompanyBasic) };
+        }
+        throw new Error("unexpected url: " + url);
+      },
+    });
+
+    const themeSh = sheetMap["題材對照"];
+    const origGetRange = themeSh.getRange.bind(themeSh);
+    const rangeOps = [];
+    let simulateWriteFailure = false;
+    let simulateConcurrentUserEditOnRead = true;
+
+    themeSh.getRange = function (row, col, numRows = 1, numCols = 1) {
+      if (typeof row === "string") {
+        const spec = row.trim();
+        return {
+          getValue: () => "",
+          setValue: () => this,
+          setNumberFormat: (fmt) => {
+            rangeOps.push({ op: "setNumberFormat", a1: spec, fmt });
+            return this;
+          },
+          clearContent: () => {
+            rangeOps.push({ op: "clearContent", a1: spec });
+            return this;
+          },
+          getSheet: () => this,
+        };
+      }
+      const baseRange = origGetRange(row, col, numRows, numCols);
+      return Object.assign({}, baseRange, {
+        getValues: () => {
+          rangeOps.push({ op: "getValues", row, col, numRows, numCols });
+          const vals = baseRange.getValues();
+          // 模擬：程式讀取既有 A:I 之後、寫入之前，使用者在試算表上把第 5 列 (3017) 的 J 欄改為新搜尋詞
+          if (simulateConcurrentUserEditOnRead && row === 1 && col === 1 && numCols === 9) {
+            themeSh._data[4][9] = '"Asia Vital Components" OR "AVC" user-live-edit';
+            jFormulas[5] = '=HYPERLINK("https://example.com","AVC")';
+          }
+          return vals;
+        },
+        setValues: (vals) => {
+          const maxColWritten = col + (vals[0] ? vals[0].length : 0) - 1;
+          rangeOps.push({ op: "setValues", row, col, numRows, numCols, maxColWritten });
+          if (simulateWriteFailure && row >= 2) {
+            throw new Error("simulated_sheet_write_failure");
+          }
+          return baseRange.setValues(vals);
+        },
+        clearContent: () => {
+          rangeOps.push({ op: "clearContent", row, col, numRows, numCols });
+          return baseRange.clearContent();
+        },
+        setNumberFormat: (fmt) => {
+          rangeOps.push({ op: "setNumberFormat", row, col, numRows, numCols, fmt });
+          return baseRange.setNumberFormat(fmt);
+        },
+      });
+    };
+
+    // (1a) 測試寫入失敗時：未先呼叫 clearContent，J 欄與既有資料列完全不變
+    simulateWriteFailure = true;
+    simulateConcurrentUserEditOnRead = false;
+    assert.throws(
+      () => {
+        if (callerMode === "syncOfficialIndustryToThemeSheet") {
+          ctx.syncOfficialIndustryToThemeSheet([{ code: "3017", themes: ["水冷散熱"] }]);
+        } else {
+          ctx.suggestConceptThemes([{ code: "3017", themes: ["水冷散熱"] }]);
+        }
+      },
+      /simulated_sheet_write_failure/,
+      `${callerMode}：寫入拋錯時應中止`
+    );
+    assert.equal(
+      rangeOps.some((op) => op.op === "clearContent"),
+      false,
+      `${callerMode}：寫入前不得呼叫 clearContent`
+    );
+    assert.equal(themeSh._data[1][9], '"Taiwan Cement"', `${callerMode}：寫入失敗時第 2 列 J 欄保持不變`);
+    assert.equal(themeSh._data[2][9], "KeepRow3Note", `${callerMode}：寫入失敗時第 3 列 J 欄保持不變`);
+    assert.equal(themeSh._data[3][9], '=CONCAT("\\"", I4, "\\" chip")', `${callerMode}：寫入失敗時第 4 列 J 欄公式保持不變`);
+    assert.equal(themeSh._data[4][9], '"AVC" old query', `${callerMode}：寫入失敗時第 5 列 J 欄保持不變`);
+
+    // (1b) 測試正常寫入 + 讀取與寫入之間使用者修改 J 欄 + 新代號接在最後
+    rangeOps.length = 0;
+    simulateWriteFailure = false;
+    simulateConcurrentUserEditOnRead = true;
+    const res =
+      callerMode === "syncOfficialIndustryToThemeSheet"
+        ? ctx.syncOfficialIndustryToThemeSheet([
+            { code: "2330", themes: ["矽光子"] }, // 已確認，不被 AI 覆蓋
+            { code: "3017", themes: ["水冷散熱"] }, // 待確認，合併 AI 建議
+            { code: "2454", themes: ["邊緣AI"] }, // 新代號，接在最後
+          ])
+        : ctx.suggestConceptThemes([
+            { code: "2330", themes: ["矽光子"] },
+            { code: "3017", themes: ["水冷散熱"] },
+            { code: "2454", themes: ["邊緣AI"] },
+          ]);
+    assert.equal(res.ok, true);
+
+    // 檢查所有寫入與格式化操作：完全不碰第 10 欄（J 欄）
+    assert.equal(
+      rangeOps.some((op) => op.op === "clearContent"),
+      false,
+      `${callerMode}：全程不得呼叫 clearContent`
+    );
+    const fmtOps = rangeOps.filter((op) => op.op === "setNumberFormat");
+    assert.ok(fmtOps.length > 0 && fmtOps.every((op) => op.a1 === "A:I"), `${callerMode}：setNumberFormat 只能針對 A:I，不得碰 J 欄`);
+    const dataWriteOps = rangeOps.filter((op) => op.op === "setValues" && op.row >= 2);
+    assert.equal(dataWriteOps.length, 1, `${callerMode}：資料區只做一次 A:I setValues`);
+    assert.equal(dataWriteOps[0].col, 1);
+    assert.equal(dataWriteOps[0].numCols, 9, `${callerMode}：寫回欄數必須嚴格為 9 (A:I)`);
+    assert.equal(dataWriteOps[0].maxColWritten, 9, `${callerMode}：最大寫入欄索引必須為 9 (I 欄)，J 欄零寫入`);
+    // 確認寫入流程讀取既有表時只讀 9 欄 (A:I)
+    const setValuesIdx = rangeOps.findIndex((op) => op.op === "setValues" && op.row >= 2);
+    const preWriteDataReads = rangeOps
+      .slice(0, setValuesIdx)
+      .filter((op) => op.op === "getValues" && op.numRows > 1);
+    assert.equal(preWriteDataReads.length, 1);
+    assert.equal(
+      preWriteDataReads[0].numCols,
+      9,
+      `${callerMode}：合併前讀取既有表只讀 A:I (9 欄)`
+    );
+
+    // 檢查列與代號對應穩定（既有列 2~5 位置完全不變，新代號 2454、6488 接在第 6、7 列，J 欄無錯位且保留公式與即時修改）
+    assert.equal(themeSh._data.length, 7, `${callerMode}：共 1 表頭 + 4 既有列 + 2 新代號列 = 7 列`);
+    assert.equal(themeSh._data[1][0], "'1101", "第 2 列仍為已不在對象中的舊代號 1101");
+    assert.equal(themeSh._data[1][9], '"Taiwan Cement"', "第 2 列 J 欄原封不動");
+    assert.equal(themeSh._data[2][0], "", "第 3 列空白代號列留在原位");
+    assert.equal(themeSh._data[2][9], "KeepRow3Note", "第 3 列 J 欄原封不動");
+    assert.equal(themeSh._data[3][0], "'2330", "第 4 列仍為 2330");
+    assert.equal(themeSh._data[3][4], "CoWoS", "第 4 列 2330 已確認概念題材不被 AI 覆蓋");
+    assert.equal(themeSh._data[3][6], "已確認", "第 4 列 2330 確認狀態維持已確認");
+    assert.equal(themeSh._data[3][9], '=CONCAT("\\"", I4, "\\" chip")', "第 4 列 J 欄公式完整保留未變值");
+    assert.equal(jFormulas[4], '=CONCAT("\\"", I4, "\\" chip")');
+    assert.equal(themeSh._data[4][0], "'3017", "第 5 列仍為 3017");
+    assert.equal(themeSh._data[4][4], "AI散熱、水冷散熱", "第 5 列 3017 待確認概念題材成功合併 AI 建議");
+    assert.equal(themeSh._data[4][6], "待確認");
+    assert.equal(
+      themeSh._data[4][9],
+      '"Asia Vital Components" OR "AVC" user-live-edit',
+      `${callerMode}：讀取後、寫入前使用者對第 5 列 J 欄的修改必須完整保留`
+    );
+    assert.equal(themeSh._data[5][0], "'2454", "新代號 2454 接在第 6 列");
+    assert.equal(themeSh._data[5][4], "邊緣AI");
+    assert.equal(themeSh._data[6][0], "'6488", "新代號 6488 接在第 7 列");
+  }
+
+  // =========================================================================
+  // 2. 阻擋項 2：英文名稱補查與英文任務排在中文擷取與中文重試之後（涵蓋 3 種模擬時鐘情境 + 英文重試剩餘時間檢查）
+  // =========================================================================
+  {
+    const baseMorningSheets = {
+      持股: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+        ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+        // 2317 不在題材對照中，需要透過 OpenAPI 補查英文名稱
+        ["2317", "鴻海", 200000, 1000, 200, 210, 10000, 0.05],
+      ],
+      題材對照: [
+        ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "英文搜尋詞"],
+        ["'2330", "台積電", "上市", "半導體業", "先進封裝", "使用者", "已確認", "2026/12/01", "TSMC", ""],
+      ],
+    };
+
+    // (2a) 中文擷取用掉大部分時間（進入英文階段前剩餘時間 < 90 秒，例如已耗時 155 秒、剩 85 秒）：
+    //      英文整段（含 OpenAPI 補查與英文任務）略過，中文狀態與整體狀態為 ok
+    {
+      let fakeNowMs = Date.parse("2026-12-06T06:00:00+08:00");
+      const callSequence = [];
+      const { ctx, sheetMap } = loadBackend({
+        sheets: JSON.parse(JSON.stringify(baseMorningSheets)),
+        fetch: (url) => {
+          if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+            callSequence.push("MOPS");
+            return { getResponseCode: () => 200, getContentText: () => "[]" };
+          }
+          if (url.includes("t187ap03_L") || url.includes("mopsfin_t187ap03_O")) {
+            callSequence.push("EN_OPENAPI");
+            return { getResponseCode: () => 200, getContentText: () => "[]" };
+          }
+          if (url.includes("hl=zh-TW")) {
+            callSequence.push("ZH_RSS");
+            // 中文批次完成時推進時鐘至 155 秒（剩餘 240 - 155 = 85 秒 < 90 秒）
+            fakeNowMs = Date.parse("2026-12-06T06:00:00+08:00") + 155000;
+            return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+          }
+          if (url.includes("hl=en-US")) {
+            callSequence.push("EN_RSS");
+            return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+          }
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        },
+      });
+      ctx.Date.now = () => fakeNowMs;
+
+      const res2a = ctx.collectRawNews(true, new Date("2026-12-06T06:00:00+08:00"), "早盤");
+      assert.equal(res2a.ok, true);
+      assert.equal(res2a.ingestStatus.status, "ok", "中文擷取耗時 155 秒完成後，整體狀態必須為 ok");
+      assert.equal(res2a.ingestStatus.sources.rss, "ok", "中文 RSS 狀態必須為 ok");
+      assert.equal(res2a.ingestStatus.sources.rssEn, "skipped", "剩餘時間 < 90 秒時，sourceStatus.rssEn 必須為 skipped");
+      assert.equal(res2a.rssStats.zh.ok, 3, "2 檔中文個股 + 1 個題材共 3 個中文任務全部成功");
+      assert.equal(res2a.rssStats.en.skippedReason, "time_budget_before_en", "rssStats.en.skippedReason 應記為 time_budget_before_en");
+      assert.ok(res2a.rssStats.en.skippedReasons.includes("time_budget_before_en"));
+      assert.equal(callSequence.includes("EN_OPENAPI"), false, "剩餘時間 < 90 秒時不得呼叫英文名稱 OpenAPI 補查");
+      assert.equal(callSequence.includes("EN_RSS"), false, "剩餘時間 < 90 秒時不得送出英文 RSS 請求");
+      assert.equal(sheetMap["每日情報"], undefined, "不得產生任何【通知】");
+    }
+
+    // (2b) 英文名稱補查回應很慢，跨過 240 秒截止時間：
+    //      中文早已完成，狀態不受影響（overallStatus === "ok"、sourceStatus.rss === "ok"），英文標為 time_budget / skipped
+    {
+      let fakeNowMs = Date.parse("2026-12-06T06:00:00+08:00");
+      const callSequence = [];
+      const { ctx, sheetMap } = loadBackend({
+        sheets: JSON.parse(JSON.stringify(baseMorningSheets)),
+        fetch: (url) => {
+          if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+            callSequence.push("MOPS");
+            return { getResponseCode: () => 200, getContentText: () => "[]" };
+          }
+          if (url.includes("hl=zh-TW")) {
+            callSequence.push("ZH_RSS");
+            fakeNowMs += 5000;
+            return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+          }
+          if (url.includes("t187ap03_L") || url.includes("mopsfin_t187ap03_O")) {
+            callSequence.push("EN_OPENAPI");
+            // 模擬英文名稱補查極慢，直接跨過 240 秒截止時間
+            fakeNowMs = Date.parse("2026-12-06T06:00:00+08:00") + 245000;
+            return { getResponseCode: () => 200, getContentText: () => JSON.stringify(s30Fixture.twseCompanyBasic) };
+          }
+          if (url.includes("hl=en-US")) {
+            callSequence.push("EN_RSS");
+            return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+          }
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        },
+      });
+      ctx.Date.now = () => fakeNowMs;
+
+      const res2b = ctx.collectRawNews(true, new Date("2026-12-06T06:00:00+08:00"), "早盤");
+      assert.equal(res2b.ok, true);
+      assert.equal(res2b.ingestStatus.status, "ok", "補查慢回應跨過截止時間時，中文早已完成，overallStatus 必須為 ok");
+      assert.equal(res2b.ingestStatus.sources.rss, "ok", "sourceStatus.rss 必須為 ok");
+      assert.equal(res2b.ingestStatus.sources.rssEn, "skipped", "補查跨過截止時間時，sourceStatus.rssEn 應為 skipped");
+      assert.equal(res2b.rssStats.zh.ok, 3, "中文任務 3 筆全部完成不受影響");
+      assert.equal(res2b.rssStats.en.timeBudget, 2, "英文任務應標為 timeBudget");
+      assert.equal(res2b.rssStats.en.skipped, 2, "英文任務應標為 skipped");
+      assert.equal(res2b.rssStats.en.skippedReason, "time_budget_after_en_lookup");
+      assert.equal(callSequence.includes("EN_RSS"), false, "補查跨過截止時間後不得再送出英文 RSS");
+      assert.deepEqual(Array.from(res2b.blockedOrFailed), [], "blockedOrFailed 必須為空");
+      assert.equal(sheetMap["每日情報"], undefined, "不得寫入【通知】");
+    }
+
+    // (2c) 時間充足（且中文個股第 1 次被 429 限流觸發中文重試）：
+    //      驗證實際請求順序嚴格為：1. 中文個股 -> 2. 題材 -> 3. 中文重試 -> 4. 英文名稱補查 -> 5. 英文任務
+    {
+      let fakeNowMs = Date.parse("2026-12-06T06:00:00+08:00");
+      const traceOrder = [];
+      let zh2317BlockedOnce = false;
+      const { ctx } = loadBackend({
+        sheets: JSON.parse(JSON.stringify(baseMorningSheets)),
+        fetch: (url) => {
+          if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+            return { getResponseCode: () => 200, getContentText: () => "[]" };
+          }
+          if (url.includes("hl=zh-TW")) {
+            const decQ = decodeURIComponent(url.match(/[?&]q=([^&]+)/)[1]);
+            if (decQ.includes("2330")) {
+              traceOrder.push("1_中文個股:2330");
+              return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+            }
+            if (decQ.includes("2317")) {
+              if (!zh2317BlockedOnce) {
+                zh2317BlockedOnce = true;
+                traceOrder.push("1_中文個股:2317(首次429)");
+                return { getResponseCode: () => 429, getContentText: () => "Too Many Requests" };
+              }
+              traceOrder.push("3_中文重試:2317");
+              return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+            }
+            if (decQ.includes("先進封裝")) {
+              traceOrder.push("2_題材:先進封裝");
+              return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+            }
+          }
+          if (url.includes("t187ap03_L")) {
+            traceOrder.push("4_英文名稱補查:TWSE");
+            return { getResponseCode: () => 200, getContentText: () => JSON.stringify(s30Fixture.twseCompanyBasic) };
+          }
+          if (url.includes("mopsfin_t187ap03_O")) {
+            traceOrder.push("4_英文名稱補查:TPEx");
+            return { getResponseCode: () => 200, getContentText: () => JSON.stringify(s30Fixture.tpexCompanyBasic) };
+          }
+          if (url.includes("hl=en-US")) {
+            const decQ = decodeURIComponent(url.match(/[?&]q=([^&]+)/)[1]);
+            if (decQ.includes("2330.TW")) traceOrder.push("5_英文任務:2330");
+            else if (decQ.includes("2317.TW")) traceOrder.push("5_英文任務:2317");
+            return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+          }
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        },
+      });
+      ctx.Date.now = () => fakeNowMs;
+      ctx.Utilities.sleep = (ms) => {
+        fakeNowMs += ms;
+      };
+
+      const res2c = ctx.collectRawNews(true, new Date("2026-12-06T06:00:00+08:00"), "早盤");
+      assert.equal(res2c.ok, true);
+      assert.equal(res2c.ingestStatus.status, "ok");
+      assert.equal(res2c.ingestStatus.sources.rss, "ok");
+      assert.equal(res2c.ingestStatus.sources.rssEn, "ok");
+      assert.deepEqual(traceOrder, [
+        "1_中文個股:2330",
+        "1_中文個股:2317(首次429)",
+        "2_題材:先進封裝",
+        "3_中文重試:2317",
+        "4_英文名稱補查:TWSE",
+        "4_英文名稱補查:TPEx",
+        "5_英文任務:2330",
+        "5_英文任務:2317",
+      ]);
+    }
+
+    // (2d) 英文重試同樣檢查剩餘時間：英文初輪遇到 429 時若剩餘時間 < 90 秒（或已執行 >= 120 秒），不進入 60 秒重試
+    {
+      let fakeNowMs = Date.parse("2026-12-06T06:00:00+08:00");
+      const sleepHistory = [];
+      let enCallCount = 0;
+      const { ctx } = loadBackend({
+        sheets: {
+          持股: [
+            ["表頭1"],
+            ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+            ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+          ],
+          題材對照: [
+            ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "英文搜尋詞"],
+            ["'2330", "台積電", "上市", "半導體業", "", "官方", "待確認", "2026/12/01", "TSMC", ""],
+          ],
+        },
+        fetch: (url) => {
+          if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+            return { getResponseCode: () => 200, getContentText: () => "[]" };
+          }
+          if (url.includes("hl=en-US")) {
+            enCallCount++;
+            // 英文初輪回應時耗時推進至 160 秒（剩餘 80 秒 < 90 秒），且回 429
+            fakeNowMs = Date.parse("2026-12-06T06:00:00+08:00") + 160000;
+            return { getResponseCode: () => 429, getContentText: () => "Too Many Requests" };
+          }
+          return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+        },
+      });
+      ctx.Date.now = () => fakeNowMs;
+      ctx.Utilities.sleep = (ms) => {
+        sleepHistory.push(ms);
+        fakeNowMs += ms;
+      };
+
+      const res2d = ctx.collectRawNews(true, new Date("2026-12-06T06:00:00+08:00"), "早盤");
+      assert.equal(res2d.ok, true);
+      assert.equal(enCallCount, 1, "英文被擋但剩餘時間不足時不得重試第 2 次");
+      assert.equal(sleepHistory.includes(60000), false, "不得進入 60 秒重試等待");
+      assert.equal(res2d.ingestStatus.sources.rss, "ok");
+      assert.equal(res2d.ingestStatus.sources.rssEn, "blocked");
+    }
+  }
+
+  // =========================================================================
+  // 3. 建議項：快取期限明確使用 21600 秒（含負向快取），且彙總快取只保留當次對象代號（不沿用舊非對象代號）
+  // =========================================================================
+  {
+    const cacheStore = {
+      // 預先放入一個已不在當次對象中的舊代號 9999，以及一個仍在對象中的代號 2330
+      S30_EN_NAMES_MAP_V1: JSON.stringify({ "9999": "STALE CORP", "2330": "TSMC" }),
+    };
+    const putRecords = [];
+    const { ctx } = loadBackend({
+      fetch: (url) => {
+        if (url.includes("t187ap03_L")) {
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(s30Fixture.twseCompanyBasic) };
+        }
+        if (url.includes("mopsfin_t187ap03_O")) {
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify(s30Fixture.tpexCompanyBasic) };
+        }
+        throw new Error("unexpected url: " + url);
+      },
+    });
+    ctx.CacheService = {
+      getScriptCache: () => ({
+        get: (k) => (Object.prototype.hasOwnProperty.call(cacheStore, k) ? cacheStore[k] : null),
+        put: (k, v, ttl) => {
+          cacheStore[k] = String(v);
+          putRecords.push({ key: k, value: String(v), ttl });
+        },
+      }),
+    };
+
+    // 當次對象為 ["2330", "2317", "2412"]（其中 2412 在 OpenAPI 中無英文名，測試負向快取；9999 已不在當次對象中）
+    const lookupRes = ctx.resolveMissingEnglishNamesViaOpenApi_(
+      ["2317", "2412"],
+      ["2330", "2317", "2412"],
+      () => true
+    );
+    assert.equal(lookupRes.map["2317"], "HON HAI");
+    assert.equal(lookupRes.map["2412"], undefined);
+
+    const posPut = putRecords.find((r) => r.key === "S30_EN_NAME_2317");
+    const negPut = putRecords.find((r) => r.key === "S30_EN_NAME_2412");
+    const mapPut = putRecords.find((r) => r.key === "S30_EN_NAMES_MAP_V1");
+
+    assert.ok(posPut && posPut.ttl === 21600, "正向快取 TTL 必須為 21600 秒（6 小時）");
+    assert.ok(negPut && negPut.value === "__NONE__" && negPut.ttl === 21600, "負向快取 (__NONE__) TTL 必須為 21600 秒（6 小時）");
+    assert.ok(mapPut && mapPut.ttl === 21600, "彙總快取 TTL 必須為 21600 秒（6 小時）");
+
+    const savedMap = JSON.parse(mapPut.value);
+    assert.deepEqual(savedMap, {
+      "2330": "TSMC",
+      "2317": "HON HAI",
+      "2412": "__NONE__",
+    });
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(savedMap, "9999"),
+      false,
+      "彙總快取寫入時只保留當次對象的代號，不得沿用已不在對象中的舊項目 9999"
+    );
+  }
+});
+
+test("s30d 修正驗證：題材聚合只用目前對象（已出清與停用觀察股不進 confirmedThemes / themeStocks / RSS / stage3_context / 前端同題材列表，持股優先，重新買回即恢復）與英文補查後再檢查剩餘 90 秒", () => {
+  const vm = require("node:vm");
+
+  // =========================================================================
+  // 1. 阻擋項 1：已出清與停用觀察股不得進入聚合、API、擷取、AI 上下文與前端同題材列表；重新買回後完整恢復
+  // =========================================================================
+  {
+    const { ctx, sheetMap } = loadBackend({
+      sheets: {
+        // 錢袋 1 持股：1111（同時也在觀察清單啟用=Y，驗證持股優先）
+        持股: [
+          ["表頭1"],
+          ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+          ["1111", "台泥特", 500000, 1000, 500, 520, 20000, 0.04],
+        ],
+        // 錢袋 2 持股：5555
+        持股2: [
+          ["表頭1"],
+          ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+          ["5555", "鴻海特", 400000, 2000, 200, 210, 20000, 0.05],
+        ],
+        // 觀察清單：3333 (啟用=Y)、1111 (啟用=Y，但同時為持股 -> 角色應為持股)、4444 (啟用=N，停用觀察股)
+        觀察清單: [
+          ["代號", "名稱", "加入日", "加入理由", "所屬題材", "預計進場價", "備註", "啟用"],
+          ["3333", "奇鋐特", "2026/12/01", "散熱成長", "共用題材A", 600, "", "Y"],
+          ["1111", "台泥特", "2026/12/01", "與持股重疊", "共用題材A", 500, "", "Y"],
+          ["4444", "停用股", "2026/12/01", "已停用", "停用獨有題材C", 100, "", "N"],
+        ],
+        // 題材對照：包含目前對象 (1111, 5555, 3333)、已出清股票 (2222) 與停用觀察股 (4444)
+        題材對照: [
+          ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "英文搜尋詞"],
+          ["'1111", "台泥特", "上市", "半導體業", "共用題材A", "使用者", "已確認", "2026/12/01", "CORP1111", ""],
+          ["'2222", "已出清股", "上市", "電子零組件業", "共用題材A、已出清獨有題材B", "使用者", "已確認", "2026/11/15", "CORP2222", '"SoldCorp2222" chip'],
+          ["'3333", "奇鋐特", "上市", "電腦及週邊設備業", "共用題材A", "使用者", "已確認", "2026/12/01", "CORP3333", ""],
+          ["'4444", "停用股", "上櫃", "光電業", "共用題材A、停用獨有題材C", "使用者", "已確認", "2026/11/20", "CORP4444", '"Disabled4444"'],
+          ["'5555", "鴻海特", "上市", "其他電子業", "共用題材A", "使用者", "已確認", "2026/12/01", "CORP5555", ""],
+        ],
+        消息原始: [
+          ["日期", "代號", "題材", "標題", "連結", "來源名稱", "來源等級", "擷取時間", "語言"],
+          ["2026/12/06", "", "共用題材A", "共用題材A產業新聞", "https://news.example.com/theme-a", "經濟日報", "第三方", "2026/12/06 06:10:00", "zh"],
+          ["2026/12/06", "", "已出清獨有題材B", "已出清題材新聞", "https://news.example.com/theme-b", "經濟日報", "第三方", "2026/12/06 06:10:00", "zh"],
+        ],
+      },
+      fetch: (url) => {
+        if (url.includes("t187ap03_L") || url.includes("mopsfin_t187ap03_O") || url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+      },
+    });
+
+    // (1a) 驗證純函式 filterThemeRowsToActiveTargets_
+    const rawRows = sheetMap["題材對照"].getDataRange().getValues();
+    const filteredRaw = Array.from(ctx.filterThemeRowsToActiveTargets_(rawRows, ["1111", "3333", "5555"]));
+    assert.equal(filteredRaw.length, 4, "應保留 1 列展開表頭 + 3 列目前對象 (1111, 3333, 5555)");
+    assert.deepEqual(
+      filteredRaw.slice(1).map((r) => String(r[0]).replace(/^'/, "")),
+      ["1111", "3333", "5555"],
+      "已出清 2222 與停用觀察股 4444 必須被 filterThemeRowsToActiveTargets_ 排除"
+    );
+
+    // (1b) 驗證 syncOfficialIndustryToThemeSheet 寫回工作表時仍保留所有實體列（含 2222 與 4444），但 API / 聚合只用目前對象
+    const syncRes = ctx.syncOfficialIndustryToThemeSheet();
+    assert.equal(syncRes.ok, true);
+    assert.equal(sheetMap["題材對照"].getLastRow(), 6, "工作表實體列 5 檔 + 表頭共 6 列必須全部保留");
+    assert.equal(sheetMap["題材對照"]._data[2][9], '"SoldCorp2222" chip', "已出清 2222 的 J 欄搜尋詞必須原位保留");
+
+    const apiThemes = ctx.buildThemesForApi_(ctx.SpreadsheetApp.getActiveSpreadsheet());
+    assert.deepEqual(
+      Array.from(apiThemes.confirmedThemes),
+      ["共用題材A"],
+      "confirmedThemes 只含目前對象的已確認題材；已出清 2222 獨有的『已出清獨有題材B』與停用 4444 獨有的『停用獨有題材C』不得出現"
+    );
+    assert.deepEqual(
+      Object.keys(apiThemes.codeThemes).sort(),
+      ["1111", "3333", "5555"],
+      "codeThemes 只包含目前對象，不含 2222 與 4444"
+    );
+    assert.deepEqual(JSON.parse(JSON.stringify(apiThemes.themeStocks["共用題材A"])), [
+      { code: "1111", name: "台泥特", role: "持股" }, // 同時在持股與觀察清單 -> 持股優先
+      { code: "3333", name: "奇鋐特", role: "觀察" }, // 啟用觀察股 -> 觀察
+      { code: "5555", name: "鴻海特", role: "持股" }, // 錢袋 2 持股 -> 持股
+    ]);
+    assert.equal(
+      apiThemes.themeStocks["共用題材A"].some((p) => p.code === "2222" || p.code === "4444"),
+      false,
+      "已出清 2222 與停用觀察股 4444 絕不得被預設成觀察股或出現在 themeStocks"
+    );
+
+    // (1c) 驗證 stage3_context 與後端題材消息驗證：不含 2222、4444 及其獨有題材
+    const s3Ctx = ctx.getStage3AiContext_(3, false, false);
+    assert.deepEqual(Array.from(s3Ctx.confirmedThemes), ["共用題材A"]);
+    assert.deepEqual(
+      Array.from(s3Ctx.themeMapping).map((x) => x.code).sort(),
+      ["1111", "3333", "5555"],
+      "stage3_context.themeMapping 只含目前對象"
+    );
+    const checkSoldTheme = ctx.validateBackendAiIntelItems_("題材消息", [
+      {
+        cat: "題材",
+        theme: "已出清獨有題材B",
+        name: "已出清獨有題材B",
+        title: "已出清題材測試結論標題",
+        origTitle: "已出清題材新聞",
+        summary: "摘要內容",
+        value: "",
+        url: "https://news.example.com/theme-b",
+        src: "經濟日報",
+        level: "第三方",
+        tc: "",
+        verify: false,
+      },
+    ]);
+    assert.equal(checkSoldTheme.ok, false, "只有已出清股票才有的題材不得通過題材消息驗證");
+    assert.ok(checkSoldTheme.violations.some((v) => v.includes("unconfirmed_theme")));
+
+    // (1d) 驗證 collectRawNews（RSS 題材擷取與英文搜尋）：不抓已出清獨有題材B、停用獨有題材C，也不抓 2222 英文新聞
+    const fetchedUrlsBeforeBuyback = [];
+    ctx.UrlFetchApp.fetchAll = (reqs) => {
+      const arr = Array.from(reqs);
+      arr.forEach((r) => fetchedUrlsBeforeBuyback.push(String(r.url)));
+      return arr.map((r) => ({
+        getResponseCode: () => 200,
+        getContentText: () => (String(r.url).includes("news.google.com") ? "<rss><channel></channel></rss>" : "[]"),
+      }));
+    };
+    const rawResBefore = ctx.collectRawNews(true, new Date("2026-12-06T06:00:00+08:00"), "早盤");
+    assert.equal(rawResBefore.ok, true);
+    const decodedRssBefore = fetchedUrlsBeforeBuyback
+      .filter((u) => u.includes("news.google.com"))
+      .map((u) => decodeURIComponent(u));
+    assert.equal(decodedRssBefore.some((u) => u.includes("共用題材A")), true, "應擷取目前對象的共用題材A");
+    assert.equal(decodedRssBefore.some((u) => u.includes("已出清獨有題材B")), false, "不得擷取已出清股票獨有的題材B");
+    assert.equal(decodedRssBefore.some((u) => u.includes("停用獨有題材C")), false, "不得擷取停用觀察股獨有的題材C");
+    assert.equal(decodedRssBefore.some((u) => u.includes("SoldCorp2222")), false, "已出清 2222 不得執行英文新聞擷取");
+
+    // (1e) 驗證前端同題材列表渲染：只顯示 1111、5555（持股）與 3333（觀察），不顯示 2222 或 4444
+    const fullHtml = ctx.buildMobileAppHtml(null, true);
+    const scriptMatch = fullHtml.match(/<script>([\s\S]*?)<\/script>/);
+    const elements = {};
+    const getEl = (id) => {
+      if (!elements[id]) {
+        elements[id] = {
+          id,
+          innerHTML: "",
+          style: {},
+          offsetParent: null,
+          getBoundingClientRect: () => ({ top: 0 }),
+          classList: { toggle: () => {} },
+          querySelectorAll: () => [],
+        };
+      }
+      return elements[id];
+    };
+    const sb = {
+      console, Date, Math, JSON, String, Number, Boolean, Array, Object, RegExp, Error,
+      parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
+      setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+      location: { hash: "", pathname: "/realstock.html", search: "" },
+      history: { replaceState: () => {} },
+      window: { innerHeight: 800, scrollTo: () => {}, addEventListener: () => {} },
+      document: {
+        visibilityState: "hidden",
+        body: { classList: { toggle: () => {} } },
+        addEventListener: () => {},
+        getElementById: getEl,
+        querySelector: () => ({ innerText: "", textContent: "", style: {}, querySelectorAll: () => [] }),
+        querySelectorAll: () => [],
+      },
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    };
+    sb.window.document = sb.document;
+    vm.createContext(sb);
+    vm.runInContext(scriptMatch[1], sb);
+
+    const uiDataBefore = {
+      today: "2026/12/06",
+      pocket: "combined",
+      diagnosis: { dataDate: "2026/12/06" },
+      stocks: [
+        { code: "1111", name: "台泥特", shares: "1,000", avgPrice: "500", cost: "500,000", costNum: 500000, price: "520", rateText: "+1.00%", pnlFormatted: "+20,000", pnlRate: "+4.00%", weightNum: 50, weightText: "50.0%" },
+        { code: "5555", name: "鴻海特", shares: "2,000", avgPrice: "200", cost: "400,000", costNum: 400000, price: "210", rateText: "+1.00%", pnlFormatted: "+20,000", pnlRate: "+5.00%", weightNum: 50, weightText: "50.0%" },
+      ],
+      watchlist: [{ code: "3333", name: "奇鋐特", theme: "共用題材A", enabled: true }],
+      themes: JSON.parse(JSON.stringify(apiThemes)),
+      intel: {
+        date: "2026/12/06",
+        writtenAt: "2026/12/06 07:35",
+        parts: { 題材消息: { date: "2026/12/06", sessions: ["早盤"] } },
+        items: [
+          {
+            cat: "題材",
+            name: "共用題材A",
+            theme: "共用題材A",
+            date: "2026/12/06",
+            title: "共用題材A需求強勁",
+            origTitle: "共用題材A產業新聞",
+            summary: "題材摘要內容。",
+            value: "",
+            url: "https://news.example.com/theme-a",
+            src: "經濟日報",
+            level: "第三方",
+            verify: false,
+          },
+        ],
+      },
+    };
+    sb.currentData = uiDataBefore;
+    sb.renderIntel(uiDataBefore);
+    const intelHtmlBefore = getEl("intel-list").innerHTML;
+    assert.ok(
+      intelHtmlBefore.includes("🏷 同題材（共用題材A）｜持股：1111 台泥特、5555 鴻海特　觀察：3333 奇鋐特"),
+      "前端同題材列表應正確顯示持股 1111、5555 與觀察 3333"
+    );
+    assert.equal(intelHtmlBefore.includes("2222"), false, "前端同題材列表不得出現已出清的 2222");
+    assert.equal(intelHtmlBefore.includes("4444"), false, "前端同題材列表不得出現停用觀察股 4444");
+
+    // (1f) 2222 重新買回（加入錢袋 1 持股）：原本保留在題材對照中的題材與 J 欄英文搜尋詞立即恢復生效
+    sheetMap["持股"]._data.push(["2222", "已出清股", 300000, 1000, 300, 310, 10000, 0.03]);
+
+    const apiThemesAfterBuyback = ctx.buildThemesForApi_(ctx.SpreadsheetApp.getActiveSpreadsheet());
+    assert.deepEqual(
+      Array.from(apiThemesAfterBuyback.confirmedThemes),
+      ["共用題材A", "已出清獨有題材B"],
+      "2222 重新買回後，原本保留的『已出清獨有題材B』自動恢復納入 confirmedThemes"
+    );
+    assert.deepEqual(JSON.parse(JSON.stringify(apiThemesAfterBuyback.themeStocks["共用題材A"])), [
+      { code: "1111", name: "台泥特", role: "持股" },
+      { code: "2222", name: "已出清股", role: "持股" },
+      { code: "3333", name: "奇鋐特", role: "觀察" },
+      { code: "5555", name: "鴻海特", role: "持股" },
+    ]);
+
+    const fetchedUrlsAfterBuyback = [];
+    ctx.UrlFetchApp.fetchAll = (reqs) => {
+      const arr = Array.from(reqs);
+      arr.forEach((r) => fetchedUrlsAfterBuyback.push(String(r.url)));
+      return arr.map((r) => ({
+        getResponseCode: () => 200,
+        getContentText: () => (String(r.url).includes("news.google.com") ? "<rss><channel></channel></rss>" : "[]"),
+      }));
+    };
+    const rawResAfter = ctx.collectRawNews(true, new Date("2026-12-07T06:00:00+08:00"), "早盤");
+    assert.equal(rawResAfter.ok, true);
+    const decodedRssAfter = fetchedUrlsAfterBuyback
+      .filter((u) => u.includes("news.google.com"))
+      .map((u) => decodeURIComponent(u));
+    assert.equal(decodedRssAfter.some((u) => u.includes("已出清獨有題材B")), true, "2222 重新買回後應恢復擷取其獨有題材B");
+    assert.equal(
+      decodedRssAfter.some((u) => u.includes('"SoldCorp2222" chip when:1d')),
+      true,
+      "2222 重新買回後，早盤英文新聞應立即取用保留在 J 欄的『\"SoldCorp2222\" chip』搜尋詞"
+    );
+  }
+
+  // =========================================================================
+  // 2. 阻擋項 2：英文補查開始時剩 100 秒、完成時剩 80 秒（< 90 秒）-> 不送任何英文 RSS，設 rssEn = "skipped" 與 time_budget_after_en_lookup
+  // =========================================================================
+  {
+    const startWall = Date.parse("2026-12-06T06:00:00+08:00");
+    let fakeNowMs = startWall;
+    const calledUrls = [];
+
+    const { ctx, sheetMap } = loadBackend({
+      sheets: {
+        持股: [
+          ["表頭1"],
+          ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+          ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+          // 2317 不在題材對照內，觸發英文名稱 OpenAPI 補查
+          ["2317", "鴻海", 200000, 1000, 200, 210, 10000, 0.05],
+        ],
+        題材對照: [
+          ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "英文搜尋詞"],
+          ["'2330", "台積電", "上市", "半導體業", "", "官方", "待確認", "2026/12/01", "TSMC", ""],
+        ],
+      },
+      fetch: (url) => {
+        calledUrls.push(url);
+        if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
+          return { getResponseCode: () => 200, getContentText: () => "[]" };
+        }
+        if (url.includes("hl=zh-TW")) {
+          // 中文擷取結束時已用掉 140 秒，剩餘 240 - 140 = 100 秒（>= 90 秒，允許開始英文名稱補查）
+          fakeNowMs = startWall + 140000;
+          return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+        }
+        if (url.includes("t187ap03_L") || url.includes("mopsfin_t187ap03_O")) {
+          // 英文名稱補查耗時 20 秒，完成時已用掉 160 秒，剩餘 240 - 160 = 80 秒（< 90 秒！）
+          fakeNowMs = startWall + 160000;
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify([{ 公司代號: "2317", 公司簡稱: "鴻海", 產業別: "31", 英文簡稱: "HON HAI" }]),
+          };
+        }
+        return { getResponseCode: () => 200, getContentText: () => "<rss><channel></channel></rss>" };
+      },
+    });
+    ctx.Date.now = () => fakeNowMs;
+
+    const res = ctx.collectRawNews(true, new Date(startWall), "早盤");
+    assert.equal(res.ok, true);
+    assert.equal(res.ingestStatus.status, "ok", "中文狀態與整體狀態不受影響，必須為 ok");
+    assert.equal(res.ingestStatus.sources.rss, "ok");
+    assert.equal(res.ingestStatus.sources.rssEn, "skipped", "補查完成後剩餘 80 秒 (< 90 秒)，sourceStatus.rssEn 應設為 skipped");
+    assert.equal(res.rssStats.en.skippedReason, "time_budget_after_en_lookup", "skippedReason 應為 time_budget_after_en_lookup");
+    assert.ok(res.rssStats.en.skippedReasons.includes("time_budget_after_en_lookup"));
+    assert.equal(res.rssStats.en.sent, 0, "不得送出任何英文 RSS 任務");
+    assert.equal(
+      calledUrls.some((u) => u.includes("t187ap03_L") || u.includes("mopsfin_t187ap03_O")),
+      true,
+      "補查開始時剩 100 秒 (>= 90 秒)，應有執行英文補查"
+    );
+    assert.equal(
+      calledUrls.some((u) => u.includes("hl=en-US")),
+      false,
+      "補查完成後剩 80 秒 (< 90 秒)，不得送出任何英文 RSS 請求"
+    );
+    assert.deepEqual(Array.from(res.blockedOrFailed), []);
+    assert.equal(sheetMap["每日情報"], undefined);
+  }
+});
+
+test("s30e 修正驗證：buildIntelStockCards_ 非對象股票標為『其他』（卡頭顯示灰色『非持股』.u6-role-other、深淺色 CSS、排序與持股卡展開不變）、啟用/停用觀察股與雙錢袋持股角色判斷、題材篩選列只用 confirmedThemes（歷史題材選全部仍顯示）、XSS 跳脫", () => {
+  const vm = require("node:vm");
+
+  const { ctx } = loadBackend({
+    sheets: {
+      // 錢袋 1 持股：1111
+      持股: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+        ["1111", "台泥特", 500000, 1000, 500, 520, 20000, 0.04],
+      ],
+      // 錢袋 2 持股：5555
+      持股2: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+        ["5555", "鴻海特", 400000, 2000, 200, 210, 20000, 0.05],
+      ],
+      // 觀察清單：3333 (啟用=Y)、4444 (啟用=N，停用觀察股)
+      觀察清單: [
+        ["代號", "名稱", "加入日", "加入理由", "所屬題材", "預計進場價", "備註", "啟用"],
+        ["3333", "奇鋐特", "2026/12/01", "散熱", "共用題材A", 600, "", "Y"],
+        ["4444", "停用觀察股", "2026/12/01", "已停用", "共用題材A", 100, "", "N"],
+      ],
+      題材對照: [
+        ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "英文搜尋詞"],
+        ["'1111", "台泥特", "上市", "半導體業", "共用題材A", "使用者", "已確認", "2026/12/01", "CORP1111", ""],
+        ["'2222", "已出清股", "上市", "電子零組件業", "共用題材A、歷史舊題材X", "使用者", "已確認", "2026/11/15", "CORP2222", ""],
+        ["'3333", "奇鋐特", "上市", "電腦及週邊設備業", "共用題材A", "使用者", "已確認", "2026/12/01", "CORP3333", ""],
+        ["'4444", "停用觀察股", "上櫃", "光電業", "共用題材A", "使用者", "已確認", "2026/11/20", "CORP4444", ""],
+        ["'5555", "鴻海特", "上市", "其他電子業", "共用題材A", "使用者", "已確認", "2026/12/01", "CORP5555", ""],
+      ],
+    },
+  });
+
+  // 1. 檢查深色與淺色主題皆具備 .u6-role-other 樣式
+  const fullHtml = ctx.buildMobileAppHtml(null, true);
+  assert.ok(fullHtml.includes(".u6-role-other"), "深色主題 CSS 必須包含 .u6-role-other");
+  assert.ok(fullHtml.includes("body.theme-paper .u6-role-other"), "淺色主題 CSS 必須包含 body.theme-paper .u6-role-other");
+
+  // 2. 最小復現案例：目前持股只有 1111、觀察清單為空，舊情報有已出清 2222 的個股消息
+  {
+    const minimalCards = Array.from(
+      ctx.buildIntelStockCards_(
+        {
+          today: "2026/12/06",
+          stocks: [{ code: "1111", name: "台泥特" }],
+          watchlist: [],
+          themes: { items: [], confirmedThemes: [], themeStocks: {}, codeThemes: {} },
+          intel: {
+            date: "2026/12/06",
+            items: [
+              {
+                cat: "個股",
+                code: "2222",
+                name: "已出清股",
+                date: "2026/12/05",
+                title: "已出清股昨日舊情報結論",
+                origTitle: "已出清股昨日新聞原標題",
+                summary: "舊情報摘要內容仍應保留顯示。",
+                level: "第三方",
+                verify: false,
+              },
+            ],
+          },
+        },
+        "2026/12/06"
+      )
+    );
+    const c1111 = minimalCards.find((c) => c.code === "1111");
+    const c2222 = minimalCards.find((c) => c.code === "2222");
+    assert.equal(c1111.role, "持股");
+    assert.equal(c1111.isHolding, true);
+    assert.equal(c2222.role, "其他", "已出清 2222 在 buildIntelStockCards_ 中的角色必須是『其他』，不得為『觀察』");
+    assert.equal(c2222.isHolding, false);
+    assert.equal(c2222.isWatchlist, false);
+    assert.equal(c2222.newsItems.length, 1, "『其他』角色卡片的情報內容應照常保留，不丟資料");
+  }
+
+  // 3. 完整端到端前端測試：
+  //    - 錢袋 1 單一錢袋視角下（data.stocks 只含 1111），錢袋 2 持股 5555 透過 themes.themeStocks / diagnosis.holdings / dataByPocket 仍判為「持股」
+  //    - 啟用觀察股 3333 為「觀察」；停用觀察股 4444（enabled: "N" / false）與已出清 2222 為「其他」（卡頭顯示「非持股」）
+  //    - 2222 與 4444 不出現在任何同題材列表
+  //    - 歷史題材情報「歷史舊題材X」不在 confirmedThemes 中 -> 不產生篩選按鈕，但選「全部」時照常顯示在題材消息區塊；若原選該題材則自動退回 ALL
+  //    - 持股卡情報展開（toggleIntelCode("1111")）只用持股代號查卡片，完全不受影響
+  //    - 惡意 XSS 字串被完整跳脫
+  {
+    const apiThemes = ctx.buildThemesForApi_(ctx.SpreadsheetApp.getActiveSpreadsheet());
+    const scriptMatch = fullHtml.match(/<script>([\s\S]*?)<\/script>/);
+    const elements = {};
+    const getEl = (id) => {
+      if (!elements[id]) {
+        elements[id] = {
+          id,
+          innerHTML: "",
+          style: {},
+          offsetParent: null,
+          getBoundingClientRect: () => ({ top: 0 }),
+          classList: { toggle: () => {} },
+          querySelectorAll: () => [],
+        };
+      }
+      return elements[id];
+    };
+    const sb = {
+      console, Date, Math, JSON, String, Number, Boolean, Array, Object, RegExp, Error,
+      parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
+      setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+      location: { hash: "", pathname: "/realstock.html", search: "" },
+      history: { replaceState: () => {} },
+      window: { innerHeight: 800, scrollTo: () => {}, addEventListener: () => {} },
+      document: {
+        visibilityState: "hidden",
+        body: { classList: { toggle: () => {} } },
+        addEventListener: () => {},
+        getElementById: getEl,
+        querySelector: () => ({ innerText: "", textContent: "", style: {}, querySelectorAll: () => [] }),
+        querySelectorAll: () => [],
+      },
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    };
+    sb.window.document = sb.document;
+    vm.createContext(sb);
+    vm.runInContext(scriptMatch[1], sb);
+
+    // 模擬目前畫面切在「錢袋 1」（stocks 只含 1111、holdingCodes 含 1111 與 5555），同時傳入含停用項目的 watchlist 以驗證前端過濾
+    const uiDataPocket1 = {
+      today: "2026/12/06",
+      pocket: "1",
+      holdingCodes: ["1111", "5555"],
+      diagnosis: {
+        dataDate: "2026/12/06",
+        holdings: {
+          "1111": { code: "1111", name: "台泥特" },
+        },
+      },
+      stocks: [
+        { code: "1111", name: "台泥特", shares: "1,000", avgPrice: "500", cost: "500,000", costNum: 500000, price: "520", rateText: "+1.00%", pnlFormatted: "+20,000", pnlRate: "+4.00%", weightNum: 100, weightText: "100.0%" },
+      ],
+      watchlist: [
+        { code: "3333", name: "奇鋐特", theme: "共用題材A", enabled: "Y" },
+        { code: "4444", name: "停用觀察股", theme: "共用題材A", enabled: "N" },
+      ],
+      themes: JSON.parse(JSON.stringify(apiThemes)),
+      intel: {
+        date: "2026/12/06",
+        writtenAt: "2026/12/06 07:35",
+        parts: {
+          消息摘要: { date: "2026/12/06", sessions: ["早盤"] },
+          題材消息: { date: "2026/12/06", sessions: ["早盤"] },
+        },
+        items: [
+          {
+            cat: "個股",
+            code: "1111",
+            name: "台泥特",
+            date: "2026/12/06",
+            title: "台泥特早盤重訊結論",
+            origTitle: "台泥特公告早盤重大訊息",
+            summary: "台泥特今日官方重訊摘要。",
+            value: "重訊",
+            url: "https://mops.twse.com.tw/mops/web/t05st01",
+            src: "公開觀測站",
+            level: "官方",
+            verify: false,
+          },
+          {
+            cat: "個股",
+            code: "5555",
+            name: "鴻海特",
+            date: "2026/12/06",
+            title: "錢袋2持股鴻海特營收創高",
+            origTitle: "鴻海特公告 11 月營收創歷年同期新高",
+            summary: "錢袋 2 持股即使在錢袋 1 視角也應標為持股。",
+            value: "",
+            url: "https://news.example.com/5555",
+            src: "經濟日報",
+            level: "第三方",
+            verify: false,
+          },
+          {
+            cat: "個股",
+            code: "3333",
+            name: "奇鋐特",
+            date: "2026/12/06",
+            title: "啟用觀察股奇鋐特水冷出貨",
+            origTitle: "奇鋐特水冷板模組出貨持續攀升",
+            summary: "啟用觀察股應標為觀察。",
+            value: "",
+            url: "https://news.example.com/3333",
+            src: "工商時報",
+            level: "第三方",
+            verify: false,
+          },
+          {
+            cat: "個股",
+            code: "2222",
+            name: "已出清股<script>alert(1)</script>",
+            date: "2026/12/05",
+            title: "已出清股舊情報標題<img src=x onerror=alert(2)>",
+            origTitle: "已出清股原標題",
+            summary: "已出清股的歷史情報內容照常顯示，但卡頭標為非持股。",
+            value: "",
+            url: "https://news.example.com/2222",
+            src: "經濟日報",
+            level: "第三方",
+            verify: false,
+          },
+          {
+            cat: "個股",
+            code: "4444",
+            name: "停用觀察股",
+            date: "2026/12/05",
+            title: "停用觀察股舊情報標題",
+            origTitle: "停用觀察股原標題",
+            summary: "停用觀察股應標為非持股。",
+            value: "",
+            url: "https://news.example.com/4444",
+            src: "經濟日報",
+            level: "第三方",
+            verify: false,
+          },
+          {
+            cat: "題材",
+            name: "共用題材A",
+            theme: "共用題材A",
+            date: "2026/12/06",
+            title: "共用題材A今日重點結論",
+            origTitle: "共用題材A產業新聞原題",
+            summary: "目前對象已確認題材的題材消息。",
+            value: "",
+            url: "https://news.example.com/theme-a",
+            src: "經濟日報",
+            level: "第三方",
+            verify: false,
+          },
+          {
+            cat: "題材",
+            name: "歷史舊題材X<svg onload=alert(3)>",
+            theme: "歷史舊題材X<svg onload=alert(3)>",
+            date: "2026/12/04",
+            title: "歷史舊題材X過去新聞結論",
+            origTitle: "歷史舊題材X原題",
+            summary: "不在 confirmedThemes 中的歷史題材情報，選全部時照常顯示，但不產生篩選按鈕。",
+            value: "",
+            url: "https://news.example.com/theme-x",
+            src: "工商時報",
+            level: "第三方",
+            verify: false,
+          },
+        ],
+      },
+    };
+
+    // 先將 selectedIntelTheme 設為已不存在於 confirmedThemes 的舊題材，驗證 renderIntel 會自動退回 ALL
+    sb.selectedIntelTheme = "歷史舊題材X<svg onload=alert(3)>";
+    sb.currentData = uiDataPocket1;
+    sb.renderIntel(uiDataPocket1);
+    sb.toggleIntelCode("1111");
+
+    assert.equal(sb.selectedIntelTheme, "ALL", "原選題材不在 confirmedThemes 中時，必須自動退回 ALL");
+
+    const intelHtml = getEl("intel-list").innerHTML;
+    const holdHtml = getEl("stock-list").innerHTML;
+
+    // 檢查各卡角色標籤：1111 與 5555 為「持股」；3333 為「觀察」；2222 與 4444 為「非持股」（.u6-role-other）
+    assert.ok(
+      intelHtml.includes('<span class="u6-stock-code">1111</span><span class="u6-role-chip u6-role-hold">持股</span>'),
+      "錢袋 1 持股 1111 應顯示『持股』"
+    );
+    assert.ok(
+      intelHtml.includes('<span class="u6-stock-code">5555</span><span class="u6-role-chip u6-role-hold">持股</span>'),
+      "錢袋 2 持股 5555 在錢袋 1 視角下仍應顯示『持股』"
+    );
+    assert.ok(
+      intelHtml.includes('<span class="u6-stock-code">3333</span><span class="u6-role-chip u6-role-watch">觀察</span>'),
+      "啟用觀察股 3333 應顯示『觀察』"
+    );
+    assert.ok(
+      intelHtml.includes('<span class="u6-stock-code">2222</span><span class="u6-role-chip u6-role-other">非持股</span>'),
+      "已出清 2222 應顯示灰色『非持股』標籤 (.u6-role-other)，不得為『觀察』"
+    );
+    assert.ok(
+      intelHtml.includes('<span class="u6-stock-code">4444</span><span class="u6-role-chip u6-role-other">非持股</span>'),
+      "停用觀察股 4444 應顯示灰色『非持股』標籤 (.u6-role-other)"
+    );
+    assert.ok(
+      intelHtml.includes("已出清股的歷史情報內容照常顯示，但卡頭標為非持股。"),
+      "非持股卡片的情報內容應照常顯示不丟資料"
+    );
+
+    // 檢查同題材列表不含 2222 與 4444
+    assert.ok(
+      intelHtml.includes("🏷 同題材（共用題材A）｜持股：1111 台泥特、5555 鴻海特　觀察：3333 奇鋐特"),
+      "同題材列表只含目前對象 1111、5555（持股）與 3333（觀察）"
+    );
+
+    // 檢查題材篩選列：只含「全部題材」與「🏷 共用題材A」，不含「歷史舊題材X」；但「歷史舊題材X」的題材消息在選「全部」時仍顯示於題材消息區塊
+    const filterBarMatch = intelHtml.match(/<div id="intel-theme-filter"[^>]*>([\s\S]*?)<\/div><div class="intel-sec">/);
+    assert.ok(filterBarMatch, "應渲染題材篩選列");
+    assert.ok(filterBarMatch[1].includes("🏷 共用題材A"), "題材篩選列應包含 confirmedThemes 中的共用題材A");
+    assert.equal(filterBarMatch[1].includes("歷史舊題材X"), false, "題材篩選列不得包含不在 confirmedThemes 中的歷史題材");
+    assert.ok(
+      intelHtml.includes("歷史舊題材X過去新聞結論") && intelHtml.includes("不在 confirmedThemes 中的歷史題材情報，選全部時照常顯示"),
+      "選『全部』時，歷史題材情報仍應照常顯示在題材消息區塊"
+    );
+
+    // 檢查 XSS 跳脫
+    assert.equal(intelHtml.includes("<script>alert(1)</script>"), false, "惡意 script 標籤必須被跳脫");
+    assert.equal(intelHtml.includes("<img src=x onerror=alert(2)>"), false, "惡意 img 標籤必須被跳脫");
+    assert.equal(intelHtml.includes("<svg onload=alert(3)>"), false, "惡意 svg 標籤必須被跳脫");
+    assert.ok(intelHtml.includes("已出清股&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+    // 檢查持股卡情報展開（s29）不受影響
+    assert.ok(
+      holdHtml.includes("台泥特早盤重訊結論") && holdHtml.includes("在情報頁查看 ›"),
+      "持股卡情報展開 (toggleIntelCode) 應照常運作不受影響"
+    );
+  }
+});
+
+test("s30f 修正驗證：holdingCodes 由同一次回應提供、撤回舊錢袋快取拼湊與 readDiagnosisForApi_ 跨錢袋混入、collectStage2TargetCodes_ 每次請求只呼叫 1 次", () => {
+  const vm = require("node:vm");
+  const diagHeader = Array.from({ length: 59 }, (_, i) => `COL_${i + 1}`);
+  const makeDiagRow = (code, name) => {
+    const r = Array.from({ length: 59 }, () => "");
+    r[0] = code;
+    r[1] = name;
+    r[2] = "上市";
+    r[3] = "2026/12/06";
+    r[4] = 500;
+    r[29] = "立 2（試單）";
+    r[30] = "無";
+    r[34] = "2026/12/06 15:10:00";
+    return r;
+  };
+
+  const { ctx } = loadBackend({
+    sheets: {
+      持股: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+        ["1111", "台泥特", 500000, 1000, 500, 520, 20000, 0.04],
+      ],
+      持股2: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+        ["5555", "鴻海特", 200000, 1000, 200, 210, 10000, 0.05],
+      ],
+      觀察清單: [
+        ["代號", "名稱", "加入日", "加入理由", "所屬題材", "預計進場價", "備註", "啟用"],
+        ["3333", "奇鋐特", "2026/12/01", "散熱", "水冷散熱", 600, "", "Y"],
+      ],
+      技術體檢: [
+        diagHeader,
+        makeDiagRow("1111", "台泥特"),
+        makeDiagRow("5555", "鴻海特"),
+        makeDiagRow("2222", "已出清股"),
+        makeDiagRow("3333", "奇鋐特"),
+      ],
+      題材對照: [
+        ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "使用者自訂欄J"],
+        ["'1111", "台泥特", "上市", "水泥工業", "低碳水泥", "使用者", "已確認", "2026/12/06", "TCC", "備註1"],
+        ["'2222", "已出清股", "上市", "電子零組件業", "歷史題材", "使用者", "已確認", "2026/12/01", "SOLD CORP", "備註2"],
+      ],
+    },
+  });
+
+  // 1. 效能與 API 欄位驗證：
+  //    - 單一錢袋 getMobileWatchlistData(true, "", "1") 中 collectStage2TargetCodes_ 只被呼叫 1 次
+  //    - diagnosis.holdings 恢復原本單一錢袋語意（只含錢袋 1 的 1111，不含錢袋 2 的 5555）
+  //    - result.holdingCodes 則包含錢袋 1 + 錢袋 2 的所有目前持股 ["1111", "5555"]
+  let collectCallCount = 0;
+  const origCollectTargets = ctx.collectStage2TargetCodes_;
+  ctx.collectStage2TargetCodes_ = function (ssArg) {
+    collectCallCount++;
+    return origCollectTargets.call(this, ssArg);
+  };
+
+  collectCallCount = 0;
+  const resPocket1 = ctx.getMobileWatchlistData(true, "", "1");
+  assert.equal(collectCallCount, 1, "一次單一錢袋 getMobileWatchlistData 請求中 collectStage2TargetCodes_ 只能被呼叫 1 次");
+  assert.deepEqual(
+    Array.from(resPocket1.holdingCodes || []),
+    ["1111", "5555"],
+    "單一錢袋回應的 holdingCodes 必須包含錢袋 1 與錢袋 2 的全部目前持股"
+  );
+  assert.deepEqual(
+    Object.keys(resPocket1.diagnosis.holdings).sort(),
+    ["1111"],
+    "diagnosis.holdings 必須恢復單一錢袋語意，錢袋 1 回應只含 1111，不含錢袋 2 的 5555"
+  );
+
+  // 2. 合計模式效能與欄位驗證：
+  //    - 清除節流鎖後呼叫 getMobileWatchlistData(true, "", "combined")，collectStage2TargetCodes_ 同樣只被呼叫 1 次
+  ctx.CacheService.getScriptCache().removeAll([
+    "MOBILE_DASHBOARD_FORCE_LOCK_1",
+    "MOBILE_DASHBOARD_FORCE_LOCK_2",
+    "MOBILE_DASHBOARD_CACHE_V12_1",
+    "MOBILE_DASHBOARD_CACHE_V12_2",
+  ]);
+  collectCallCount = 0;
+  const resCombined = ctx.getMobileWatchlistData(true, "", "combined");
+  assert.equal(collectCallCount, 1, "一次合計模式 getMobileWatchlistDataCombined_ 請求中 collectStage2TargetCodes_ 同樣只能被呼叫 1 次");
+  assert.deepEqual(
+    Array.from(resCombined.holdingCodes || []),
+    ["1111", "5555"],
+    "合計模式回應的 holdingCodes 必須包含 ['1111', '5555']"
+  );
+  assert.deepEqual(
+    Object.keys(resCombined.diagnosis.holdings).sort(),
+    ["1111", "5555"],
+    "合計模式的 diagnosis.holdings 應包含兩個錢袋的持股"
+  );
+
+  // 3. 已出清後舊錢袋快取殘留案例（含背景預抓失敗使 dataByPocket["2"] / ["combined"] 仍留有 2222）：
+  //    - 最新回應的 holdingCodes (["1111"]) 與 stocks ([{ code: "1111" }]) 都沒有 2222
+  //    - 但舊 dataByPocket、甚至舊 diagnosis.holdings 與 themes.themeStocks 仍殘留 2222，且 2222 有舊情報
+  //    -> 2222 必須判為「其他」（卡頭顯示「非持股」），絕不可因舊 dataByPocket 殘留而被標回「持股」
+  {
+    const staleDataTest = {
+      today: "2026/12/06",
+      pocket: "1",
+      holdingCodes: ["1111"],
+      stocks: [{ code: "1111", name: "台泥特", sharesNum: 1000 }],
+      watchlist: [{ code: "3333", name: "奇鋐特", enabled: "Y" }],
+      dataByPocket: {
+        "1": { stocks: [{ code: "1111", name: "台泥特", sharesNum: 1000 }] },
+        "2": { stocks: [{ code: "2222", name: "已出清股", sharesNum: 1000 }] },
+        combined: {
+          stocks: [
+            { code: "1111", name: "台泥特", sharesNum: 1000 },
+            { code: "2222", name: "已出清股", sharesNum: 1000 },
+          ],
+        },
+      },
+      diagnosis: {
+        holdings: {
+          "1111": { code: "1111", name: "台泥特" },
+          "2222": { code: "2222", name: "已出清股" },
+        },
+      },
+      themes: {
+        items: [],
+        confirmedThemes: ["歷史題材"],
+        themeStocks: {
+          歷史題材: [{ code: "2222", name: "已出清股", role: "持股" }],
+        },
+        codeThemes: {},
+      },
+      intel: {
+        date: "2026/12/06",
+        items: [
+          {
+            cat: "個股",
+            code: "2222",
+            name: "已出清股",
+            date: "2026/12/05",
+            title: "已出清股舊情報標題",
+            origTitle: "已出清股原標題",
+            summary: "2222 剛從錢袋 2 賣出，其他錢袋舊快取尚未刷新或預抓失敗。",
+            level: "第三方",
+            verify: false,
+          },
+        ],
+      },
+    };
+
+    const cards = Array.from(ctx.buildIntelStockCards_(staleDataTest, "2026/12/06"));
+    const c2222 = cards.find((c) => c.code === "2222");
+    assert.ok(c2222, "應包含 2222 的情報卡");
+    assert.equal(c2222.role, "其他", "即使舊 dataByPocket / diagnosis / themeStocks 殘留 2222，只要本次 holdingCodes 與 stocks 無 2222，角色必須是『其他』");
+    assert.equal(c2222.isHolding, false);
+    assert.equal(c2222.isWatchlist, false);
+  }
+
+  // 4. 切在錢袋 1 時：
+  //    - 錢袋 2 剛新增、尚無體檢紀錄也無題材對照的股票 5555 在 holdingCodes 中 -> 5555 為「持股」
+  //    - 舊版快取回應無 holdingCodes 欄位 -> 退回只看 data.stocks，不拋錯
+  {
+    const fullHtml = ctx.buildMobileAppHtml(null, true);
+    const scriptMatch = fullHtml.match(/<script>([\s\S]*?)<\/script>/);
+    const elements = {};
+    const getEl = (id) => {
+      if (!elements[id]) {
+        elements[id] = {
+          id,
+          innerHTML: "",
+          style: {},
+          offsetParent: null,
+          getBoundingClientRect: () => ({ top: 0 }),
+          classList: { toggle: () => {} },
+          querySelectorAll: () => [],
+        };
+      }
+      return elements[id];
+    };
+    const sb = {
+      console, Date, Math, JSON, String, Number, Boolean, Array, Object, RegExp, Error,
+      parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
+      setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+      location: { hash: "", pathname: "/realstock.html", search: "" },
+      history: { replaceState: () => {} },
+      window: { innerHeight: 800, scrollTo: () => {}, addEventListener: () => {} },
+      document: {
+        visibilityState: "hidden",
+        body: { classList: { toggle: () => {} } },
+        addEventListener: () => {},
+        getElementById: getEl,
+        querySelector: () => ({ innerText: "", textContent: "", style: {}, querySelectorAll: () => [] }),
+        querySelectorAll: () => [],
+      },
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    };
+    sb.window.document = sb.document;
+    vm.createContext(sb);
+    vm.runInContext(scriptMatch[1], sb);
+
+    // 模擬瀏覽器端全域 dataByPocket 殘留已出清的 2222（例如背景預抓失敗）
+    sb.dataByPocket = {
+      "2": { stocks: [{ code: "2222", name: "已出清股", sharesNum: 1000 }] },
+      combined: { stocks: [{ code: "2222", name: "已出清股", sharesNum: 1000 }] },
+    };
+
+    const pocket1WithNewP2Holding = {
+      today: "2026/12/06",
+      pocket: "1",
+      holdingCodes: ["1111", "5555"], // 5555 為錢袋 2 剛新增持股，無 diagnosis 也無題材對照
+      stocks: [{ code: "1111", name: "台泥特", sharesNum: 1000 }],
+      watchlist: [{ code: "3333", name: "奇鋐特", enabled: "Y" }],
+      diagnosis: { holdings: { "1111": { code: "1111", name: "台泥特" } } },
+      themes: { items: [], confirmedThemes: [], themeStocks: {}, codeThemes: {} },
+      intel: {
+        date: "2026/12/06",
+        items: [
+          {
+            cat: "個股",
+            code: "5555",
+            name: "新買進股",
+            date: "2026/12/06",
+            title: "錢袋2新買進股消息",
+            origTitle: "錢袋2新買進股原標題",
+            summary: "無體檢無題材但位於 holdingCodes 中。",
+            level: "第三方",
+            verify: false,
+          },
+          {
+            cat: "個股",
+            code: "2222",
+            name: "已出清股",
+            date: "2026/12/05",
+            title: "已出清股舊消息",
+            origTitle: "已出清股原標題",
+            summary: "dataByPocket 雖殘留 2222，但本次 holdingCodes 無 2222。",
+            level: "第三方",
+            verify: false,
+          },
+        ],
+      },
+    };
+
+    sb.renderIntel(pocket1WithNewP2Holding);
+    const htmlWithHoldingCodes = getEl("intel-list").innerHTML;
+    assert.ok(
+      htmlWithHoldingCodes.includes('<span class="u6-stock-code">5555</span><span class="u6-role-chip u6-role-hold">持股</span>'),
+      "錢袋 2 剛新增、無體檢也無題材的 5555 在 holdingCodes 中，必須標為『持股』"
+    );
+    assert.ok(
+      htmlWithHoldingCodes.includes('<span class="u6-stock-code">2222</span><span class="u6-role-chip u6-role-other">非持股</span>'),
+      "即使全域 dataByPocket 殘留 2222，只要本次回應 holdingCodes 與 stocks 無 2222，必須標為『非持股』"
+    );
+
+    // 舊版快取回應無 holdingCodes 欄位 -> 退回只看 data.stocks，不拋錯
+    const legacyResponseNoHoldingCodes = {
+      today: "2026/12/06",
+      pocket: "1",
+      // 無 holdingCodes
+      stocks: [{ code: "1111", name: "台泥特", sharesNum: 1000 }],
+      watchlist: [],
+      themes: { items: [], confirmedThemes: [], themeStocks: {}, codeThemes: {} },
+      intel: {
+        date: "2026/12/06",
+        items: [
+          {
+            cat: "個股",
+            code: "1111",
+            name: "台泥特",
+            date: "2026/12/06",
+            title: "台泥特消息",
+            origTitle: "台泥特原標題",
+            summary: "位於 data.stocks 中。",
+            level: "第三方",
+            verify: false,
+          },
+          {
+            cat: "個股",
+            code: "5555",
+            name: "鴻海特",
+            date: "2026/12/06",
+            title: "鴻海特消息",
+            origTitle: "鴻海特原標題",
+            summary: "舊回應無 holdingCodes 時退回只看 data.stocks。",
+            level: "第三方",
+            verify: false,
+          },
+        ],
+      },
+    };
+    const legacyCards = Array.from(sb.buildIntelStockCards_(legacyResponseNoHoldingCodes, "2026/12/06"));
+    const leg1111 = legacyCards.find((c) => c.code === "1111");
+    const leg5555 = legacyCards.find((c) => c.code === "5555");
+    assert.equal(leg1111.role, "持股", "舊回應無 holdingCodes 時，data.stocks 中的 1111 應為『持股』");
+    assert.equal(leg5555.role, "其他", "舊回應無 holdingCodes 時，不在 data.stocks 中的 5555 退回為『其他』且不拋錯");
+  }
+});
+
+test("s30g 修正驗證：角色判斷以 holdingCodes 為準（不與舊快取 stocks 取聯集）且 buildThemesForApi_ 有 preloadedTargets 時只依 preloadedTargets 判斷", () => {
+  const vm = require("node:vm");
+  const { ctx, sheetMap } = loadBackend({
+    sheets: {
+      持股: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+        ["1111", "台泥特", 500000, 1000, 500, 520, 20000, 0.04],
+      ],
+      持股2: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+        ["2222", "已出清股", 300000, 1000, 300, 310, 10000, 0.033],
+      ],
+      觀察清單: [
+        ["代號", "名稱", "加入日", "加入理由", "所屬題材", "預計進場價", "備註", "啟用"],
+        ["4444", "舊觀察股", "2026/12/01", "散熱", "共用題材A", 600, "", "Y"],
+      ],
+      題材對照: [
+        ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "使用者自訂欄J"],
+        ["'1111", "台泥特", "上市", "水泥工業", "共用題材A", "使用者", "已確認", "2026/12/06", "TCC", "備註1"],
+        ["'2222", "已出清股", "上市", "電子零組件業", "共用題材A、已出清獨有題材B", "使用者", "已確認", "2026/12/06", "SOLD CORP", "備註2"],
+        ["'3333", "新買進股", "上市", "電腦及週邊設備業", "共用題材A", "使用者", "已確認", "2026/12/06", "NEW BUY CORP", "備註3"],
+        ["'4444", "舊觀察股", "上市", "其他電子業", "觀察獨有題材C", "使用者", "已確認", "2026/12/06", "WATCH CORP", "備註4"],
+      ],
+    },
+  });
+
+  // 步驟 1：先強制刷新錢袋 1 與錢袋 2，建立 60/90 秒錢袋快取（此時錢袋 2 快取的 stocks 含 2222、watchlist 含啟用的 4444）
+  ctx.getMobileWatchlistData(true, "", "1");
+  ctx.getMobileWatchlistData(true, "", "2");
+
+  // 步驟 2：工作表發生異動（2222 出清、錢袋 2 新買進 3333、4444 觀察股改為停用 N），但錢袋快取尚未過期
+  sheetMap["持股2"]._data.splice(2, 1, ["3333", "新買進股", 600000, 1000, 600, 615, 15000, 0.025]);
+  sheetMap["觀察清單"]._data.splice(1, 1, ["4444", "舊觀察股", "2026/12/01", "散熱", "共用題材A", 600, "", "N"]);
+
+  // 步驟 3：以「合計模式、非強制更新 (forceRefresh = false)」呼叫 API
+  const combRes = ctx.getMobileWatchlistData(false, "", "combined");
+
+  // 確認錢袋快取確實仍留有舊的 2222（且尚無 3333），而 holdingCodes 為最新讀取的 ["1111", "3333"]
+  assert.deepEqual(
+    Array.from(combRes.stocks, (s) => s.code),
+    ["1111", "2222"],
+    "快取未過期時，合計模式的 stocks 來自錢袋快取（仍含 2222、尚無 3333）"
+  );
+  assert.deepEqual(
+    Array.from(combRes.holdingCodes || []),
+    ["1111", "3333"],
+    "合計模式的 holdingCodes 為當次最新讀取的 ['1111', '3333']（不含已出清 2222，含新買進 3333）"
+  );
+
+  // 檢查後端題材 API (buildThemesForApi_ 有傳 preloadedTargets)：
+  // - 不把舊快取 stocks 的 2222 列為持股，2222 獨有的「已出清獨有題材B」也不出現
+  // - 不把舊快取 watchlist 的已停用 4444 列為觀察，4444 獨有的「觀察獨有題材C」也不出現
+  // - 新買進 3333 會正確列為「共用題材A」的持股
+  assert.deepEqual(
+    Array.from(combRes.themes.confirmedThemes),
+    ["共用題材A"],
+    "題材 API 不得出現已出清 2222 獨有的『已出清獨有題材B』或已停用 4444 的『觀察獨有題材C』"
+  );
+  assert.deepEqual(
+    Array.from(combRes.themes.themeStocks["共用題材A"], (p) => `${p.code}:${p.role}`),
+    ["1111:持股", "3333:持股"],
+    "題材 API 的同題材列表只含目前持股 1111 與新買進 3333，不含舊快取 stocks 中的 2222"
+  );
+
+  // 步驟 4：加上情報項目後驗證 buildIntelStockCards_ 與前端 renderIntel
+  combRes.today = "2026/12/06";
+  combRes.intel = {
+    date: "2026/12/06",
+    items: [
+      {
+        cat: "個股",
+        code: "1111",
+        name: "台泥特",
+        date: "2026/12/06",
+        title: "台泥特今日消息",
+        origTitle: "台泥特原標題",
+        summary: "目前持股 1111。",
+        level: "第三方",
+        verify: false,
+      },
+      {
+        cat: "個股",
+        code: "2222",
+        name: "已出清股",
+        date: "2026/12/05",
+        title: "已出清股舊消息",
+        origTitle: "已出清股原標題",
+        summary: "雖然舊快取 stocks 還有 2222，但 holdingCodes 沒有 2222，應為其他（非持股）。",
+        level: "第三方",
+        verify: false,
+      },
+      {
+        cat: "個股",
+        code: "3333",
+        name: "新買進股",
+        date: "2026/12/06",
+        title: "新買進股今日消息",
+        origTitle: "新買進股原標題",
+        summary: "雖然舊快取 stocks 沒有 3333，但 holdingCodes 有 3333，應為持股。",
+        level: "第三方",
+        verify: false,
+      },
+    ],
+  };
+
+  const cards = Array.from(ctx.buildIntelStockCards_(combRes, "2026/12/06"));
+  const c1111 = cards.find((c) => c.code === "1111");
+  const c2222 = cards.find((c) => c.code === "2222");
+  const c3333 = cards.find((c) => c.code === "3333");
+  assert.equal(c1111.role, "持股");
+  assert.equal(c1111.name, "台泥特", "holdingCodes 中的持股可從 stocks 補齊顯示名稱");
+  assert.equal(c2222.role, "其他", "錢袋快取 stocks 雖有已出清 2222，但 holdingCodes 沒有 -> 情報卡上 2222 必須是『其他』");
+  assert.equal(c2222.isHolding, false);
+  assert.equal(c3333.role, "持股", "舊快取 stocks 雖無新買進 3333，但 holdingCodes 有 -> 情報卡上 3333 必須是『持股』");
+  assert.equal(c3333.isHolding, true);
+
+  // 驗證前端 realstock.html 渲染結果與無 holdingCodes 舊版回應退回行為
+  const fullHtml = ctx.buildMobileAppHtml(null, true);
+  const scriptMatch = fullHtml.match(/<script>([\s\S]*?)<\/script>/);
+  const elements = {};
+  const getEl = (id) => {
+    if (!elements[id]) {
+      elements[id] = {
+        id,
+        innerHTML: "",
+        style: {},
+        offsetParent: null,
+        getBoundingClientRect: () => ({ top: 0 }),
+        classList: { toggle: () => {} },
+        querySelectorAll: () => [],
+      };
+    }
+    return elements[id];
+  };
+  const sb = {
+    console, Date, Math, JSON, String, Number, Boolean, Array, Object, RegExp, Error,
+    parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
+    setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+    location: { hash: "", pathname: "/realstock.html", search: "" },
+    history: { replaceState: () => {} },
+    window: { innerHeight: 800, scrollTo: () => {}, addEventListener: () => {} },
+    document: {
+      visibilityState: "hidden",
+      body: { classList: { toggle: () => {} } },
+      addEventListener: () => {},
+      getElementById: getEl,
+      querySelector: () => ({ innerText: "", textContent: "", style: {}, querySelectorAll: () => [] }),
+      querySelectorAll: () => [],
+    },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  };
+  sb.window.document = sb.document;
+  vm.createContext(sb);
+  vm.runInContext(scriptMatch[1], sb);
+
+  sb.renderIntel(combRes);
+  const intelHtml = getEl("intel-list").innerHTML;
+  assert.ok(
+    intelHtml.includes('<span class="u6-stock-code">2222</span><span class="u6-role-chip u6-role-other">非持股</span>'),
+    "前端渲染：舊快取 stocks 雖有 2222 但 holdingCodes 無 2222 時，卡頭必須顯示『非持股』"
+  );
+  assert.ok(
+    intelHtml.includes('<span class="u6-stock-code">3333</span><span class="u6-role-chip u6-role-hold">持股</span>'),
+    "前端渲染：舊快取 stocks 雖無 3333 但 holdingCodes 有 3333 時，卡頭必須顯示『持股』"
+  );
+
+  // 舊版回應沒有 holdingCodes 時，退回依 stocks 判斷
+  const legacyNoHoldingCodes = Object.assign({}, combRes);
+  delete legacyNoHoldingCodes.holdingCodes;
+  const legacyCards = Array.from(sb.buildIntelStockCards_(legacyNoHoldingCodes, "2026/12/06"));
+  assert.equal(legacyCards.find((c) => c.code === "2222").role, "持股", "無 holdingCodes 的舊版回應退回依 stocks 判斷");
+  assert.equal(legacyCards.find((c) => c.code === "3333").role, "其他", "無 holdingCodes 的舊版回應中不在 stocks 的 3333 為『其他』");
 });

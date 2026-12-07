@@ -364,6 +364,7 @@
     .u6-role-chip { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 6px; }
     .u6-role-hold { color: #93c5fd; background: rgba(37,99,235,0.18); border: 1px solid rgba(59,130,246,0.4); }
     .u6-role-watch { color: #fcd34d; background: rgba(217,119,6,0.16); border: 1px solid rgba(245,158,11,0.4); }
+    .u6-role-other { color: #94a3b8; background: rgba(71,85,105,0.22); border: 1px solid #475569; }
     .u6-theme-chip { font-size: 10px; padding: 1px 6px; border-radius: 8px; color: #cbd5e1; border: 1px solid #334155; background: rgba(30,41,59,0.5); }
     .u6-theme-chip.pending { border-style: dashed; color: #94a3b8; border-color: #475569; }
     .u6-metric-line { font-size: 12px; color: #cbd5e1; padding: 3px 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
@@ -392,6 +393,7 @@
     .u6-news-sum.clamped { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
     .u6-badge-off { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 6px; color: #4ade80; border: 1px solid #166534; background: rgba(22,101,52,0.18); }
     .u6-badge-verify { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 6px; color: #fbbf24; border: 1px solid #92400e; background: rgba(146,64,14,0.2); }
+    .u6-badge-en { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 6px; color: #94a3b8; border: 1px solid #475569; background: rgba(71,85,105,0.22); }
     .u6-notice-resolved { background: #11151f; border: 1px dashed #2e384d; border-radius: 8px; padding: 6px 9px; margin-bottom: 5px; font-size: 12px; color: #94a3b8; cursor: pointer; }
     .u6-notice-unresolved { background: rgba(127,29,29,0.22); border: 1px solid rgba(239,68,68,0.45); border-left: 3px solid #ef4444; border-radius: 8px; padding: 7px 9px; margin-bottom: 6px; }
     .u6-other-box { background: #141721; border: 1px dashed #2e384d; border-radius: 9px; padding: 7px 10px; margin-bottom: 10px; }
@@ -676,6 +678,12 @@
     body.theme-paper .u6-role-watch, body.theme-paper .u6-badge-verify {
       color: #8a4b00; border-color: rgba(217, 119, 6, 0.4); background: rgba(217, 119, 6, 0.12);
     }
+    body.theme-paper .u6-badge-en {
+      color: #75684a; border-color: #d9cdb0; background: rgba(138, 124, 92, 0.12);
+    }
+    body.theme-paper .u6-role-other {
+      color: #75684a; border-color: #d9cdb0; background: rgba(138, 124, 92, 0.12);
+    }
     body.theme-paper .u6-theme-chip { color: #2b2418; border-color: #e6dabd; background: #f6efdc; }
     body.theme-paper .u6-theme-chip.pending { color: #75684a; border-color: #d9cdb0; background: rgba(122, 82, 48, 0.06); }
     body.theme-paper .u6-metric-label, body.theme-paper .u6-news-orig,
@@ -738,7 +746,7 @@
   <div class="header-bar">
     <div class="app-title-wrap">
       <div class="app-title">📊 即時持股看盤</div>
-      <span id="app-version-label" class="app-version">v2026.12.06-3</span>
+      <span id="app-version-label" class="app-version">v2026.12.07-4</span>
     </div>
     <div style="display:flex;gap:6px;align-items:center;flex-shrink:0">
       <div class="status-col">
@@ -908,7 +916,7 @@
 
   <script>
     var currentData = null;
-    var PAGE_APP_VERSION = "2026.12.06-3";
+    var PAGE_APP_VERSION = "2026.12.07-4";
     var FIXED_API_URL = "https://script.google.com/macros/s/AKfycbxurgUKVPtpP68JlUnuDN_fmCbm86KE16bj8wiP4_eO3_7dCArHFMhWesf96AbBO_HF/exec"; /* 獨立網頁版固定連線網址 */
     function parseAppVersion_(verStr) {
   if (typeof verStr !== "string") return null;
@@ -1763,6 +1771,16 @@
     needsClamp: true
   };
 }
+    function isEnglishNewsTitle_(origTitle) {
+  var s = String(origTitle === undefined || origTitle === null ? "" : origTitle);
+  var nonWs = s.replace(/\s+/g, "");
+  if (!nonWs.length) return false;
+  if (/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f\uac00-\ud7af]/.test(nonWs)) {
+    return false;
+  }
+  var letters = (nonWs.match(/[A-Za-z]/g) || []).length;
+  return (letters / nonWs.length) >= 0.6;
+}
     function evaluateIntelNoticesResolution_(allItems) {
   var list = Array.isArray(allItems) ? allItems : [];
   var summaryWrites = [];
@@ -1858,13 +1876,14 @@
   var ensureCard = function(code, name, role) {
     var c = normCode(code);
     if (!c) return null;
+    var normRole = (role === "持股" || role === "觀察") ? role : "其他";
     if (!byCode[c]) {
       byCode[c] = {
         code: c,
         name: String(name || "").trim(),
-        isHolding: role === "持股",
-        isWatchlist: role === "觀察",
-        role: role || "持股",
+        isHolding: normRole === "持股",
+        isWatchlist: normRole === "觀察",
+        role: normRole,
         themes: [],
         instItem: null,
         instLine: null,
@@ -1885,10 +1904,10 @@
       order.push(c);
     } else {
       if (name && !byCode[c].name) byCode[c].name = String(name).trim();
-      if (role === "持股") {
+      if (normRole === "持股") {
         byCode[c].isHolding = true;
         byCode[c].role = "持股";
-      } else if (role === "觀察") {
+      } else if (normRole === "觀察") {
         byCode[c].isWatchlist = true;
         if (!byCode[c].isHolding) byCode[c].role = "觀察";
       }
@@ -1896,11 +1915,30 @@
     return byCode[c];
   };
 
+  // s30g §1：data.holdingCodes 為陣列時，持股集合只用它（僅從 stocks 補顯示名稱）；無 holdingCodes 時（舊版回應）才退回 data.stocks
+  var stockNameByCode = {};
   stocks.forEach(function(s) {
-    if (s && s.code) ensureCard(s.code, s.name, "持股");
+    if (!s || !s.code) return;
+    var sc = normCode(s.code);
+    if (sc && s.name && !stockNameByCode[sc]) stockNameByCode[sc] = String(s.name).trim();
   });
+  if (Array.isArray(d.holdingCodes)) {
+    d.holdingCodes.forEach(function(hc) {
+      var c = normCode(hc);
+      if (c) ensureCard(c, stockNameByCode[c] || "", "持股");
+    });
+  } else {
+    stocks.forEach(function(s) {
+      if (!s || !s.code) return;
+      if (s.sharesNum !== undefined && s.sharesNum !== null && Number(s.sharesNum) <= 0) return;
+      ensureCard(s.code, s.name, "持股");
+    });
+  }
+
   watchlist.forEach(function(w) {
-    if (w && w.code) ensureCard(w.code, w.name, "觀察");
+    if (!w || !w.code) return;
+    if (w.enabled === false || String(w.enabled || "").trim().toUpperCase() === "N") return;
+    ensureCard(w.code, w.name, "觀察");
   });
 
   // 掛載個股題材（已確認：實線邊框；AI 建議待確認：虛線邊框 + ?）
@@ -1917,12 +1955,13 @@
     var title = String(it.title || "").trim();
     if (title.indexOf("【通知】") === 0 || it.part === "通知") return;
     if (it.cat === "個股" || it.cat === "三大法人" || it.cat === "月營收" || it.cat === "待查證" || it.cat === "股癌" || it.cat === "交叉比對") {
-      ensureCard(c, it.name, "觀察");
+      ensureCard(c, it.name, "其他");
     }
   });
 
   order.forEach(function(c) {
     var card = byCode[c];
+    if (card.role === "其他") return;
     var seenTheme = {};
     var addCardTheme = function(thName, isConfirmed) {
       var tn = String(thName || "").trim();
@@ -2556,6 +2595,9 @@
       var badgeHtml = bType === "official"
         ? '<span class="u6-badge-off">官方</span>'
         : '<span class="u6-badge-verify">' + esc(bLabel) + '</span>';
+      var enBadge = isEnglishNewsTitle_(n.origTitle)
+        ? '<span class="u6-badge-en">英文</span>'
+        : '';
       var sDate = n.shortDate || (n.date ? (String(n.date).length >= 10 ? String(n.date).slice(5) : String(n.date)) : "");
       var oldDateBadge = (n.isToday === false && sDate)
         ? '<span class="chip" style="font-size:10px">' + esc(sDate) + '</span>'
@@ -2578,7 +2620,7 @@
         ? '<div class="intel-meta"><a href="' + esc(n.url) + '" target="_blank" rel="noopener noreferrer">' + esc(n.src || "來源") + ' ↗</a></div>'
         : (n.src ? '<div class="intel-meta"><span class="chip">' + esc(n.src) + '</span></div>' : '');
       return '<div class="u6-news-item">' +
-        '<div class="u6-news-head">' + oldDateBadge + badgeHtml + '<span class="u6-news-title">' + esc(n.title) + '</span>' + valBadge + '</div>' +
+        '<div class="u6-news-head">' + oldDateBadge + badgeHtml + enBadge + '<span class="u6-news-title">' + esc(n.title) + '</span>' + valBadge + '</div>' +
         origHtml + sumHtml + linkHtml +
       '</div>';
     }
@@ -2624,7 +2666,8 @@
     }
 
     function renderIntelStockCardHtml_(c) {
-      var roleCls = c.role === "持股" ? "u6-role-hold" : "u6-role-watch";
+      var roleCls = c.role === "持股" ? "u6-role-hold" : (c.role === "觀察" ? "u6-role-watch" : "u6-role-other");
+      var roleLabel = c.role === "持股" ? "持股" : (c.role === "觀察" ? "觀察" : "非持股");
       var themeChipsHtml = (c.themes || []).map(function(th) {
         var pCls = th.isConfirmed ? "" : " pending";
         return '<span class="u6-theme-chip' + pCls + '">🏷 ' + esc(th.displayText) + '</span>';
@@ -2648,7 +2691,7 @@
         '<div class="u6-stock-head">' +
           '<span class="u6-stock-name">' + esc(c.name || c.code) + '</span>' +
           '<span class="u6-stock-code">' + esc(c.code) + '</span>' +
-          '<span class="u6-role-chip ' + roleCls + '">' + esc(c.role) + '</span>' +
+          '<span class="u6-role-chip ' + roleCls + '">' + esc(roleLabel) + '</span>' +
           themeChipsHtml +
         '</div>' +
         instHtml +
@@ -2675,17 +2718,11 @@
       }).join("　｜　");
       head.innerHTML = '<span>' + partLine + '</span><span>寫入 ' + esc(data.intel.writtenAt || "") + '</span>';
 
-      // 3-3 題材篩選器與同題材持股/觀察股對應
+      // 3-3 & s30e §2：題材篩選器與同題材持股/觀察股對應（篩選清單只用 themes.confirmedThemes，不把歷史題材情報加回篩選按鈕）
       var themeObj = (data && data.themes) || {};
       var themeStocksMap = themeObj.themeStocks || {};
       var codeThemesMap = themeObj.codeThemes || {};
       var themeList = (themeObj.confirmedThemes || []).slice();
-      allItems.forEach(function(it) {
-        if (it.cat === "題材") {
-          var tName = String(it.name || it.theme || "").trim();
-          if (tName && themeList.indexOf(tName) === -1) themeList.push(tName);
-        }
-      });
       if (selectedIntelTheme !== "ALL" && themeList.indexOf(selectedIntelTheme) === -1) {
         selectedIntelTheme = "ALL";
       }
@@ -2721,10 +2758,12 @@
         if (!peers.length) return "";
         var holdArr = [], watchArr = [];
         peers.forEach(function(p) {
+          if (!p || !p.code) return;
           var lbl = p.code + (p.name ? " " + p.name : "");
-          if (p.role === "觀察") watchArr.push(lbl);
-          else holdArr.push(lbl);
+          if (p.role === "持股") holdArr.push(lbl);
+          else if (p.role === "觀察") watchArr.push(lbl);
         });
+        if (!holdArr.length && !watchArr.length) return "";
         var segs = [];
         if (holdArr.length) segs.push("持股：" + holdArr.join("、"));
         if (watchArr.length) segs.push("觀察：" + watchArr.join("、"));
