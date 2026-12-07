@@ -90,6 +90,15 @@ function createMockSheet(name, rows = [], formulas = null) {
           }
           return rangeObj;
         },
+        setFormulas: (vals) => {
+          for (let r = 0; r < vals.length; r++) {
+            while (data.length <= r0 + r) data.push([]);
+            for (let c = 0; c < vals[r].length; c++) {
+              data[r0 + r][c0 + c] = vals[r][c];
+            }
+          }
+          return rangeObj;
+        },
         setNumberFormat: () => rangeObj,
         setFontWeight: () => rangeObj,
         clearContent: () => {

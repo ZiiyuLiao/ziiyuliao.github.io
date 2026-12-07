@@ -296,6 +296,135 @@ function updateStockWatchlist(isManual) {
   }
 }
 
+/**
+ * s32 §2 純函式：判斷 list 分頁各列是否皆已為今日收盤資料（不依賴 Apps Script 全域）
+ * - 輸入：
+ *   - rows: [[代號, 資料時間, 交易狀態], ...]，原始 getValues() 值
+ *   - todayKey: 台北日期 "yyyy/MM/dd"
+ *   - formatDateFnOpt: 選填，格式化 Date 物件之函式 (date, tz, fmt) -> string；未傳入時使用內建 UTC+8 台北時區換算
+ * - 回傳：{ complete: boolean, total: number, done: number, pending: number }（只有計數，不回傳代號清單）
+ */
+function isListCloseDataComplete_(rows, todayKey, formatDateFnOpt) {
+  var list = Array.isArray(rows) ? rows : [];
+  var mToday = String(todayKey === null || todayKey === undefined ? "" : todayKey)
+    .trim()
+    .match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
+  var normTodayYmd = "";
+  var normTodayMd = "";
+  if (mToday) {
+    var ty = mToday[1];
+    var tm = ("0" + parseInt(mToday[2], 10)).slice(-2);
+    var td = ("0" + parseInt(mToday[3], 10)).slice(-2);
+    normTodayYmd = ty + "/" + tm + "/" + td;
+    normTodayMd = tm + "/" + td;
+  }
+
+  var formatTaipeiDateObj = function(dt) {
+    if (typeof formatDateFnOpt === "function") {
+      var ymdStr = String(formatDateFnOpt(dt, "Asia/Taipei", "yyyy/MM/dd") || "").trim();
+      var hhmmStr = String(formatDateFnOpt(dt, "Asia/Taipei", "HHmm") || "").trim();
+      return { ymd: ymdStr, hhmm: parseInt(hhmmStr, 10) };
+    }
+    var ms = dt.getTime();
+    if (!isFinite(ms)) return { ymd: "", hhmm: NaN };
+    // 台北時區固定為 UTC+8（無日光節約時間），以純 JS 計算避免依賴 Apps Script 全域
+    var tpe = new Date(ms + 8 * 3600000);
+    var y = tpe.getUTCFullYear();
+    var m = ("0" + (tpe.getUTCMonth() + 1)).slice(-2);
+    var d = ("0" + tpe.getUTCDate()).slice(-2);
+    var hh = tpe.getUTCHours();
+    var mm = tpe.getUTCMinutes();
+    return {
+      ymd: y + "/" + m + "/" + d,
+      hhmm: hh * 100 + mm
+    };
+  };
+
+  var total = 0;
+  var done = 0;
+  var pending = 0;
+
+  for (var i = 0; i < list.length; i++) {
+    var r = list[i];
+    if (!Array.isArray(r)) continue;
+    var rawCode = r[0];
+    var code = (rawCode !== null && rawCode !== undefined)
+      ? String(rawCode).replace(/^'+/, "").trim()
+      : "";
+    if (!code) continue; // 代號空白的列略過，不計入
+
+    total++;
+    if (!normTodayYmd) {
+      pending++;
+      continue;
+    }
+
+    var rawTime = r[1];
+    var rawStatus = r[2];
+    var status = (rawStatus !== null && rawStatus !== undefined)
+      ? String(rawStatus).replace(/^'+/, "").trim()
+      : "";
+    if (status !== "收盤") {
+      pending++;
+      continue;
+    }
+
+    var isRowDone = false;
+    var isDateObj = (rawTime instanceof Date) ||
+      (rawTime && Object.prototype.toString.call(rawTime) === "[object Date]" && typeof rawTime.getTime === "function");
+
+    if (isDateObj) {
+      var dtInfo = formatTaipeiDateObj(rawTime);
+      if (dtInfo.ymd && /^\d{4}\/\d{2}\/\d{2}$/.test(dtInfo.ymd) && isFinite(dtInfo.hhmm)) {
+        if (dtInfo.ymd === normTodayYmd && dtInfo.hhmm >= 1330) {
+          isRowDone = true;
+        } else if (dtInfo.ymd < normTodayYmd) {
+          // 交易狀態 === "收盤" 且資料時間的日期早於今天（停牌或當日無成交）
+          isRowDone = true;
+        }
+      }
+    } else if (typeof rawTime === "string") {
+      var timeStr = rawTime.replace(/^'+/, "").trim();
+      var mTime = timeStr.match(/^(\d{1,2})\/(\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+      if (mTime) {
+        var mon = parseInt(mTime[1], 10);
+        var day = parseInt(mTime[2], 10);
+        var hr = parseInt(mTime[3], 10);
+        var min = parseInt(mTime[4], 10);
+        var sec = mTime[5] !== undefined ? parseInt(mTime[5], 10) : 0;
+        var maxDayInMonth = (mon === 2)
+          ? 29
+          : ((mon === 4 || mon === 6 || mon === 9 || mon === 11) ? 30 : 31);
+        if (mon >= 1 && mon <= 12 && day >= 1 && day <= maxDayInMonth && hr >= 0 && hr <= 23 && min >= 0 && min <= 59 && sec >= 0 && sec <= 59) {
+          var rowMd = ("0" + mon).slice(-2) + "/" + ("0" + day).slice(-2);
+          var rowHhmm = hr * 100 + min;
+          if (rowMd === normTodayMd) {
+            if (rowHhmm >= 1330) {
+              isRowDone = true;
+            }
+          } else {
+            // s32b §2：字串沒有年份且資料時間不可能晚於今天，月日不等於今天時一律視為「早於今天」，狀態「收盤」就算完成
+            isRowDone = true;
+          }
+        }
+      }
+    }
+
+    if (isRowDone) {
+      done++;
+    } else {
+      pending++;
+    }
+  }
+
+  return {
+    complete: total > 0 ? (pending === 0) : true,
+    total: total,
+    done: done,
+    pending: pending
+  };
+}
+
 function updateStockWatchlist_(isManual) {
   // D-T3：由每分鐘觸發器在檢查交易時段之前呼叫唯一處理者 processTelegramQueue_（佇列為空時僅讀屬性 TG_QUEUE_PENDING，不開工作表）
   if (typeof processTelegramQueue_ === "function") {
@@ -325,6 +454,7 @@ function updateStockWatchlist_(isManual) {
   //    之後就不會再更新，導致網頁上顯示的 VIX 跟 TAIFEX 官網最終收盤值對不起來。
   //    延後到 13:50，讓最後幾輪自動更新有機會抓到已經穩定下來的收盤值。
   var isForcedManual = (isManual === true);
+  var preloadedLColCodes = null;
   if (!isForcedManual) {
     var timeNum = parseInt(Utilities.formatDate(now, "Asia/Taipei", "HHmm"), 10);
     // 註：這裡只用「行事曆」判斷 (isTradingDay_ = 非週末且不在手動列出的休市日)，
@@ -333,9 +463,39 @@ function updateStockWatchlist_(isManual) {
     // 但如果開盤當下外部報價 API 剛好回應延遲/異常，會誤判成休市並整天卡住(已實際發生)。
     // 誤判「休市」擋下所有更新的代價(整天沒資料) > 誤判「開盤」多打幾次 API 的代價，
     // 所以改成預設相信行事曆、放行更新；真正的颱風假只會讓報價長時間不變動，無傷大雅。
-    if (timeNum < 900 || timeNum > 1350 || !isTradingDay_(now)) {
+    if (timeNum < 900 || timeNum > 1459 || !isTradingDay_(now)) {
       Logger.log("非盤中時段或非交易日，跳過自動更新");
       return;
+    }
+    // s32 §1：收盤後報價補抓視窗（交易日 13:51 ~ 14:59）
+    // 節流：只在分鐘數是 5 的倍數時檢查（13:55、14:00、…、14:55，每天最多 13 次）；其他分鐘直接 return，不讀工作表
+    if (timeNum >= 1351) {
+      if ((timeNum % 100) % 5 !== 0) {
+        return;
+      }
+      var catchupLastRow = sheet.getLastRow();
+      if (catchupLastRow < 2) {
+        return;
+      }
+      var catchupRowCount = catchupLastRow - 1;
+      preloadedLColCodes = sheet.getRange(2, 12, catchupRowCount, 1).getValues();
+      var qColTimes = sheet.getRange(2, 17, catchupRowCount, 1).getValues();
+      var amColStatuses = sheet.getRange(2, 39, catchupRowCount, 1).getValues();
+      var checkRows = new Array(catchupRowCount);
+      for (var ci = 0; ci < catchupRowCount; ci++) {
+        checkRows[ci] = [
+          preloadedLColCodes[ci] ? preloadedLColCodes[ci][0] : "",
+          qColTimes[ci] ? qColTimes[ci][0] : "",
+          amColStatuses[ci] ? amColStatuses[ci][0] : ""
+        ];
+      }
+      var todayKey = Utilities.formatDate(now, "Asia/Taipei", "yyyy/MM/dd");
+      var closeCheck = isListCloseDataComplete_(checkRows, todayKey);
+      if (closeCheck.complete) {
+        Logger.log("✅ 收盤後報價檢查：list 分頁已全部為今日收盤資料（共 " + closeCheck.total + " 檔），略過補抓");
+        return;
+      }
+      Logger.log("🔄 收盤後報價補抓：list 分頁尚有 " + closeCheck.pending + "/" + closeCheck.total + " 檔未達今日收盤狀態，執行完整更新");
     }
   }
 
@@ -346,7 +506,9 @@ function updateStockWatchlist_(isManual) {
   if (lastRow < 2) return;
 
   var rowCount = lastRow - 1;
-  var lColCodes = sheet.getRange(2, 12, rowCount, 1).getValues();
+  var lColCodes = (preloadedLColCodes && preloadedLColCodes.length === rowCount)
+    ? preloadedLColCodes
+    : sheet.getRange(2, 12, rowCount, 1).getValues();
 
   // 讀取這次更新「之前」O 欄與 Q~AN 欄的舊值，供個股報價 API 單次抽風(逾時/非200)時 fallback 用：
   // 寧可這一分鐘沿用上一分鐘的舊報價，也不要整列被蓋成 "-"，
