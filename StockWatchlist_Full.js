@@ -493,6 +493,14 @@ function updateStockWatchlist_(isManual) {
       var closeCheck = isListCloseDataComplete_(checkRows, todayKey);
       if (closeCheck.complete) {
         Logger.log("✅ 收盤後報價檢查：list 分頁已全部為今日收盤資料（共 " + closeCheck.total + " 檔），略過補抓");
+        // s32c §2：14:05–14:55 且 list 已是今日收盤資料時，若今天尚未重建今日損益走勢，自動以每分鐘價格重建
+        if (timeNum >= 1405) {
+          try {
+            runAutoIntradayPnlRebuildIfNeeded_(ss, now, todayKey);
+          } catch (eReb) {
+            Logger.log("⚠️ 收盤後今日損益走勢自動重建失敗: " + ((eReb && eReb.message) || eReb));
+          }
+        }
         return;
       }
       Logger.log("🔄 收盤後報價補抓：list 分頁尚有 " + closeCheck.pending + "/" + closeCheck.total + " 檔未達今日收盤狀態，執行完整更新");
@@ -896,7 +904,7 @@ function intradayTimeKey_(val) {
  * 只計算「今日損益」總額與報酬率 (不組裝完整 stocks/companies 等資料)，
  * 供日內快照使用，邏輯與 getMobileWatchlistData 的步驟 2~3 保持一致。
  */
-function computeTodayPnlOnly_(ss, pocketKey) {
+function computeTodayPnlOnly_(ss, pocketKey, todayKeyOpt) {
   var pk = pocketCfg_(pocketKey);
   var listSheet = ss.getSheetByName(CONFIG.LIST_SHEET_NAME);
   var rtQuotes = {};
@@ -914,7 +922,7 @@ function computeTodayPnlOnly_(ss, pocketKey) {
     }
   }
 
-  var todayKeyForPnl = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd");
+  var todayKeyForPnl = todayKeyOpt || Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd");
   var todayBuysByCode = getTodayBuysByCode_(pocketKey, todayKeyForPnl);
 
   var chiguSheet = ss.getSheetByName(pk.holdingsSheet);
@@ -1031,6 +1039,728 @@ function recordIntradaySnapshotManual() {
 function recordIntradaySnapshotManual2() {
   recordIntradaySnapshot_(true, "2");
   SpreadsheetApp.getActiveSpreadsheet().toast("已記錄一筆錢袋2今日損益快照", "完成", 3);
+}
+
+var INTRADAY_REBUILD_DATE_PROP = "INTRADAY_REBUILD_DATE";
+
+/**
+ * s32c §1 & s32d §1 純函式：將今日日期參數正規化為 yyyy/MM/dd（嚴格要求完整日曆年月日，不取字串前綴，不依賴 Apps Script 全域）
+ */
+function normalizePureTaipeiDateKey_(val) {
+  if (!val) return "";
+  if (val instanceof Date || (val && Object.prototype.toString.call(val) === "[object Date]" && typeof val.getTime === "function")) {
+    var ms = val.getTime();
+    if (!isFinite(ms)) return "";
+    var tpe = new Date(ms + 8 * 3600000);
+    return tpe.getUTCFullYear() + "/" + ("0" + (tpe.getUTCMonth() + 1)).slice(-2) + "/" + ("0" + tpe.getUTCDate()).slice(-2);
+  }
+  var m = String(val).trim().match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})$/);
+  if (!m) return "";
+  var y = parseInt(m[1], 10);
+  var mo = parseInt(m[2], 10);
+  var da = parseInt(m[3], 10);
+  if (!isValidCalendarYmd_(y, mo, da)) return "";
+  return m[1] + "/" + ("0" + mo).slice(-2) + "/" + ("0" + da).slice(-2);
+}
+
+/**
+ * s32d §1 純函式：嚴格解析外部 ISO 時間戳（供 NowDate 與原始 DataPrice 共用）
+ * - 格式：^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$
+ * - 必須帶時區 Z 或 ±HH:MM；先確認日曆與時分秒合法並以 new Date() 解析，再換算台北完整日期與時分
+ * - 失敗回傳 null；成功回傳 { dateStr: "yyyy/MM/dd", hm: "HH:mm", hhmm: number }
+ */
+function parseStrictIsoTimestampToTaipei_(rawVal) {
+  if (typeof rawVal !== "string") return null;
+  var s = rawVal.trim();
+  var m = s.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|([+-])(\d{2}):(\d{2}))$/);
+  if (!m) return null;
+  var iy = parseInt(m[1], 10);
+  var imo = parseInt(m[2], 10);
+  var ida = parseInt(m[3], 10);
+  var ihh = parseInt(m[4], 10);
+  var imm = parseInt(m[5], 10);
+  var iss = m[6] !== undefined ? parseInt(m[6], 10) : 0;
+  if (!isValidCalendarYmd_(iy, imo, ida)) return null;
+  if (ihh < 0 || ihh > 23 || imm < 0 || imm > 59 || iss < 0 || iss > 59) return null;
+  if (m[8] !== "Z") {
+    var offH = parseInt(m[10], 10);
+    var offM = parseInt(m[11], 10);
+    if (offH > 14 || offM > 59) return null;
+  }
+  var dt = new Date(s);
+  var ms = dt.getTime();
+  if (!isFinite(ms)) return null;
+  // 換算台北時區 (UTC+8)
+  var tpe = new Date(ms + 8 * 3600000);
+  var ty = tpe.getUTCFullYear();
+  var tm = ("0" + (tpe.getUTCMonth() + 1)).slice(-2);
+  var td = ("0" + tpe.getUTCDate()).slice(-2);
+  var thh = tpe.getUTCHours();
+  var tmm = tpe.getUTCMinutes();
+  return {
+    dateStr: ty + "/" + tm + "/" + td,
+    hm: ("0" + thh).slice(-2) + ":" + ("0" + tmm).slice(-2),
+    hhmm: thh * 100 + tmm
+  };
+}
+
+/**
+ * s32c §1 & s32d §1 純函式：將單一分時點的時間轉換為當日台北時間 "HH:mm"（09:00–13:30）
+ * - allowBareHm === true 時（僅限純函式的內部 points 序列）允許純 "HH:mm"
+ * - allowBareHm === false 時（外部原始 DataPrice）必須為帶時區的完整 ISO 時間戳且台北日期等於 normTodayYmd
+ */
+function parseIntradayMinutePointTime_(rawTimeVal, normTodayYmd, allowBareHm) {
+  if (rawTimeVal === null || rawTimeVal === undefined || rawTimeVal === "") return "";
+  if (allowBareHm === true && typeof rawTimeVal === "string") {
+    var s = rawTimeVal.trim();
+    var mHm = s.match(/^(\d{1,2}):(\d{2})$/);
+    if (mHm) {
+      var h0 = parseInt(mHm[1], 10);
+      var min0 = parseInt(mHm[2], 10);
+      if (h0 < 0 || h0 > 23 || min0 < 0 || min0 > 59) return "";
+      var hhmm0 = h0 * 100 + min0;
+      if (hhmm0 < 900 || hhmm0 > 1330) return "";
+      return ("0" + h0).slice(-2) + ":" + ("0" + min0).slice(-2);
+    }
+  }
+  var parsedIso = parseStrictIsoTimestampToTaipei_(rawTimeVal);
+  if (!parsedIso) return "";
+  if (!normTodayYmd || parsedIso.dateStr !== normTodayYmd) return "";
+  if (parsedIso.hhmm < 900 || parsedIso.hhmm > 1330) return "";
+  return parsedIso.hm;
+}
+
+/**
+ * s32c §1 & s32d §1 純函式：將外部 stock_rt 的原始 DataPrice 解析為當日 09:00–13:30 的 [[台北 HH:mm, price], ...]
+ * - 嚴格要求帶時區的完整 ISO 時間戳且台北日期為 todayKey；純 HH:mm 或無日期者一律略過
+ */
+function parseStockRtMinutePoints_(rawPoints, todayKey) {
+  var list = Array.isArray(rawPoints) ? rawPoints : [];
+  var normTodayYmd = normalizePureTaipeiDateKey_(todayKey);
+  if (!normTodayYmd) return [];
+  var out = [];
+  for (var i = 0; i < list.length; i++) {
+    var pt = list[i];
+    if (!Array.isArray(pt) || pt.length < 2) continue;
+    var hm = parseIntradayMinutePointTime_(pt[0], normTodayYmd, false);
+    if (!hm) continue;
+    var pNum = typeof pt[1] === "number" ? pt[1] : parseFloat(String(pt[1]).replace(/,/g, ""));
+    if (!isFinite(pNum) || pNum <= 0) continue;
+    out.push([hm, pNum]);
+  }
+  return out;
+}
+
+/**
+ * s32c §1 & s32d §1 純函式：用每分鐘價格序列重建今日損益走勢（09:00–13:30，共 271 個分鐘，不依賴 Apps Script 全域）
+ * - holdings: [{code, shares}]，股數 > 0 的列
+ * - seriesByCode[code]: { refPrice, points: [[台北 HH:mm 或嚴格 ISO 時間, price], ...] }
+ * - todayBuysByCode: { [code]: { shares, cost } }
+ * - prevValue: 昨日收盤基準總市值（由呼叫端傳入）
+ * - todayKey: "yyyy/MM/dd"
+ * - 回傳: [[todayKey, "HH:mm", pnl, rate], ...]，共 271 列
+ */
+function buildIntradayPnlFromMinuteSeries_(holdings, seriesByCode, todayBuysByCode, prevValue, todayKey) {
+  var normTodayKey = normalizePureTaipeiDateKey_(todayKey) || String(todayKey || "").trim();
+  var holdingsList = Array.isArray(holdings) ? holdings : [];
+  var seriesInput = (seriesByCode && typeof seriesByCode === "object") ? seriesByCode : {};
+  var buysMap = (todayBuysByCode && typeof todayBuysByCode === "object") ? todayBuysByCode : {};
+  var prevValNum = (typeof prevValue === "number" && isFinite(prevValue)) ? prevValue : parseFloat(String(prevValue || ""));
+
+  // 整理有效持股（股數 > 0）與每檔的每分鐘價格對照表
+  var validHoldings = [];
+  var preparedSeries = {};
+  for (var i = 0; i < holdingsList.length; i++) {
+    var h = holdingsList[i];
+    if (!h) continue;
+    var code = normalizeCode_(h.code || "");
+    var shares = typeof h.shares === "number" ? h.shares : parseFloat(String(h.shares || "").replace(/,/g, ""));
+    if (!code || !isFinite(shares) || shares <= 0) continue;
+    validHoldings.push({ code: code, shares: shares });
+
+    if (!preparedSeries[code]) {
+      var rawSeries = seriesInput[code] || seriesInput[h.code] || {};
+      var refPrice = typeof rawSeries.refPrice === "number"
+        ? rawSeries.refPrice
+        : parseFloat(String(rawSeries.refPrice !== undefined ? rawSeries.refPrice : "").replace(/,/g, ""));
+      var priceByHm = {};
+      if (Array.isArray(rawSeries.points)) {
+        // 內部已驗證序列或純函式 points 輸入：允許純 HH:mm 與嚴格 ISO 時間戳
+        for (var pIdx = 0; pIdx < rawSeries.points.length; pIdx++) {
+          var pt = rawSeries.points[pIdx];
+          if (!Array.isArray(pt) || pt.length < 2) continue;
+          var hm = parseIntradayMinutePointTime_(pt[0], normTodayKey, true);
+          if (!hm) continue;
+          var pNum = typeof pt[1] === "number" ? pt[1] : parseFloat(String(pt[1]).replace(/,/g, ""));
+          if (!isFinite(pNum) || pNum <= 0) continue;
+          priceByHm[hm] = pNum;
+        }
+      } else if (Array.isArray(rawSeries.DataPrice)) {
+        // 外部原始 DataPrice：嚴格要求完整 ISO 時間戳與今日台北日期，不接受純 HH:mm
+        var parsedPts = parseStockRtMinutePoints_(rawSeries.DataPrice, normTodayKey);
+        for (var dIdx = 0; dIdx < parsedPts.length; dIdx++) {
+          priceByHm[parsedPts[dIdx][0]] = parsedPts[dIdx][1];
+        }
+      }
+      preparedSeries[code] = {
+        refPrice: refPrice,
+        priceByHm: priceByHm
+      };
+    }
+  }
+
+  var lastPriceByCode = {};
+  for (var cIdx = 0; cIdx < validHoldings.length; cIdx++) {
+    lastPriceByCode[validHoldings[cIdx].code] = null;
+  }
+
+  var rows = [];
+  for (var hr = 9; hr <= 13; hr++) {
+    var mEnd = (hr === 13) ? 30 : 59;
+    for (var min = 0; min <= mEnd; min++) {
+      var hm = (hr < 10 ? "0" + hr : "" + hr) + ":" + (min < 10 ? "0" + min : "" + min);
+      var rawTotalPnl = 0;
+
+      for (var hi = 0; hi < validHoldings.length; hi++) {
+        var item = validHoldings[hi];
+        var sCode = item.code;
+        var sInfo = preparedSeries[sCode];
+        if (!sInfo || !isFinite(sInfo.refPrice)) continue;
+
+        if (Object.prototype.hasOwnProperty.call(sInfo.priceByHm, hm)) {
+          lastPriceByCode[sCode] = sInfo.priceByHm[hm];
+        }
+        // 取該分鐘或之前最後一筆價格（往前帶入）；第一筆之前用 refPrice（漲跌 0）
+        var curPrice = lastPriceByCode[sCode] !== null ? lastPriceByCode[sCode] : sInfo.refPrice;
+        var hlNum = curPrice - sInfo.refPrice;
+        rawTotalPnl += computeTodayPnlForStock_(item.shares, hlNum, curPrice, buysMap[sCode]);
+      }
+
+      var pnlVal = Math.round(rawTotalPnl);
+      if (pnlVal === 0) pnlVal = 0;
+      var rateVal = (isFinite(prevValNum) && prevValNum > 0)
+        ? Number(((pnlVal / prevValNum) * 100).toFixed(3))
+        : 0;
+      if (rateVal === 0) rateVal = 0;
+      rows.push([normTodayKey, hm, pnlVal, rateVal]);
+    }
+  }
+
+  return rows;
+}
+
+/**
+ * s32d §2 & s32e §1 純函式：解析交易表單一儲存格的原始日期
+ * - Date 物件：回傳台北日期 "yyyy/MM/dd"（無效 Date 回傳 "INVALID"）
+ * - 字串 ^\d{4}[./-]\d{1,2}[./-]\d{1,2}(?:[ T].*)?$：取前段年月日並經日曆驗證，回傳 "yyyy/MM/dd"
+ * - 佔位值（空白、"-"、"—"、"–"）：回傳 ""
+ * - 其他非空、無法解析或日曆不合法的值（如 "2026/13/40"、"明天"）：回傳 "INVALID"
+ */
+function parseRawTradeCellDateKey_(val) {
+  if (val === null || val === undefined || val === "") return "";
+  if (val instanceof Date || (val && Object.prototype.toString.call(val) === "[object Date]" && typeof val.getTime === "function")) {
+    var ms = val.getTime();
+    if (!isFinite(ms)) return "INVALID";
+    var tpe = new Date(ms + 8 * 3600000);
+    return tpe.getUTCFullYear() + "/" + ("0" + (tpe.getUTCMonth() + 1)).slice(-2) + "/" + ("0" + tpe.getUTCDate()).slice(-2);
+  }
+  var s = String(val).replace(/^'+/, "").trim();
+  if (!s || s === "-" || s === "—" || s === "–") return "";
+  var m = s.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})(?:[ T].*)?$/);
+  if (!m) return "INVALID";
+  var y = parseInt(m[1], 10);
+  var mo = parseInt(m[2], 10);
+  var da = parseInt(m[3], 10);
+  if (!isValidCalendarYmd_(y, mo, da)) return "INVALID";
+  return m[1] + "/" + ("0" + mo).slice(-2) + "/" + ("0" + da).slice(-2);
+}
+
+/**
+ * s32d §2 & s32e §1：直接讀取指定錢袋的交易表（與 readTradeLots_ 同一張表與同一組買日 C 欄、賣日 L 欄），檢查今天是否有買賣
+ * - 不論代號、股數、買日等其他欄位是否完整或可解析，只要任一列買日或賣日等於 todayKey 即回傳 "traded"
+ * - 若無任何列等於 todayKey，但任一列買日或賣日出現非空且無法解析之值（"INVALID"），回傳 "unknown"
+ * - 回傳三種狀態："traded"（有交易）、"none"（無交易）、"unknown"（交易表不存在、讀取拋錯或含無法解析之非空日期）
+ */
+function checkPocketTradeStatusOnDate_(ss, pocketKey, todayKey) {
+  var normToday = normalizePureTaipeiDateKey_(todayKey);
+  if (!normToday) return "unknown";
+  try {
+    var targetSs = ss || SpreadsheetApp.getActiveSpreadsheet();
+    if (!targetSs) return "unknown";
+    var pk = pocketCfg_(pocketKey);
+    var sh = targetSs.getSheetByName(pk.tradeSheet) || targetSs.getSheetByName(pk.tradeSheetAlt);
+    if (!sh) return "unknown";
+    var lastRow = sh.getLastRow();
+    if (lastRow < 2) return "none";
+    var vals = sh.getRange(2, 1, lastRow - 1, 12).getValues();
+    var hasInvalidCell = false;
+    for (var i = 0; i < vals.length; i++) {
+      var r = vals[i];
+      if (!Array.isArray(r)) continue;
+      var buyKey = parseRawTradeCellDateKey_(r[2]);
+      var sellKey = parseRawTradeCellDateKey_(r[11]);
+      if (buyKey === normToday || sellKey === normToday) {
+        return "traded";
+      }
+      if (buyKey === "INVALID" || sellKey === "INVALID") {
+        hasInvalidCell = true;
+      }
+    }
+    return hasInvalidCell ? "unknown" : "none";
+  } catch (eTradeCheck) {
+    return "unknown";
+  }
+}
+
+/**
+ * s32c §2 & s32d §2：判斷是否有任一筆買進日或賣出日為 todayKey（支援原始列陣列或 lots 陣列）
+ */
+function hasPocketTradedOnDate_(lotsOrRawRows, todayKey) {
+  if (!Array.isArray(lotsOrRawRows) || !todayKey) return false;
+  var normToday = normalizePureTaipeiDateKey_(todayKey);
+  if (!normToday) return false;
+  for (var i = 0; i < lotsOrRawRows.length; i++) {
+    var item = lotsOrRawRows[i];
+    if (!item) continue;
+    if (Array.isArray(item)) {
+      if (parseRawTradeCellDateKey_(item[2]) === normToday || parseRawTradeCellDateKey_(item[11]) === normToday) {
+        return true;
+      }
+    } else if (typeof item === "object") {
+      if (parseRawTradeCellDateKey_(item.buy) === normToday || parseRawTradeCellDateKey_(item.sell) === normToday) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * s32c §1：讀取指定錢袋持股分頁中股數 > 0 的持股清單 [{code, shares}]（同一代號自動合併股數）
+ */
+function readActiveHoldingsForPocket_(ss, pocketKey) {
+  var pk = pocketCfg_(pocketKey);
+  var chiguSheet = ss ? ss.getSheetByName(pk.holdingsSheet) : null;
+  if (!chiguSheet) return { sheetExists: false, holdings: [] };
+  if (chiguSheet.getLastRow() < 3) return { sheetExists: true, holdings: [] };
+  var cData = chiguSheet.getRange(3, 1, chiguSheet.getLastRow() - 2, 12).getValues();
+  var byCode = {};
+  var order = [];
+  for (var i = 0; i < cData.length; i++) {
+    var cRow = cData[i];
+    var sCode = normalizeCode_(cRow[0] || "");
+    var sharesNum = parseFloat(String(cRow[3]).replace(/,/g, "")) || 0;
+    if (!sCode || sharesNum <= 0) continue;
+    if (!byCode[sCode]) {
+      byCode[sCode] = { code: sCode, shares: 0 };
+      order.push(sCode);
+    }
+    byCode[sCode].shares += sharesNum;
+  }
+  return {
+    sheetExists: true,
+    holdings: order.map(function(c) { return byCode[c]; })
+  };
+}
+
+/**
+ * s32c §1 & s32d §3：一次 fetchAll 抓取指定代號集合的 stock_rt（每個回應的 getResponseCode/getContentText 獨立 try/catch）
+ */
+function fetchStockRtBatchForRebuild_(codes) {
+  var unique = [];
+  var seen = {};
+  (Array.isArray(codes) ? codes : []).forEach(function(c) {
+    var norm = normalizeCode_(c);
+    if (norm && !seen[norm]) {
+      seen[norm] = true;
+      unique.push(norm);
+    }
+  });
+  var map = {};
+  if (!unique.length) return map;
+
+  var reqs = unique.map(function(c) {
+    return {
+      url: "https://wantrich.chinatimes.com/api/stock_rt/" + encodeURIComponent(c),
+      method: "get",
+      muteHttpExceptions: true
+    };
+  });
+
+  var resps = [];
+  try {
+    resps = UrlFetchApp.fetchAll(reqs);
+  } catch (eFetchAll) {
+    unique.forEach(function(c) {
+      map[c] = { ok: false, reason: "http_or_parse_error" };
+    });
+    return map;
+  }
+
+  for (var i = 0; i < unique.length; i++) {
+    var code = unique[i];
+    var res = resps ? resps[i] : null;
+    try {
+      if (!res || typeof res.getResponseCode !== "function" || res.getResponseCode() !== 200) {
+        map[code] = { ok: false, reason: "http_or_parse_error" };
+        continue;
+      }
+      var parsed = JSON.parse(res.getContentText());
+      if (!parsed || typeof parsed !== "object") {
+        map[code] = { ok: false, reason: "http_or_parse_error" };
+      } else {
+        map[code] = { ok: true, data: parsed };
+      }
+    } catch (eItem) {
+      map[code] = { ok: false, reason: "http_or_parse_error" };
+    }
+  }
+  return map;
+}
+
+/**
+ * s32c §1 & s32d §1~§2 Apps Script 包裝：重建單一錢袋的今日損益每分鐘走勢（回傳 { pocket, ok, reason, rows, tradedToday }，不回傳金額）
+ */
+function rebuildIntradayPnlForPocket_(pocketKey, opts) {
+  var options = (opts && typeof opts === "object") ? opts : {};
+  var pk = pocketCfg_(pocketKey);
+  var ss = options.ss || SpreadsheetApp.getActiveSpreadsheet();
+  var now = options.now instanceof Date ? options.now : new Date();
+  var todayKey = options.todayKey || Utilities.formatDate(now, "Asia/Taipei", "yyyy/MM/dd");
+
+  var tradeStatus = (options.tradeStatus === "traded" || options.tradeStatus === "none" || options.tradeStatus === "unknown")
+    ? options.tradeStatus
+    : checkPocketTradeStatusOnDate_(ss, pk.key, todayKey);
+  var tradedTodayOut = tradeStatus === "traded" ? true : (tradeStatus === "unknown" ? "unknown" : false);
+
+  // 1. 讀取該錢袋持股分頁
+  var hInfo = options.preloadedHoldingsInfo || readActiveHoldingsForPocket_(ss, pk.key);
+  if (!hInfo.sheetExists || !hInfo.holdings.length) {
+    return {
+      pocket: String(pk.key),
+      ok: false,
+      reason: "no_holdings",
+      rows: 0,
+      tradedToday: tradedTodayOut
+    };
+  }
+  var holdings = hInfo.holdings;
+
+  // s32d §2：自動執行時，traded 或 unknown 都不重建（分別回傳 skipped_traded_today、skipped_trade_unverifiable），且皆視為已處理
+  if (options.skipIfTradedToday) {
+    if (tradeStatus === "traded") {
+      Logger.log("ℹ️ 日內損益走勢重建略過 (" + pk.label + ")：今日有買賣紀錄 (skipped_traded_today)");
+      return {
+        pocket: String(pk.key),
+        ok: true,
+        reason: "skipped_traded_today",
+        rows: 0,
+        tradedToday: true
+      };
+    }
+    if (tradeStatus === "unknown") {
+      Logger.log("ℹ️ 日內損益走勢重建略過 (" + pk.label + ")：交易紀錄無法確認 (skipped_trade_unverifiable)");
+      return {
+        pocket: String(pk.key),
+        ok: true,
+        reason: "skipped_trade_unverifiable",
+        rows: 0,
+        tradedToday: "unknown"
+      };
+    }
+  }
+
+  // 2. 取得 stock_rt 資料（支援共用批次抓取結果）
+  var rtMap = options.sharedRtMap || fetchStockRtBatchForRebuild_(holdings.map(function(h) { return h.code; }));
+
+  // 3. 驗證每檔持股的 stock_rt 資料，任何一檔不合格就整個錢袋不寫入
+  var seriesByCode = {};
+  for (var i = 0; i < holdings.length; i++) {
+    var sCode = holdings[i].code;
+    var rtEntry = rtMap ? rtMap[sCode] : null;
+    if (!rtEntry || !rtEntry.ok || !rtEntry.data) {
+      Logger.log("⚠️ 日內損益走勢重建失敗 (" + pk.label + ")：個股 " + sCode + " HTTP 非 200 或解析失敗 (http_or_parse_error)");
+      return {
+        pocket: String(pk.key),
+        ok: false,
+        reason: "http_or_parse_error",
+        rows: 0,
+        tradedToday: tradedTodayOut
+      };
+    }
+    var d = rtEntry.data;
+    // s32d §1：嚴格解析 NowDate 並確認台北完整日期為今天（且排除 13:30Z = 台北 21:30 或 00:30 等非當日盤中/收盤時刻）
+    var parsedNow = parseStrictIsoTimestampToTaipei_(d.NowDate);
+    if (!parsedNow || parsedNow.dateStr !== todayKey || parsedNow.hhmm < 830 || parsedNow.hhmm > 1500) {
+      Logger.log("⚠️ 日內損益走勢重建失敗 (" + pk.label + ")：個股 " + sCode + " NowDate 非今日或格式無效 (not_today_data)");
+      return {
+        pocket: String(pk.key),
+        ok: false,
+        reason: "not_today_data",
+        rows: 0,
+        tradedToday: tradedTodayOut
+      };
+    }
+    if (!(Number(d.isClose) === 1 || d.isClose === true) || parsedNow.hhmm < 1330) {
+      Logger.log("⚠️ 日內損益走勢重建失敗 (" + pk.label + ")：個股 " + sCode + " 尚未收盤 isClose!=1 (not_closed)");
+      return {
+        pocket: String(pk.key),
+        ok: false,
+        reason: "not_closed",
+        rows: 0,
+        tradedToday: tradedTodayOut
+      };
+    }
+    // s32d §1：嚴格解析原始 DataPrice（必須帶時區與完整日期且台北日期為今天、時段 09:00–13:30）
+    var minutePts = parseStockRtMinutePoints_(d.DataPrice, todayKey);
+    if (!minutePts.length) {
+      Logger.log("⚠️ 日內損益走勢重建失敗 (" + pk.label + ")：個股 " + sCode + " 今日無有效分鐘點 (no_today_minute_points)");
+      return {
+        pocket: String(pk.key),
+        ok: false,
+        reason: "no_today_minute_points",
+        rows: 0,
+        tradedToday: tradedTodayOut
+      };
+    }
+    var refPrice = parseFloat(String(d.RefPrice !== undefined && d.RefPrice !== null ? d.RefPrice : "").replace(/,/g, ""));
+    if (!isFinite(refPrice) || refPrice <= 0) {
+      Logger.log("⚠️ 日內損益走勢重建失敗 (" + pk.label + ")：個股 " + sCode + " 昨收價無效 (invalid_ref_price)");
+      return {
+        pocket: String(pk.key),
+        ok: false,
+        reason: "invalid_ref_price",
+        rows: 0,
+        tradedToday: tradedTodayOut
+      };
+    }
+    seriesByCode[sCode] = {
+      refPrice: refPrice,
+      points: minutePts
+    };
+  }
+
+  // 4. 求 prevValue：呼叫 computeTodayPnlOnly_，prevValue = 總市值 − 今日損益
+  var snap = computeTodayPnlOnly_(ss, pk.key, todayKey);
+  if (snap.todayQuoteMissing > 0) {
+    Logger.log("⚠️ 日內損益走勢重建失敗 (" + pk.label + ")：list 分頁缺少部分持股報價 (pnl_mismatch)");
+    return {
+      pocket: String(pk.key),
+      ok: false,
+      reason: "pnl_mismatch",
+      rows: 0,
+      tradedToday: tradedTodayOut
+    };
+  }
+  var prevValue = snap.totalValueSum - snap.totalTodayPnl;
+  var lots = [];
+  if (Array.isArray(options.preloadedLots)) {
+    lots = options.preloadedLots;
+  } else {
+    try {
+      lots = readTradeLots_(pk.key);
+    } catch (eReadLots) {
+      lots = [];
+    }
+  }
+  var todayBuysByCode = getTodayBuysByCode_(pk.key, todayKey, lots);
+
+  var builtRows = buildIntradayPnlFromMinuteSeries_(
+    holdings,
+    seriesByCode,
+    todayBuysByCode,
+    prevValue,
+    todayKey
+  );
+
+  // 5. 一致性檢查：重建後 13:30 的損益與 computeTodayPnlOnly_ 算出的今日損益差距不得大於 max(100, |今日損益| * 1%)
+  var lastRow271 = builtRows.length > 0 ? builtRows[builtRows.length - 1] : null;
+  var rebuilt1330Pnl = lastRow271 ? Number(lastRow271[2]) : NaN;
+  var listTodayPnl = Number(snap.totalTodayPnl);
+  var maxAllowedDiff = Math.max(100, Math.abs(listTodayPnl) * 0.01);
+  if (!isFinite(rebuilt1330Pnl) || !isFinite(listTodayPnl) || Math.abs(rebuilt1330Pnl - listTodayPnl) > maxAllowedDiff) {
+    Logger.log("⚠️ 日內損益走勢重建失敗 (" + pk.label + ")：13:30 損益與 list 收盤損益差距超過門檻 (pnl_mismatch)");
+    return {
+      pocket: String(pk.key),
+      ok: false,
+      reason: "pnl_mismatch",
+      rows: 0,
+      tradedToday: tradedTodayOut
+    };
+  }
+
+  // 6. 寫入（在 LockService.getScriptLock().tryLock(10000) 內進行）
+  var lock = null;
+  try {
+    lock = LockService.getScriptLock();
+  } catch (eLockGet) {}
+  if (!lock || typeof lock.tryLock !== "function" || !lock.tryLock(10000)) {
+    Logger.log("⚠️ 日內損益走勢重建略過 (" + pk.label + ")：無法取得指令碼鎖 (lock_timeout)");
+    return {
+      pocket: String(pk.key),
+      ok: false,
+      reason: "lock_timeout",
+      rows: 0,
+      tradedToday: tradedTodayOut
+    };
+  }
+
+  try {
+    var sheet = ss.getSheetByName(pk.intradaySheet);
+    if (!sheet) {
+      sheet = ss.insertSheet(pk.intradaySheet);
+      var hdrRng = sheet.getRange(1, 1, 1, INTRADAY_HEADERS.length).setValues([INTRADAY_HEADERS]).setFontWeight("bold");
+      if (hdrRng && typeof hdrRng.setBackground === "function") hdrRng.setBackground("#EFEFEF");
+      sheet.setFrozenRows(1);
+      sheet.getRange(1, 1, 500, 2).setNumberFormat("@");
+    }
+    var prevLastRow = sheet.getLastRow();
+    // 先把 A、B 欄設成純文字，再寫入 271 列
+    sheet.getRange(2, 1, builtRows.length, 2).setNumberFormat("@");
+    sheet.getRange(2, 1, builtRows.length, INTRADAY_HEADERS.length).setValues(builtRows);
+
+    // 原本多出來的資料列（例如 13:31–13:51）清空，表頭不動
+    if (prevLastRow > 1 + builtRows.length) {
+      var extraStartRow = 2 + builtRows.length;
+      var extraRowCount = prevLastRow - (1 + builtRows.length);
+      sheet.getRange(extraStartRow, 1, extraRowCount, INTRADAY_HEADERS.length).clearContent();
+    }
+  } finally {
+    try { lock.releaseLock(); } catch (eRel) {}
+  }
+
+  Logger.log("✅ 日內損益走勢重建完成 (" + pk.label + ")：已寫入 " + builtRows.length + " 列");
+  return {
+    pocket: String(pk.key),
+    ok: true,
+    reason: "",
+    rows: builtRows.length,
+    tradedToday: tradedTodayOut
+  };
+}
+
+/**
+ * s32c §1~§3 & s32d §2~§3：共用雙錢袋重建協調器（共用同一次 fetchAll，全部應重建錢袋成功後寫入 INTRADAY_REBUILD_DATE）
+ */
+function rebuildIntradayPnlAllPockets_(isManual, nowOpt, ssOpt) {
+  var ss = ssOpt || SpreadsheetApp.getActiveSpreadsheet();
+  var now = nowOpt instanceof Date ? nowOpt : new Date();
+  var todayKey = Utilities.formatDate(now, "Asia/Taipei", "yyyy/MM/dd");
+  var timeNum = parseInt(Utilities.formatDate(now, "Asia/Taipei", "HHmm"), 10);
+  var pocketKeys = Object.keys(POCKETS);
+
+  // s32d §3：手動重建的時間下限改成 14:01（timeNum > 1400），避開 recordIntradaySnapshot_ 的記錄時段（<= 14:00）
+  if (isManual === true && timeNum < 1401) {
+    Logger.log("⚠️ 手動重建今日損益走勢拒絕：目前台北時間尚未達 14:01 (before_1401)");
+    var earlyResults = pocketKeys.map(function(pkKey) {
+      return {
+        pocket: String(pkKey),
+        ok: false,
+        reason: "before_1401",
+        rows: 0,
+        tradedToday: false
+      };
+    });
+    Object.defineProperty(earlyResults, "ok", { value: false, enumerable: false });
+    Object.defineProperty(earlyResults, "reason", { value: "before_1401", enumerable: false });
+    Object.defineProperty(earlyResults, "results", { value: earlyResults, enumerable: false });
+    return earlyResults;
+  }
+
+  // 先收集各錢袋持股與今日交易狀態，決定本次需抓取的唯一代號集合（只發一次 fetchAll）
+  var pocketPrepMap = {};
+  var codesToFetch = [];
+  pocketKeys.forEach(function(pkKey) {
+    var hInfo = readActiveHoldingsForPocket_(ss, pkKey);
+    var tradeStatus = hInfo.sheetExists ? checkPocketTradeStatusOnDate_(ss, pkKey, todayKey) : "none";
+    var tradedTodayOut = tradeStatus === "traded" ? true : (tradeStatus === "unknown" ? "unknown" : false);
+    pocketPrepMap[pkKey] = {
+      hInfo: hInfo,
+      tradeStatus: tradeStatus,
+      tradedTodayOut: tradedTodayOut
+    };
+    var shouldFetchForPocket = hInfo.sheetExists && hInfo.holdings.length > 0 && (isManual === true || tradeStatus === "none");
+    if (shouldFetchForPocket) {
+      hInfo.holdings.forEach(function(h) {
+        codesToFetch.push(h.code);
+      });
+    }
+  });
+
+  var sharedRtMap = codesToFetch.length > 0 ? fetchStockRtBatchForRebuild_(codesToFetch) : {};
+
+  var results = [];
+  var activePocketCount = 0;
+  var anyActiveFailed = false;
+
+  pocketKeys.forEach(function(pkKey) {
+    var prep = pocketPrepMap[pkKey];
+    if (!prep.hInfo.sheetExists || !prep.hInfo.holdings.length) {
+      results.push({
+        pocket: String(pkKey),
+        ok: false,
+        reason: "no_holdings",
+        rows: 0,
+        tradedToday: prep.tradedTodayOut
+      });
+      return;
+    }
+    activePocketCount++;
+    var res = rebuildIntradayPnlForPocket_(pkKey, {
+      ss: ss,
+      now: now,
+      todayKey: todayKey,
+      preloadedHoldingsInfo: prep.hInfo,
+      tradeStatus: prep.tradeStatus,
+      skipIfTradedToday: !isManual,
+      sharedRtMap: sharedRtMap
+    });
+    if (!res.ok) {
+      anyActiveFailed = true;
+    }
+    results.push(res);
+  });
+
+  var allActiveSucceeded = activePocketCount > 0 && !anyActiveFailed;
+  if (allActiveSucceeded) {
+    try {
+      PropertiesService.getScriptProperties().setProperty(INTRADAY_REBUILD_DATE_PROP, todayKey);
+    } catch (eProp) {}
+  }
+
+  Object.defineProperty(results, "ok", { value: allActiveSucceeded, enumerable: false });
+  Object.defineProperty(results, "reason", { value: allActiveSucceeded ? "" : "pocket_rebuild_failed", enumerable: false });
+  Object.defineProperty(results, "results", { value: results, enumerable: false });
+  return results;
+}
+
+/**
+ * s32c §2：自動執行入口（14:05–14:55 且 list 已是今日收盤資料時呼叫；今日已重建過則略過）
+ */
+function runAutoIntradayPnlRebuildIfNeeded_(ssOpt, nowOpt, todayKeyOpt) {
+  var now = nowOpt instanceof Date ? nowOpt : new Date();
+  var todayKey = todayKeyOpt || Utilities.formatDate(now, "Asia/Taipei", "yyyy/MM/dd");
+  var props = PropertiesService.getScriptProperties();
+  var rebuiltDate = props.getProperty(INTRADAY_REBUILD_DATE_PROP) || "";
+  if (rebuiltDate === todayKey) {
+    return { skipped: true, reason: "already_rebuilt_today" };
+  }
+  return rebuildIntradayPnlAllPockets_(false, now, ssOpt);
+}
+
+/**
+ * s32c §3：手動執行入口（兩個錢袋都重建，只要台北時間 >= 13:31；今天有買賣照樣重建並回傳 tradedToday）
+ */
+function rebuildTodayIntradayPnl() {
+  var res = rebuildIntradayPnlAllPockets_(true, new Date());
+  try {
+    SpreadsheetApp.getActiveSpreadsheet().toast(
+      res.ok ? "已完成今日損益每分鐘走勢重建" : "今日損益走勢重建未完成，請查看執行日誌",
+      res.ok ? "✅ 完成" : "⚠️ 提示",
+      5
+    );
+  } catch (eToast) {}
+  return res;
 }
 
 /**
@@ -1586,6 +2316,7 @@ function onOpen() {
   var debugMenu = ui.createMenu("🧪 測試/除錯")
     .addItem("錢袋1：立即記錄今日損益快照", "recordIntradaySnapshotManual")
     .addItem("錢袋2：立即記錄今日損益快照", "recordIntradaySnapshotManual2")
+    .addItem("重建今日損益每分鐘走勢 (錢袋1+錢袋2)", "rebuildTodayIntradayPnl")
     .addItem("錢袋1：立即更新「持股」I 欄當日損益", "updateHoldingsTodayPnlColumnManual")
     .addItem("錢袋2：立即更新「持股2」I 欄當日損益", "updateHoldingsTodayPnlColumnManual2")
     .addItem("♻️ 清除「今日開盤判斷」快取(修正誤判休市)", "resetMarketOpenStatus");

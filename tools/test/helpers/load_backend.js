@@ -101,6 +101,7 @@ function createMockSheet(name, rows = [], formulas = null) {
         },
         setNumberFormat: () => rangeObj,
         setFontWeight: () => rangeObj,
+        setBackground: () => rangeObj,
         clearContent: () => {
           for (let r = 0; r < numRows; r++) {
             if (data[r0 + r]) {
