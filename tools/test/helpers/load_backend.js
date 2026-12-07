@@ -253,6 +253,7 @@ function loadBackend(overrides = {}) {
       }),
     },
     SpreadsheetApp: {
+      flush: () => {},
       getActiveSpreadsheet: () => {
         spreadsheetOpenCalls++;
         return {

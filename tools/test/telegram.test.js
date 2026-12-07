@@ -424,7 +424,8 @@ test("階段 T-2 (D-T1 / D-T2 / D-T3)：佇列空時快速結束（不開試算�
   assert.equal(rEnqModified.updated, true);
   const procMod = ctx.processTelegramQueue_({ nowMs: new Date("2026-12-02T08:05:00+08:00").getTime() });
   assert.equal(procMod.sent, 1);
-  assert.ok(apiCalls[apiCalls.length - 1].body.text.includes("📊 籌碼財報重點（更新）"), "同日同事件內容異動重送時標題必須標註（更新）");
+  const sendMsgCallsAfterMod = apiCalls.filter((c) => c.method === "sendMessage");
+  assert.ok(sendMsgCallsAfterMod[sendMsgCallsAfterMod.length - 1].body.text.includes("📊 籌碼財報重點（更新）"), "同日同事件內容異動重送時標題必須標註（更新）");
 });
 
 test("階段 T-3 (D-T4)：狀態寫入失敗放棄發送、結果不明 (unknown) 不重送且寫【通知】、429 notBefore 延後處理、topic creating/unknown 流程", () => {
@@ -3576,6 +3577,1894 @@ test("s20d (#1, #2, #3)：舊 store 缺少 _hashes 時非空與變空段落皆�
   }
 });
 
+test("s31 §1 AI 摘要：送過的不送、過期的不送、pending/superseded/failed/7天外不誤濾、跨session與同session重跑、週報例外、無連結標題去重、&amp; 跳脫、另有N則不影響雜湊與不影響每日情報/API", () => {
+  const apiCalls = [];
+  let msgSeq = 700;
 
+  const { ctx, sheetMap } = loadBackend({
+    properties: {
+      TELEGRAM_ENABLED: "Y",
+      TELEGRAM_BOT_TOKEN: FAKE_BOT_TOKEN,
+      TELEGRAM_CHAT_ID: FAKE_CHAT_ID,
+      TG_TOPIC_20261207: "201",
+      TG_TOPIC_20261206: "200",
+      TG_TOPIC_20261208: "202",
+    },
+    sheets: {
+      持股: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+        ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+      ],
+      題材對照: [
+        ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "英文搜尋詞"],
+        ["'2330", "台積電", "上市", "半導體業", "CoWoS", "使用者", "已確認", "2026/12/01", "TSMC", ""],
+      ],
+      消息原始: [
+        ["日期", "代號", "題材", "標題", "連結", "來源名稱", "來源等級", "擷取時間", "語言"],
+        // 週四 (2026/12/03)：對週一 (2026/12/07) 而言早於前一交易日 (2026/12/04 週五)，應判定過期
+        ["2026/12/03", "2330", "", "週四舊新聞原題", "https://news.example.com/thu-old", "經濟日報", "第三方", "2026/12/03 19:00:00", "zh"],
+        // 週五 (2026/12/04)：前一交易日，應保留
+        ["2026/12/04", "2330", "", "週五新聞原題", "https://news.example.com/fri-keep", "經濟日報", "第三方", "2026/12/04 19:00:00", "zh"],
+        // 週六 (2026/12/05)：週末新聞，應保留
+        ["2026/12/05", "2330", "", "週六新聞原題", "https://news.example.com/sat-keep", "工商時報", "第三方", "2026/12/05 10:00:00", "zh"],
+        // 週日 (2026/12/06)：週末新聞，應保留
+        ["2026/12/06", "2330", "", "週日新聞原題", "https://news.example.com/sun-keep", "工商時報", "第三方", "2026/12/06 10:00:00", "zh"],
+        // 含 query 與 & 符號之新聞（測試 &amp; 跳脫與正規化比對）
+        ["2026/12/07", "2330", "", "含參數新聞原題", "https://news.example.com/query?id=10&lang=zh", "公開觀測站", "官方", "2026/12/07 06:10:00", "zh"],
+        // 已在先前送過的新聞
+        ["2026/12/07", "2330", "", "已送過新聞原題", "https://news.example.com/already-sent", "經濟日報", "第三方", "2026/12/07 06:10:00", "zh"],
+        // 舊版 pending / superseded / failed / 7天外 的新聞
+        ["2026/12/07", "2330", "", "pending新聞原題", "https://news.example.com/in-pending", "經濟日報", "第三方", "2026/12/07 06:10:00", "zh"],
+        ["2026/12/07", "2330", "", "superseded新聞原題", "https://news.example.com/in-superseded", "經濟日報", "第三方", "2026/12/07 06:10:00", "zh"],
+        ["2026/12/07", "2330", "", "failed新聞原題", "https://news.example.com/in-failed", "經濟日報", "第三方", "2026/12/07 06:10:00", "zh"],
+        ["2026/12/07", "2330", "", "8天前已送新聞原題", "https://news.example.com/older-than-7d", "經濟日報", "第三方", "2026/12/07 06:10:00", "zh"],
+        ["2026/12/07", "2330", "", "早盤新新聞原題", "https://news.example.com/mon-morning-new", "經濟日報", "第三方", "2026/12/07 06:15:00", "zh"],
+        ["2026/12/07", "2330", "", "盤後新新聞原題", "https://news.example.com/mon-after-new", "經濟日報", "第三方", "2026/12/07 19:15:00", "zh"],
+      ],
+      每日情報: [
+        ["日期", "時段", "分類", "代號", "名稱", "標題", "摘要", "數值", "來源網址", "來源名稱", "來源等級", "時間碼", "需查證", "寫入時間", "部分", "原始標題"],
+      ],
+      TG佇列: [
+        ["id", "日期", "事件鍵", "序號", "內容", "內容雜湊", "狀態", "notBefore", "嘗試次數", "message_id", "更新時間", "已通知"],
+        // 1) 8 天前 (2026/11/28，對 2026/12/07 屬於 7 天外) 已送出的列 -> 不算已送
+        [
+          "20261128_ai_消息摘要_早盤_h1_1",
+          "2026/11/28",
+          "ai_消息摘要_早盤",
+          "1",
+          '<b>🤖 AI 個股消息摘要（2026/11/28 早盤）</b>\n\n・<b>8天前標題</b>\n  └ 摘要（[第三方] <a href="https://news.example.com/older-than-7d">經濟日報</a>）',
+          "h1",
+          "sent",
+          "",
+          "1",
+          "601",
+          "2026/11/28 07:35:00",
+          "",
+        ],
+        // 2) 3 天前 (2026/12/04，7 天內) 已送出的列（含 &amp; 跳脫 URL 與無連結標題） -> 算已送
+        [
+          "20261204_ai_消息摘要_盤後_h2_1",
+          "2026/12/04",
+          "ai_消息摘要_盤後",
+          "1",
+          '<b>🤖 AI 個股消息摘要（2026/12/04 盤後）</b>\n\n・<b>先前已送標題</b>\n  └ 摘要（[第三方] <a href="https://news.example.com/already-sent">經濟日報</a>）\n・<b>含參數已送標題</b>\n  └ 摘要（[官方] <a href="https://news.example.com/query?id=10&amp;lang=zh">公開觀測站</a>）\n・<b>無連結已送標題 &amp; 特殊字</b>\n  └ 無連結摘要（[官方] 公開觀測站）',
+          "h2",
+          "sent",
+          "",
+          "1",
+          "602",
+          "2026/12/04 20:35:00",
+          "",
+        ],
+        // 3) superseded 與 failed 的列 -> 不算已送
+        [
+          "20261205_ai_消息摘要_早盤_h3_1",
+          "2026/12/05",
+          "ai_消息摘要_早盤",
+          "1",
+          '<b>🤖 AI 個股消息摘要</b>\n\n・<b>被取代標題</b>\n  └ 摘要（[第三方] <a href="https://news.example.com/in-superseded">經濟日報</a>）',
+          "h3",
+          "superseded",
+          "",
+          "0",
+          "",
+          "2026/12/05 07:35:00",
+          "",
+        ],
+        [
+          "20261205_ai_消息摘要_盤後_h4_1",
+          "2026/12/05",
+          "ai_消息摘要_盤後",
+          "1",
+          '<b>🤖 AI 個股消息摘要</b>\n\n・<b>失敗標題</b>\n  └ 摘要（[第三方] <a href="https://news.example.com/in-failed">經濟日報</a>）',
+          "h4",
+          "failed",
+          "",
+          "1",
+          "",
+          "2026/12/05 20:35:00",
+          "",
+        ],
+        // 4) 同日同事件尚未送出的 pending 舊版 -> 其 URL (in-pending) 絕不可被當成已送濾掉！
+        [
+          "20261207_ai_消息摘要_早盤_hp_1",
+          "2026/12/07",
+          "ai_消息摘要_早盤",
+          "1",
+          '<b>🤖 AI 個股消息摘要（2026/12/07 早盤）</b>\n\n📰 <b>個股消息摘要</b>\n\n📌 <b>2330 台積電</b>\n・<b>Pending舊版新聞結論</b>\n  └ 摘要（[第三方] <a href="https://news.example.com/in-pending">經濟日報</a>）',
+          "hp_old",
+          "pending",
+          "",
+          "0",
+          "",
+          "2026/12/07 07:30:00",
+          "",
+        ],
+      ],
+    },
+    fetch: (url, opts) => {
+      const method = url.split("/").pop();
+      const body = JSON.parse(opts.payload || "{}");
+      apiCalls.push({ method, body });
+      msgSeq += 1;
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ ok: true, result: { message_id: msgSeq } }),
+      };
+    },
+  });
 
+  // 1. 驗證原子性（一次入列只讀一次 TG佇列）與完整過濾規則（2026/12/07 週一早盤）：
+  //    - 已送過 (already-sent, AI 改寫措辭但連結相同) -> 濾掉
+  //    - &amp; 跳脫 URL (query?id=10&lang=zh&utm_source=test) -> 正規化後與 href="...&amp;..." 一致，濾掉
+  //    - 無連結但標題已送過 (無連結已送標題 & 特殊字) -> 以正規化標題去重，濾掉
+  //    - 無連結且標題未送過 -> 保留
+  //    - 週四 (2026/12/03) 新聞 (thu-old) -> 早於週一的前一交易日 (2026/12/04 週五)，過期濾掉
+  //    - 週五 (fri-keep)、週六 (sat-keep)、週日 (sun-keep) 新聞 -> >= 2026/12/04，保留
+  //    - 消息原始找不到連結的新聞 (unknown-date-url) -> 視為日期不明，保留
+  //    - pending 舊版中的 URL (in-pending) -> 不算已送，保留！
+  //    - superseded (in-superseded)、failed (in-failed)、7天外 (older-than-7d) -> 不算已送，保留！
+  let queueGetValuesCalls = 0;
+  const origQueueGetRange = sheetMap["TG佇列"].getRange.bind(sheetMap["TG佇列"]);
+  sheetMap["TG佇列"].getRange = function (row, col, numRows, numCols) {
+    const rng = origQueueGetRange(row, col, numRows, numCols);
+    if (numRows > 1 && col === 1) {
+      const origGetValues = rng.getValues.bind(rng);
+      rng.getValues = function () {
+        queueGetValuesCalls += 1;
+        return origGetValues();
+      };
+    }
+    return rng;
+  };
+
+  const mondayMorningRows = [
+    // 將被濾掉的 4 筆（3 筆已送 + 1 筆週四過期）
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "AI改寫措辭之已送新聞結論", "改寫後的摘要", "", "https://news.example.com/already-sent", "經濟日報", "第三方", "", "是", "2026/12/07 07:31:00", "消息摘要", ""],
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "含參數且帶utm之已送新聞", "摘要", "", "https://news.example.com/query?id=10&lang=zh&utm_source=rss", "公開觀測站", "官方", "", "", "2026/12/07 07:31:00", "消息摘要", ""],
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "無連結已送標題 & 特殊字", "改寫無連結摘要", "", "", "公開觀測站", "官方", "", "", "2026/12/07 07:31:00", "消息摘要", ""],
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "週四過期新聞結論", "週四摘要", "", "https://news.example.com/thu-old", "經濟日報", "第三方", "", "是", "2026/12/07 07:31:00", "消息摘要", ""],
+    // 應保留的 9 筆
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "週五保留新聞結論", "週五摘要", "", "https://news.example.com/fri-keep", "經濟日報", "第三方", "", "是", "2026/12/07 07:31:00", "消息摘要", ""],
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "週六保留新聞結論", "週六摘要", "", "https://news.example.com/sat-keep", "工商時報", "第三方", "", "是", "2026/12/07 07:31:00", "消息摘要", ""],
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "週日保留新聞結論", "週日摘要", "", "https://news.example.com/sun-keep", "工商時報", "第三方", "", "是", "2026/12/07 07:31:00", "消息摘要", ""],
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "消息原始無紀錄之日期不明新聞", "日期不明摘要", "", "https://news.example.com/unknown-date-url", "工商時報", "第三方", "", "是", "2026/12/07 07:31:00", "消息摘要", ""],
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "Pending舊版新聞結論", "pending摘要", "", "https://news.example.com/in-pending", "經濟日報", "第三方", "", "是", "2026/12/07 07:31:00", "消息摘要", ""],
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "Superseded新聞結論", "superseded摘要", "", "https://news.example.com/in-superseded", "經濟日報", "第三方", "", "是", "2026/12/07 07:31:00", "消息摘要", ""],
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "Failed新聞結論", "failed摘要", "", "https://news.example.com/in-failed", "經濟日報", "第三方", "", "是", "2026/12/07 07:31:00", "消息摘要", ""],
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "8天前新聞再次出現結論", "7天外摘要", "", "https://news.example.com/older-than-7d", "經濟日報", "第三方", "", "是", "2026/12/07 07:31:00", "消息摘要", ""],
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "全新無連結新聞標題", "全新無連結摘要", "", "", "公開觀測站", "官方", "", "", "2026/12/07 07:31:00", "消息摘要", ""],
+  ];
+
+  queueGetValuesCalls = 0;
+  const hookRes1 = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "早盤", mondayMorningRows);
+  assert.equal(hookRes1.ok, true);
+  assert.equal(hookRes1.skipped, false);
+  assert.equal(queueGetValuesCalls, 1, "原子性：一次入列只讀取 1 次 TG佇列，不得為去重額外再讀一次");
+
+  const lastRowIdx1 = sheetMap["TG佇列"].getLastRow();
+  const enqueuedHtml1 = sheetMap["TG佇列"]._data[lastRowIdx1 - 1][4];
+  assert.equal(enqueuedHtml1.includes("already-sent"), false, "已送過的 URL 必須被濾掉");
+  assert.equal(enqueuedHtml1.includes("query?id=10"), false, "&amp; 跳脫的已送 URL 必須被正確比對並濾掉");
+  assert.equal(enqueuedHtml1.includes("無連結已送標題"), false, "無連結但標題已送過的項目必須被濾掉");
+  assert.equal(enqueuedHtml1.includes("thu-old"), false, "週一早盤時，週四的新聞屬於過期，必須被濾掉");
+
+  assert.equal(enqueuedHtml1.includes("fri-keep"), true, "週五新聞應保留");
+  assert.equal(enqueuedHtml1.includes("sat-keep"), true, "週六新聞應保留");
+  assert.equal(enqueuedHtml1.includes("sun-keep"), true, "週日新聞應保留");
+  assert.equal(enqueuedHtml1.includes("unknown-date-url"), true, "消息原始找不到連結時視為日期不明，應保留");
+  assert.equal(enqueuedHtml1.includes("in-pending"), true, "pending 舊版的 URL 絕不得被當成已送濾掉");
+  assert.equal(enqueuedHtml1.includes("in-superseded"), true, "superseded 的 URL 不算已送，應保留");
+  assert.equal(enqueuedHtml1.includes("in-failed"), true, "failed 的 URL 不算已送，應保留");
+  assert.equal(enqueuedHtml1.includes("older-than-7d"), true, "7 天外的 URL 不算已送，應保留");
+  assert.equal(enqueuedHtml1.includes("全新無連結新聞標題"), true, "未送過的無連結項目應保留");
+  assert.equal(
+    enqueuedHtml1.includes("（另有 4 則先前已發送或過期，完整內容見情報頁）"),
+    true,
+    "有項目被略過時，訊息最後應加上固定文字（N=4）"
+  );
+
+  // 2. 驗證「另有 N 則」那一行不影響雜湊，且舊版 pending 時重跑內容相同會冪等略過：
+  //    此時上一筆新入列的早盤訊息仍在 pending 狀態；若重跑時少帶 1 筆週四過期新聞（使略過數 N 從 4 變成 3，但過濾後保留的 9 筆完全相同），
+  //    因為 hashSource 不含「另有 N 則」，雜湊必須完全一致並回傳 idempotent_duplicate！
+  const mondayMorningRowsFewerOmitted = mondayMorningRows.filter((r) => r[8] !== "https://news.example.com/thu-old");
+  const hookResIdemp = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "早盤", mondayMorningRowsFewerOmitted);
+  assert.equal(hookResIdemp.ok, true);
+  assert.equal(hookResIdemp.skipped, true);
+  assert.equal(hookResIdemp.reason, "idempotent_duplicate", "舊版 pending 時重跑過濾後內容相同（即使 N 不同），必須冪等略過");
+
+  // 3. 執行 processTelegramQueue_：舊的 pending 列 (hp_old) 被標為 superseded，新版包含 in-pending 等 9 筆項目正式送出 (sent)
+  const procMorning = ctx.processTelegramQueue_({ nowMs: new Date("2026-12-07T07:35:00+08:00").getTime() });
+  assert.equal(procMorning.ok, true);
+  assert.equal(procMorning.sent, 1);
+  assert.equal(procMorning.superseded, 1, "舊的 pending 列應被標為 superseded");
+  const sentMorningText = apiCalls.filter((c) => c.method === "sendMessage").pop().body.text;
+  assert.equal(sentMorningText.includes("in-pending"), true, "舊 pending 被 superseded 後，送出的新版完整包含該項目");
+
+  // 4. 同 session 重跑：
+  //    (4a) 重跑沒有任何新項目 -> 全部被濾光，不入列，回傳 { skipped: true, reason: "no_new_items_after_dedupe" }
+  const hookResRerunNoNew = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "早盤", mondayMorningRows);
+  assert.equal(hookResRerunNoNew.ok, true);
+  assert.equal(hookResRerunNoNew.skipped, true);
+  assert.equal(hookResRerunNoNew.reason, "no_new_items_after_dedupe", "重跑後全部濾光時不得入列");
+
+  //    (4b) 同 session 重跑多了 1 筆新新聞 (mon-morning-new) -> 只送這 1 筆新項目，標題加「（更新）」，且舊訊息不被刪除
+  const mondayMorningRerunWith1New = mondayMorningRows.concat([
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "早盤補抓新新聞結論", "早盤新摘要", "", "https://news.example.com/mon-morning-new", "經濟日報", "第三方", "", "是", "2026/12/07 07:40:00", "消息摘要", ""],
+  ]);
+  const hookResRerun1New = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "早盤", mondayMorningRerunWith1New);
+  assert.equal(hookResRerun1New.ok, true);
+  assert.equal(hookResRerun1New.skipped, false);
+  assert.equal(hookResRerun1New.updated, true, "同 session 重跑有新項目時標題應標為（更新）");
+  const procMorningRerun = ctx.processTelegramQueue_({ nowMs: new Date("2026-12-07T07:42:00+08:00").getTime() });
+  assert.equal(procMorningRerun.sent, 1);
+  assert.equal(procMorningRerun.deleted, 0, "ai_* 事件的新版只有新項目，舊訊息必須保留不得刪除");
+  const sentRerunText = apiCalls.filter((c) => c.method === "sendMessage").pop().body.text;
+  assert.equal(sentRerunText.includes("🤖 AI 個股消息摘要（2026/12/07 早盤）（更新）"), true);
+  assert.equal(sentRerunText.includes("mon-morning-new"), true, "同 session 重跑應包含新項目");
+  assert.equal(sentRerunText.includes("fri-keep"), false, "同 session 先前已送過的項目不得重送");
+  assert.equal(sentRerunText.includes("（另有 13 則先前已發送或過期，完整內容見情報頁）"), true);
+
+  // 5. 跨 session 去重（同日盤後）：早盤送過的 mon-morning-new 與 fri-keep 不再送，只送盤後新新聞 mon-after-new
+  const mondayAfterRows = [
+    ["2026/12/07", "盤後", "個股", "2330", "台積電", "早盤已送新聞", "摘要", "", "https://news.example.com/mon-morning-new", "經濟日報", "第三方", "", "是", "2026/12/07 20:30:00", "消息摘要", ""],
+    ["2026/12/07", "盤後", "個股", "2330", "台積電", "盤後全新新聞結論", "盤後新摘要", "", "https://news.example.com/mon-after-new", "經濟日報", "第三方", "", "是", "2026/12/07 20:30:00", "消息摘要", ""],
+  ];
+  const hookResAfter = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "盤後", mondayAfterRows);
+  assert.equal(hookResAfter.ok, true);
+  assert.equal(hookResAfter.skipped, false);
+  const afterHtml = sheetMap["TG佇列"]._data[sheetMap["TG佇列"].getLastRow() - 1][4];
+  assert.equal(afterHtml.includes("mon-morning-new"), false, "早盤已送過的新聞在盤後不得再送");
+  assert.equal(afterHtml.includes("mon-after-new"), true, "盤後新新聞應送出");
+  assert.equal(afterHtml.includes("（另有 1 則先前已發送或過期，完整內容見情報頁）"), true);
+
+  // 6. 連假後的第一個交易日：依 CONFIG.HOLIDAYS 計算
+  //    將 2026/12/7 (一) 加入 CONFIG.HOLIDAYS，則 2026/12/08 (二) 的前一交易日為 2026/12/04 (五)：
+  //    2026/12/03 (四) 應判定過期濾掉，而 2026/12/04 (五) ~ 2026/12/07 (一) 的未送新聞應保留
+  ctx.CONFIG.HOLIDAYS.push("2026/12/7");
+  try {
+    sheetMap["消息原始"]._data.push(
+      ["2026/12/03", "2330", "", "連假前週四新聞", "https://news.example.com/holiday-thu-old", "經濟日報", "第三方", "2026/12/03 18:00:00", "zh"],
+      ["2026/12/04", "2330", "", "連假前週五新聞", "https://news.example.com/holiday-fri-keep", "經濟日報", "第三方", "2026/12/04 18:00:00", "zh"]
+    );
+    const afterHolidayRows = [
+      ["2026/12/08", "早盤", "個股", "2330", "台積電", "連假前週四過期結論", "摘要", "", "https://news.example.com/holiday-thu-old", "經濟日報", "第三方", "", "是", "2026/12/08 07:30:00", "消息摘要", ""],
+      ["2026/12/08", "早盤", "個股", "2330", "台積電", "連假前週五保留結論", "摘要", "", "https://news.example.com/holiday-fri-keep", "經濟日報", "第三方", "", "是", "2026/12/08 07:30:00", "消息摘要", ""],
+    ];
+    const hookResHoliday = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/08", "早盤", afterHolidayRows);
+    assert.equal(hookResHoliday.ok, true);
+    const holidayHtml = sheetMap["TG佇列"]._data[sheetMap["TG佇列"].getLastRow() - 1][4];
+    assert.equal(holidayHtml.includes("holiday-thu-old"), false, "連假前早於最後交易日 (12/04) 的 12/03 新聞應濾掉");
+    assert.equal(holidayHtml.includes("holiday-fri-keep"), true, "連假前最後交易日 (12/04) 的新聞應保留");
+  } finally {
+    ctx.CONFIG.HOLIDAYS.pop();
+  }
+
+  // 7. 週日週報例外（2026/12/06 為週日，非交易日）：1-1 去重與 1-2 過期規則都不套用
+  const sundayWeeklyRows = [
+    ["2026/12/06", "盤後", "題材", "", "CoWoS", "週報回顧已送新聞", "週報摘要1", "", "https://news.example.com/already-sent", "經濟日報", "第三方", "", "是", "2026/12/06 20:30:00", "題材消息", ""],
+    ["2026/12/06", "盤後", "題材", "", "CoWoS", "週報回顧週四新聞", "週報摘要2", "", "https://news.example.com/thu-old", "經濟日報", "第三方", "", "是", "2026/12/06 20:30:00", "題材消息", ""],
+  ];
+  const hookResSunday = ctx.dispatchTelegramIntelHook_("題材消息", "2026/12/06", "盤後", sundayWeeklyRows);
+  assert.equal(hookResSunday.ok, true);
+  assert.equal(hookResSunday.skipped, false);
+  const sundayHtml = sheetMap["TG佇列"]._data[sheetMap["TG佇列"].getLastRow() - 1][4];
+  assert.equal(sundayHtml.includes("already-sent"), true, "週日週報不套用 1-1 去重，應保留已送新聞");
+  assert.equal(sundayHtml.includes("thu-old"), true, "週日週報不套用 1-2 過期規則，應保留週四新聞");
+  assert.equal(sundayHtml.includes("先前已發送或過期"), false, "週日週報無略過項目");
+
+  // 8. 確認 writeIntelPart_ 寫入「每日情報」與網頁 API 不受影響（即使 Telegram 端全部濾光，每日情報仍完整寫入）
+  const writeRes = ctx.writeIntelPart_(
+    "消息摘要",
+    "2026/12/07",
+    "早盤",
+    [
+      {
+        cat: "個股",
+        code: "2330",
+        name: "台積電",
+        title: "已送過新聞在情報頁仍完整顯示",
+        origTitle: "已送過新聞原題",
+        summary: "網頁情報頁與每日情報工作表不受 Telegram 去重影響。",
+        value: "",
+        url: "https://news.example.com/already-sent",
+        src: "經濟日報",
+        level: "第三方",
+        verify: true,
+      },
+      {
+        cat: "個股",
+        code: "2330",
+        name: "台積電",
+        title: "週四新聞在情報頁仍完整顯示",
+        origTitle: "週四舊新聞原題",
+        summary: "過期規則只影響 Telegram，不影響每日情報。",
+        value: "",
+        url: "https://news.example.com/thu-old",
+        src: "經濟日報",
+        level: "第三方",
+        verify: true,
+      },
+    ]
+  );
+  assert.equal(writeRes.ok, true);
+  assert.equal(writeRes.written, 2, "每日情報工作表應完整寫入 2 筆，不受 Telegram 去重/過期影響");
+  const latestIntel = ctx.readLatestIntel_(ctx.SpreadsheetApp.getActiveSpreadsheet());
+  assert.equal(latestIntel.items.length, 2, "網頁 API 讀取的每日情報項目數仍為完整的 2 筆");
+});
+
+test("s31 §2 整份重送事件刪除舊訊息：白名單與非白名單、全部sent才刪、不刪最新版、不跨日跨事件、47小時限制、not found/400/429重試3次上限、每輪20則上限、deleted後重跑（更新）與冪等、診斷（0 檔）（更新）刪舊版", () => {
+  const apiCalls = [];
+  let deleteBehaviorByMsgId = {};
+  let nextSentMsgId = 1000;
+
+  const { ctx, propsStore, sheetMap } = loadBackend({
+    properties: {
+      TELEGRAM_ENABLED: "Y",
+      TELEGRAM_BOT_TOKEN: FAKE_BOT_TOKEN,
+      TELEGRAM_CHAT_ID: FAKE_CHAT_ID,
+      TG_TOPIC_20261207: "301",
+      TG_TOPIC_20261206: "300",
+    },
+    sheets: {
+      體檢快照: [
+        ["日期", "代號", "名稱", "對象類別", "立數", "立級", "破數", "破級", "防守價", "收盤", "成立原因", "寫入時間"],
+        ["'2026/12/04", "'2330", "台積電", "持股", 2, "立 2（試單）", 0, "無", 1000, 1020, "收盤 > MA20", "2026/12/04 15:10:00"],
+      ],
+      TG佇列: [
+        ["id", "日期", "事件鍵", "序號", "內容", "內容雜湊", "狀態", "notBefore", "嘗試次數", "message_id", "更新時間", "已通知"],
+      ],
+    },
+    fetch: (url, opts) => {
+      const method = url.split("/").pop();
+      const body = JSON.parse(opts.payload || "{}");
+      apiCalls.push({ method, body });
+      if (method === "deleteMessage") {
+        const mid = String(body.message_id);
+        const handler = deleteBehaviorByMsgId[mid];
+        if (typeof handler === "function") {
+          return handler(body);
+        }
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ ok: true, result: true }),
+        };
+      }
+      nextSentMsgId += 1;
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ ok: true, result: { message_id: nextSentMsgId } }),
+      };
+    },
+  });
+
+  const nowMs = new Date("2026-12-07T15:30:00+08:00").getTime();
+
+  // 1. 驗證：
+  //    - 新版部分未送時（例如新版共 2 段，第 1 段 sent、第 2 段 pending/unknown/failed）絕不刪舊版
+  //    - 不跨日（2026/12/06 的同事件舊訊息不刪）、不跨事件（diag_upgrade 的舊訊息不因 diag_stand2 更新而刪）
+  //    - 非白名單事件（ai_*、notice_*、diag_overview、test_message）不刪
+  sheetMap["TG佇列"]._data.push(
+    // (a) 前一日 (2026/12/06) 的 diag_stand2 舊訊息 -> 不跨日，絕不可刪
+    ["20261206_diag_stand2_old_1", "2026/12/06", "diag_stand2", "1", "前日立2", "h_prev_day", "sent", "", "1", "801", "2026/12/06 15:10:00", ""],
+    // (b) 同日另一個事件 diag_upgrade 的訊息 -> 不跨事件，絕不可刪
+    ["20261207_diag_upgrade_v1_1", "2026/12/07", "diag_upgrade", "1", "升級v1", "h_upg_v1", "sent", "", "1", "802", "2026/12/07 15:10:00", ""],
+    // (c) 非白名單事件 (diag_overview, ai_消息摘要_早盤, notice_abc, test_message) 雖有舊版與新版皆 sent，也絕不刪除
+    ["20261207_diag_overview_v1_1", "2026/12/07", "diag_overview", "1", "總覽v1", "h_ov_1", "sent", "", "1", "803", "2026/12/07 15:10:00", ""],
+    ["20261207_diag_overview_v2_1", "2026/12/07", "diag_overview", "1", "總覽v2", "h_ov_2", "sent", "", "1", "804", "2026/12/07 15:20:00", ""],
+    ["20261207_ai_消息摘要_早盤_v1_1", "2026/12/07", "ai_消息摘要_早盤", "1", "AIv1", "h_ai_1", "sent", "", "1", "805", "2026/12/07 07:35:00", ""],
+    ["20261207_ai_消息摘要_早盤_v2_1", "2026/12/07", "ai_消息摘要_早盤", "1", "AIv2", "h_ai_2", "sent", "", "1", "806", "2026/12/07 07:45:00", ""],
+    ["20261207_notice_abc_v1_1", "2026/12/07", "notice_abc", "1", "通知v1", "h_nt_1", "sent", "", "1", "807", "2026/12/07 10:00:00", ""],
+    ["20261207_notice_abc_v2_1", "2026/12/07", "notice_abc", "1", "通知v2", "h_nt_2", "sent", "", "1", "808", "2026/12/07 10:05:00", ""],
+    // (d) 同日 diag_stand2：舊版 v1 (msgId=810, sent)，新版 v2 共 2 段（第 1 段 sent、第 2 段 failed）-> 部分未送，不得刪舊版 810
+    ["20261207_diag_stand2_v1_1", "2026/12/07", "diag_stand2", "1", "立2舊版v1", "h_st2_v1", "sent", "", "1", "810", "2026/12/07 15:10:00", ""],
+    ["20261207_diag_stand2_v2_1", "2026/12/07", "diag_stand2", "1", "立2新版v2-1", "h_st2_v2", "sent", "", "1", "811", "2026/12/07 15:20:00", ""],
+    ["20261207_diag_stand2_v2_2", "2026/12/07", "diag_stand2", "2", "立2新版v2-2", "h_st2_v2", "failed", "", "1", "", "2026/12/07 15:20:00", ""]
+  );
+
+  propsStore.TG_QUEUE_PENDING = "1";
+  const resPartial = ctx.processTelegramQueue_({ nowMs });
+  assert.equal(resPartial.deleted, 0, "新版部分未送成、跨日、跨事件或非白名單事件皆不得刪除");
+  assert.equal(apiCalls.filter((c) => c.method === "deleteMessage").length, 0);
+
+  // 將 diag_stand2 新版 v2 的第 2 段改為 pending，讓 processTelegramQueue_ 把第 2 段送出，使新版 v2 全部變為 sent -> 自動刪除舊版 810，且絕不刪最新版 (811 與新送出的第 2 段)
+  sheetMap["TG佇列"]._data[sheetMap["TG佇列"]._data.length - 1][6] = "pending";
+  propsStore.TG_QUEUE_PENDING = "1";
+  const resFullSent = ctx.processTelegramQueue_({ nowMs });
+  assert.equal(resFullSent.sent, 1, "送出新版第 2 段");
+  assert.equal(resFullSent.deleted, 1, "新版全部 sent 後應立即刪除舊版 810");
+  const delCalls1 = apiCalls.filter((c) => c.method === "deleteMessage");
+  assert.equal(delCalls1.length, 1);
+  assert.equal(delCalls1[0].body.message_id, 810, "只刪除同日同事件的舊版 810，不刪最新版或跨日 801");
+  const row810 = sheetMap["TG佇列"]._data.find((r) => r[9] === "810");
+  const row811 = sheetMap["TG佇列"]._data.find((r) => r[9] === "811");
+  assert.equal(row810[6], "deleted");
+  assert.equal(row811[6], "sent", "最新版絕不被刪除");
+
+  // 2. 驗證舊版變成 deleted 後，下一次重跑的「（更新）」判斷與冪等判斷仍以最新的 sent 版本 (h_st2_v2) 為準：
+  //    - 先對 diag_break2 測試：v1 (sent) -> v2 (sent) 後 v1 變成 deleted -> 再入列與 v2 相同內容時必須 idempotent_duplicate；入列 v3 新內容時 updated=true
+  ctx.enqueueTelegramEvent_("diag_break2", "🟢 破2以上（1 檔）", ["・<b>2330 台積電</b>：破2 v1"], "2026/12/07", {
+    hashSource: "break2_v1",
+    useQueueActiveForUpdate: true,
+  });
+  ctx.processTelegramQueue_({ nowMs });
+  const enqBr2V2 = ctx.enqueueTelegramEvent_("diag_break2", "🟢 破2以上（1 檔）", ["・<b>2330 台積電</b>：破2 v2"], "2026/12/07", {
+    hashSource: "break2_v2",
+    useQueueActiveForUpdate: true,
+  });
+  assert.equal(enqBr2V2.updated, true);
+  const procBr2V2 = ctx.processTelegramQueue_({ nowMs });
+  assert.equal(procBr2V2.sent, 1);
+  assert.equal(procBr2V2.deleted, 1, "diag_break2 v1 應在 v2 送出後被刪除標為 deleted");
+
+  const enqBr2Dup = ctx.enqueueTelegramEvent_("diag_break2", "🟢 破2以上（1 檔）", ["・<b>2330 台積電</b>：破2 v2"], "2026/12/07", {
+    hashSource: "break2_v2",
+    useQueueActiveForUpdate: true,
+  });
+  assert.equal(enqBr2Dup.skipped, true);
+  assert.equal(enqBr2Dup.reason, "idempotent_duplicate", "舊版 deleted 後，重跑與最新 sent 版本相同內容仍應冪等略過");
+
+  const enqBr2V3 = ctx.enqueueTelegramEvent_("diag_break2", "🟢 破2以上（1 檔）", ["・<b>2330 台積電</b>：破2 v3"], "2026/12/07", {
+    hashSource: "break2_v3",
+    useQueueActiveForUpdate: true,
+  });
+  assert.equal(enqBr2V3.ok, true);
+  assert.equal(enqBr2V3.updated, true, "舊版 deleted 後，重跑新內容仍應判定為（更新）");
+  ctx.processTelegramQueue_({ nowMs });
+
+  // 3. 驗證診斷「（0 檔）（更新）」送出後，也會刪舊版：
+  const diagItemStand2 = {
+    code: "2330",
+    name: "台積電",
+    scopeType: "持股",
+    date: "2026/12/07",
+    dataDate: "2026/12/07",
+    close: 1050,
+    standStatus: "立 2（試單）",
+    breakStatus: "無",
+    signal: { standCount: 2, breakCount: 0, defensePrice: 1010 },
+    defensePriceText: "1010.00",
+    defenseDistText: "+3.81%",
+    signalReasons: "收盤 > MA20",
+  };
+  const diagItemStand0 = Object.assign({}, diagItemStand2, {
+    standStatus: "無",
+    signal: { standCount: 0, breakCount: 0, defensePrice: 1010 },
+  });
+  // 先清除今日佇列中的 diag_* 以獨立測試 sendTelegramDiagnosisSummary_
+  sheetMap["TG佇列"]._data.splice(1);
+  apiCalls.length = 0;
+
+  ctx.sendTelegramDiagnosisSummary_([diagItemStand2], "2026/12/07", {
+    pocketLines: ["・錢袋 1：今日損益 +$1,000"],
+    now: new Date("2026-12-07T15:10:00+08:00"),
+  });
+  ctx.processTelegramQueue_({ nowMs });
+  const stand2RowV1 = sheetMap["TG佇列"]._data.find((r) => r[2] === "diag_stand2");
+  assert.equal(stand2RowV1[6], "sent");
+  const stand2MsgIdV1 = stand2RowV1[9];
+  assert.ok(stand2MsgIdV1);
+
+  // 重跑時 2330 變成無立（0 檔） -> 送出「🔴 立2以上（0 檔）（更新）」，送出後舊版 stand2RowV1 必須被刪除！
+  ctx.sendTelegramDiagnosisSummary_([diagItemStand0], "2026/12/07", {
+    pocketLines: ["・錢袋 1：今日損益 +$1,000"],
+    now: new Date("2026-12-07T15:40:00+08:00"),
+  });
+  const procZeroUpdate = ctx.processTelegramQueue_({ nowMs });
+  assert.equal(procZeroUpdate.sent, 2, "送出 diag_downgrade 與 diag_stand2（0 檔）（更新）共 2 則");
+  assert.equal(procZeroUpdate.deleted, 1, "診斷『（0 檔）（更新）』送出後，必須刪除舊版訊息");
+  assert.equal(stand2RowV1[6], "deleted");
+
+  // 4. 驗證 47 小時限制（delete_skipped）、not found 視為 deleted、其他 400 標 delete_failed、429 重試 3 次後標 delete_failed：
+  sheetMap["TG佇列"]._data.splice(1);
+  apiCalls.length = 0;
+  deleteBehaviorByMsgId = {
+    // 902: 回傳 message to delete not found -> 視為 deleted
+    "902": () => ({
+      getResponseCode: () => 400,
+      getContentText: () => JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: message to delete not found" }),
+    }),
+    // 903: 回傳其他 400 錯誤 -> 標記 delete_failed，不重試
+    "903": () => ({
+      getResponseCode: () => 400,
+      getContentText: () => JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: message can't be deleted for everyone" }),
+    }),
+    // 904: 持續回傳 429 -> 留待重試，滿 3 次後標記 delete_failed
+    "904": () => ({
+      getResponseCode: () => 429,
+      getContentText: () => JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 10 }, description: "Too Many Requests: retry after 10" }),
+    }),
+  };
+
+  sheetMap["TG佇列"]._data.push(
+    // 901: 送出時間距今 47 小時又 1 分鐘（2026/12/05 16:28:00 vs now 2026/12/07 15:30:00，相差 47h02m > 47h） -> delete_skipped，不呼叫 API
+    ["20261207_finmind_盤後_old1_1", "2026/12/07", "finmind_盤後", "1", "舊1", "h_fm_old1", "sent", "", "1", "901", "2026/12/05 16:28:00", ""],
+    // 902: not found -> deleted
+    ["20261207_finmind_盤後_old2_1", "2026/12/07", "finmind_盤後", "1", "舊2", "h_fm_old2", "sent", "", "1", "902", "2026/12/07 15:00:00", ""],
+    // 903: 其他 400 -> delete_failed
+    ["20261207_finmind_盤後_old3_1", "2026/12/07", "finmind_盤後", "1", "舊3", "h_fm_old3", "sent", "", "1", "903", "2026/12/07 15:05:00", ""],
+    // 904: 429 重試 3 次 -> delete_failed
+    ["20261207_finmind_盤後_old4_1", "2026/12/07", "finmind_盤後", "1", "舊4", "h_fm_old4", "sent", "", "1", "904", "2026/12/07 15:10:00", ""],
+    // 最新版 (已 sent)
+    ["20261207_finmind_盤後_new_1", "2026/12/07", "finmind_盤後", "1", "新版", "h_fm_new", "sent", "", "1", "999", "2026/12/07 15:25:00", ""]
+  );
+
+  // 第 1 輪：901 -> delete_skipped (不呼叫 API)；902 -> deleted；903 -> delete_failed；904 -> 第 1 次 429 留待重試 (status 仍為 sent)
+  propsStore.TG_QUEUE_PENDING = "1";
+  const rDelRun1 = ctx.processTelegramQueue_({ nowMs });
+  assert.equal(rDelRun1.deleteSkipped, 1, "超過 47 小時的 901 應標為 delete_skipped");
+  assert.equal(rDelRun1.deleted, 1, "not found 的 902 應視為 deleted");
+  assert.equal(rDelRun1.deleteFailed, 1, "其他 400 的 903 應標為 delete_failed");
+  assert.equal(rDelRun1.deferred429, 1, "904 遇到 429 應延後重試");
+  assert.equal(
+    apiCalls.some((c) => c.method === "deleteMessage" && String(c.body.message_id) === "901"),
+    false,
+    "超過 47 小時的舊訊息絕不得呼叫 deleteMessage API"
+  );
+  const row901 = sheetMap["TG佇列"]._data.find((r) => r[9] === "901");
+  const row902 = sheetMap["TG佇列"]._data.find((r) => r[9] === "902");
+  const row903 = sheetMap["TG佇列"]._data.find((r) => r[9] === "903");
+  const row904 = sheetMap["TG佇列"]._data.find((r) => r[9] === "904");
+  assert.equal(row901[6], "delete_skipped");
+  assert.equal(row902[6], "deleted");
+  assert.equal(row903[6], "delete_failed");
+  assert.equal(row904[6], "sent", "第 1 次 429 後狀態維持 sent 留待下一輪");
+  assert.equal(propsStore.TG_QUEUE_PENDING, "1", "仍有待重試刪除的 904，TG_QUEUE_PENDING 應維持 '1'");
+
+  // 第 2 輪（推進時間 +15 秒越過 notBefore）：904 第 2 次 429 留待重試
+  const rDelRun2 = ctx.processTelegramQueue_({ nowMs: nowMs + 15000 });
+  assert.equal(rDelRun2.deferred429, 1);
+  assert.equal(row904[6], "sent", "第 2 次 429 後狀態仍維持 sent");
+
+  // 第 3 輪（再推進時間 +30 秒）：904 第 3 次 429，達 3 次上限，標記為 delete_failed 並放棄重試
+  const rDelRun3 = ctx.processTelegramQueue_({ nowMs: nowMs + 30000 });
+  assert.equal(rDelRun3.deleteFailed, 1, "第 3 次嘗試仍失敗時應標為 delete_failed");
+  assert.equal(row904[6], "delete_failed");
+  assert.equal(propsStore.TG_QUEUE_PENDING, "0", "放棄重試後無待辦項目，TG_QUEUE_PENDING 歸零");
+  const calls904 = apiCalls.filter((c) => c.method === "deleteMessage" && String(c.body.message_id) === "904");
+  assert.equal(calls904.length, 3, "904 最多只呼叫 3 次 deleteMessage");
+
+  // 5. 驗證每輪刪除上限 20 則（25 則舊訊息分 2 輪：第 1 輪刪 20 則，第 2 輪刪 5 則）：
+  sheetMap["TG佇列"]._data.splice(1);
+  apiCalls.length = 0;
+  deleteBehaviorByMsgId = {};
+  for (let idx = 1; idx <= 25; idx++) {
+    sheetMap["TG佇列"]._data.push([
+      `20261207_diag_keylevels_old_${idx}`,
+      "2026/12/07",
+      "diag_keylevels",
+      "1",
+      `舊關鍵價 ${idx}`,
+      `h_kl_old_${idx}`,
+      "sent",
+      "",
+      "1",
+      String(2000 + idx),
+      "2026/12/07 15:00:00",
+      "",
+    ]);
+  }
+  sheetMap["TG佇列"]._data.push([
+    "20261207_diag_keylevels_latest_1",
+    "2026/12/07",
+    "diag_keylevels",
+    "1",
+    "最新關鍵價",
+    "h_kl_latest",
+    "sent",
+    "",
+    "1",
+    "2999",
+    "2026/12/07 15:25:00",
+    "",
+  ]);
+  propsStore.TG_QUEUE_PENDING = "1";
+  const rBatch1 = ctx.processTelegramQueue_({ nowMs });
+  assert.equal(rBatch1.deleted, 20, "每輪最多刪除 20 則");
+  assert.equal(rBatch1.hasMorePending, true, "尚有 5 則待刪，hasMorePending 應為 true");
+  assert.equal(propsStore.TG_QUEUE_PENDING, "1");
+
+  const rBatch2 = ctx.processTelegramQueue_({ nowMs });
+  assert.equal(rBatch2.deleted, 5, "第 2 輪刪完剩餘 5 則");
+  assert.equal(rBatch2.hasMorePending, false);
+  assert.equal(propsStore.TG_QUEUE_PENDING, "0");
+});
+
+test("s31b 修正驗證：超長題材/個股單則切分與續塊保留去重鍵、第13欄刪除嘗試次數獨立、未通知unknown不刪與交錯重試、7天日曆日視窗第7/8天邊界、送出時間異常保守略過、同連結多檔股票與同批同代號重複", () => {
+  const apiCalls = [];
+  let nextMsgId = 3000;
+  let deleteBehaviorByMsgId = {};
+  let send429CountForOld = 0;
+
+  const { ctx, propsStore, sheetMap } = loadBackend({
+    properties: {
+      TELEGRAM_ENABLED: "Y",
+      TELEGRAM_BOT_TOKEN: FAKE_BOT_TOKEN,
+      TELEGRAM_CHAT_ID: FAKE_CHAT_ID,
+      TG_TOPIC_20261207: "401",
+    },
+    sheets: {
+      持股: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+        ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+        ["2303", "聯電", 100000, 2000, 50, 52, 4000, 0.04],
+      ],
+      題材對照: [
+        ["代號", "名稱", "市場", "官方產業別", "概念題材", "題材來源", "確認狀態", "更新日", "英文名稱", "英文搜尋詞"],
+        ["'2330", "台積電", "上市", "半導體業", "AI 伺服器", "使用者", "已確認", "2026/12/01", "TSMC", ""],
+      ],
+      消息原始: [
+        ["日期", "代號", "題材", "標題", "連結", "來源名稱", "來源等級", "擷取時間", "語言"],
+      ],
+      每日情報: [
+        ["日期", "時段", "分類", "代號", "名稱", "標題", "摘要", "數值", "來源網址", "來源名稱", "來源等級", "時間碼", "需查證", "寫入時間", "部分", "原始標題"],
+      ],
+      // 刻意使用舊版 12 欄表頭，驗證讀取舊 12 欄工作表不出錯且 ensureSheetHeaders_ 自動補上第 13 欄「刪除嘗試次數」
+      TG佇列: [
+        ["id", "日期", "事件鍵", "序號", "內容", "內容雜湊", "狀態", "notBefore", "嘗試次數", "message_id", "更新時間", "已通知"],
+      ],
+    },
+    fetch: (url, opts) => {
+      const method = url.split("/").pop();
+      const body = JSON.parse(opts.payload || "{}");
+      apiCalls.push({ method, body });
+      if (method === "deleteMessage") {
+        const mid = String(body.message_id);
+        if (typeof deleteBehaviorByMsgId[mid] === "function") {
+          return deleteBehaviorByMsgId[mid](body);
+        }
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ ok: true, result: true }),
+        };
+      }
+      if (method === "sendMessage" && body.text && body.text.includes("發送曾重試兩次之舊版") && send429CountForOld < 2) {
+        send429CountForOld += 1;
+        return {
+          getResponseCode: () => 429,
+          getContentText: () => JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 5 }, description: "Too Many Requests: retry after 5" }),
+        };
+      }
+      nextMsgId += 1;
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ ok: true, result: { message_id: nextMsgId } }),
+      };
+    },
+  });
+
+  const nowMs = new Date("2026-12-07T08:00:00+08:00").getTime();
+
+  // =========================================================================
+  // 1. 阻擋項 1：20 則同題材、各 120 字摘要（Codex 離線重現資料）+ 單則超長摘要
+  //    - 真實入列、送出、重跑端到端驗證：
+  //      切分後拆為多個 block（續塊開頭為「🏷 <b>題材：AI 伺服器（續）</b>」），每個 block <= 3500 字，不落入純文字截斷；
+  //      20 則的 URL 鍵與標題鍵從佇列送出內容 100% 抽得回來；重跑時 20 則全部被濾掉！
+  // =========================================================================
+  const summary120 = "甲".repeat(120);
+  const twentyThemeRows = [];
+  for (let i = 1; i <= 20; i++) {
+    const u = `https://news.example.com/ai-server-item-${i}`;
+    sheetMap["消息原始"]._data.push([
+      "2026/12/07",
+      "",
+      "AI 伺服器",
+      `AI伺服器新聞原題${i}`,
+      u,
+      "經濟日報",
+      "第三方",
+      "2026/12/07 06:10:00",
+      "zh",
+    ]);
+    twentyThemeRows.push([
+      "2026/12/07",
+      "早盤",
+      "題材",
+      "",
+      "AI 伺服器",
+      `AI伺服器重點結論第${i}則`,
+      summary120,
+      "",
+      u,
+      "經濟日報",
+      "第三方",
+      "",
+      "是",
+      "2026/12/07 07:30:00",
+      "題材消息",
+      `AI伺服器新聞原題${i}`,
+    ]);
+  }
+
+  const enq20Res = ctx.dispatchTelegramIntelHook_("題材消息", "2026/12/07", "早盤", twentyThemeRows);
+  assert.equal(enq20Res.ok, true);
+  assert.equal(enq20Res.skipped, false);
+  assert.ok(enq20Res.enqueuedChunks >= 2, "20 則 120 字摘要超過單則上限，應切分為至少 2 則訊息");
+  assert.equal(
+    sheetMap["TG佇列"]._data[0].length,
+    13,
+    "舊 12 欄工作表入列時，ensureSheetHeaders_ 應自動補齊第 13 欄『刪除嘗試次數』表頭"
+  );
+  assert.equal(sheetMap["TG佇列"]._data[0][12], "刪除嘗試次數");
+
+  // 送出這批題材消息
+  const proc20Res = ctx.processTelegramQueue_({ nowMs });
+  assert.equal(proc20Res.ok, true);
+  assert.equal(proc20Res.sent, enq20Res.enqueuedChunks);
+
+  // 從佇列中已送出的內容抽回 sentKeySet，確認 20 則 URL 鍵與 20 則標題鍵 100% 抽得回來，且包含「（續）」組標題
+  const extractedSet = {};
+  const sentThemeRows = sheetMap["TG佇列"]._data.slice(1).filter((r) => r[2] === "ai_題材消息_早盤" && r[6] === "sent");
+  const combinedSentHtml = sentThemeRows.map((r) => r[4]).join("\n\n");
+  assert.equal(
+    combinedSentHtml.includes("🏷 <b>題材：AI 伺服器（續）</b>"),
+    true,
+    "同一題材超過單一 block 上限時，續塊開頭應重複組標題並加『（續）』"
+  );
+  sentThemeRows.forEach((r) => ctx.extractTelegramAiSentKeysFromHtml_(r[4], extractedSet));
+  for (let i = 1; i <= 20; i++) {
+    assert.equal(
+      extractedSet[`url:https://news.example.com/ai-server-item-${i}`],
+      true,
+      `第 ${i} 則新聞的 URL 鍵必須從送出內容完整抽回`
+    );
+    assert.equal(
+      extractedSet[`title:AI伺服器重點結論第${i}則`],
+      true,
+      `第 ${i} 則新聞的標題鍵必須從送出內容完整抽回`
+    );
+  }
+
+  // 重跑這 20 則：全部被濾掉，不重送！
+  const rerun20Res = ctx.dispatchTelegramIntelHook_("題材消息", "2026/12/07", "早盤", twentyThemeRows);
+  assert.equal(rerun20Res.ok, true);
+  assert.equal(rerun20Res.skipped, true);
+  assert.equal(rerun20Res.reason, "no_new_items_after_dedupe", "重跑時 20 則已送新聞必須全部被濾掉");
+  assert.equal(rerun20Res.omittedCount, 20);
+
+  // 單則超長摘要（4,000 字）測試：只截短摘要文字，<b>標題</b>、<a href> 連結、等級標籤完整保留且抽得回去重鍵
+  const hugeSummary = "乙".repeat(4000);
+  const singleHugeBlocks = Array.from(
+    ctx.buildTelegramAiSummaryBlocks_([
+      {
+        cat: "個股",
+        code: "2330",
+        name: "台積電",
+        title: "單則超長摘要測試標題",
+        summary: hugeSummary,
+        value: "重訊",
+        url: "https://news.example.com/huge-single-item",
+        src: "公開觀測站",
+        level: "官方",
+        verify: false,
+      },
+    ])
+  );
+  const chunksHuge = Array.from(ctx.splitTelegramBlocksToChunks_("🤖 標題", singleHugeBlocks));
+  assert.equal(chunksHuge.length, 1);
+  assert.ok(chunksHuge[0].length <= 4096);
+  const hugeExtracted = ctx.extractTelegramAiSentKeysFromHtml_(chunksHuge[0], {});
+  assert.equal(hugeExtracted["url:https://news.example.com/huge-single-item"], true, "單則超長摘要截短後仍須保留 <a href> 連結鍵");
+  assert.equal(hugeExtracted["title:單則超長摘要測試標題"], true, "單則超長摘要截短後仍須保留 <b>標題</b> 鍵");
+  assert.equal(chunksHuge[0].includes("[官方]"), true, "單則超長摘要截短後仍須保留等級標籤");
+
+  // =========================================================================
+  // 2. 建議項 1（7 天日曆日視窗：寫入日與前 6 天）+ 追加項 5（同一篇新聞對應多檔股票 & 同批同代號重複）
+  // =========================================================================
+  // 在 TG佇列 放入：
+  // - 第 7 天 (2026/12/01，寫入日 2026/12/07 往前 6 天) 已送列 -> 算已送（應濾掉）
+  // - 第 8 天 (2026/11/30，寫入日 2026/12/07 往前 7 天) 已送列 -> 不算已送（應保留）
+  sheetMap["TG佇列"]._data.push(
+    [
+      "20261201_ai_消息摘要_早盤_d7_1",
+      "2026/12/01",
+      "ai_消息摘要_早盤",
+      "1",
+      '<b>🤖 AI</b>\n\n・<b>第7天標題</b>\n  └ 摘要（[第三方] <a href="https://news.example.com/day7-sent">經濟日報</a>）',
+      "hd7",
+      "sent",
+      "",
+      "1",
+      "3101",
+      "2026/12/01 07:35:00",
+      "",
+      "0",
+    ],
+    [
+      "20261130_ai_消息摘要_早盤_d8_1",
+      "2026/11/30",
+      "ai_消息摘要_早盤",
+      "1",
+      '<b>🤖 AI</b>\n\n・<b>第8天標題</b>\n  └ 摘要（[第三方] <a href="https://news.example.com/day8-outside">經濟日報</a>）',
+      "hd8",
+      "sent",
+      "",
+      "1",
+      "3102",
+      "2026/11/30 07:35:00",
+      "",
+      "0",
+    ]
+  );
+
+  // 同批包含：
+  // - 第 7 天已送連結 (day7-sent) -> 應被濾掉，計入 N (N=1)
+  // - 第 8 天連結 (day8-outside) -> 第 8 天不算已送，應保留
+  // - 同一連結 (shared-semi-url) 對應 2330 與 2303 兩檔 -> 首次兩則都保留
+  // - 2330 同代號重複出現一筆完全相同連結 (shared-semi-url) -> 靜默去掉，不計入 N（N 仍為 1）
+  const multiStockBatchRows = [
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "第7天已送結論", "摘要", "", "https://news.example.com/day7-sent", "經濟日報", "第三方", "", "是", "2026/12/07 07:35:00", "消息摘要", ""],
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "第8天視窗外結論", "摘要", "", "https://news.example.com/day8-outside", "經濟日報", "第三方", "", "是", "2026/12/07 07:35:00", "消息摘要", ""],
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "晶圓代工雙雄受惠結論(台積電)", "2330摘要", "", "https://news.example.com/shared-semi-url", "經濟日報", "第三方", "", "是", "2026/12/07 07:35:00", "消息摘要", ""],
+    ["2026/12/07", "早盤", "個股", "2330", "台積電", "晶圓代工雙雄受惠結論(台積電重複)", "2330重複摘要", "", "https://news.example.com/shared-semi-url", "經濟日報", "第三方", "", "是", "2026/12/07 07:35:00", "消息摘要", ""],
+    ["2026/12/07", "早盤", "個股", "2303", "聯電", "晶圓代工雙雄受惠結論(聯電)", "2303摘要", "", "https://news.example.com/shared-semi-url", "經濟日報", "第三方", "", "是", "2026/12/07 07:35:00", "消息摘要", ""],
+  ];
+
+  const enqMultiRes = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "早盤", multiStockBatchRows);
+  assert.equal(enqMultiRes.ok, true);
+  assert.equal(enqMultiRes.skipped, false);
+  const multiHtml = sheetMap["TG佇列"]._data[sheetMap["TG佇列"].getLastRow() - 1][4];
+  assert.equal(multiHtml.includes("day7-sent"), false, "第 7 天 (2026/12/01) 在 7 個日曆日視窗內，算已送應濾掉");
+  assert.equal(multiHtml.includes("day8-outside"), true, "第 8 天 (2026/11/30) 在 7 個日曆日視窗外，不算已送應保留");
+  assert.equal(multiHtml.includes("晶圓代工雙雄受惠結論(台積電)"), true, "同一連結對應 2330 應保留");
+  assert.equal(multiHtml.includes("晶圓代工雙雄受惠結論(聯電)"), true, "同一連結對應 2303 同批也應保留");
+  assert.equal(multiHtml.includes("晶圓代工雙雄受惠結論(台積電重複)"), false, "同批同代號重複出現應靜默去掉");
+  assert.equal(
+    multiHtml.includes("（另有 1 則先前已發送或過期，完整內容見情報頁）"),
+    true,
+    "同批同代號重複靜默去掉不計入 N，N 只計真正已送的 day7-sent (N=1)"
+  );
+
+  // 送出這則早盤消息後，盤後再送同一連結對應 2330 與 2303 -> 兩則都因為跨次連結去重而被濾掉！
+  ctx.processTelegramQueue_({ nowMs: nowMs + 1000 });
+  const afterMultiRows = [
+    ["2026/12/07", "盤後", "個股", "2330", "台積電", "盤後再送2330", "摘要", "", "https://news.example.com/shared-semi-url", "經濟日報", "第三方", "", "是", "2026/12/07 20:30:00", "消息摘要", ""],
+    ["2026/12/07", "盤後", "個股", "2303", "聯電", "盤後再送2303", "摘要", "", "https://news.example.com/shared-semi-url", "經濟日報", "第三方", "", "是", "2026/12/07 20:30:00", "消息摘要", ""],
+  ];
+  const enqAfterMultiRes = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "盤後", afterMultiRows);
+  assert.equal(enqAfterMultiRes.ok, true);
+  assert.equal(enqAfterMultiRes.skipped, true);
+  assert.equal(enqAfterMultiRes.reason, "no_new_items_after_dedupe", "先前任一檔送過該連結，後續再送時兩檔都濾掉");
+  assert.equal(enqAfterMultiRes.omittedCount, 2);
+
+  // =========================================================================
+  // 3. 阻擋項 2：發送嘗試次數（第 9 欄）與刪除嘗試次數（第 13 欄）完全分開 + 讀取舊 12 欄資料列 + 刪除 5xx 三次跨輪計數
+  // =========================================================================
+  sheetMap["TG佇列"]._data.splice(1);
+  apiCalls.length = 0;
+  send429CountForOld = 0;
+
+  // 舊版 finmind_盤後 入列並經歷 2 次 sendMessage 429、第 3 次成功（此時第 9 欄「嘗試次數」為 "3"，第 13 欄「刪除嘗試次數」為 "0"）
+  ctx.enqueueTelegramEvent_("finmind_盤後", "💼 籌碼與營收重點", ["・<b>2330 台積電</b>：發送曾重試兩次之舊版"], "2026/12/07");
+  ctx.processTelegramQueue_({ nowMs: nowMs + 10000 }); // 第 1 次 sendMessage 429 (attempts=1)
+  ctx.processTelegramQueue_({ nowMs: nowMs + 20000 }); // 第 2 次 sendMessage 429 (attempts=2)
+  const sendTry3 = ctx.processTelegramQueue_({ nowMs: nowMs + 30000 }); // 第 3 次 sendMessage 成功 (attempts=3, status=sent)
+  assert.equal(sendTry3.sent, 1);
+  const oldFinMindRow = sheetMap["TG佇列"]._data[1];
+  assert.equal(oldFinMindRow[6], "sent");
+  assert.equal(oldFinMindRow[8], "3", "舊版發送嘗試次數（第 9 欄）為 3");
+  assert.equal(oldFinMindRow[12], "0", "舊版刪除嘗試次數（第 13 欄）初始為 0");
+  const oldFinMindMsgId = oldFinMindRow[9];
+
+  // 再手動放入一筆只有 12 欄（無第 13 欄）的舊資料列，驗證缺欄視為 0 且可正常刪除
+  sheetMap["TG佇列"]._data.push([
+    "20261207_finmind_盤後_legacy12col_1",
+    "2026/12/07",
+    "finmind_盤後",
+    "1",
+    "舊12欄資料",
+    "h_legacy12",
+    "sent",
+    "",
+    "5", // 第 9 欄發送次數就算為 5，也不影響第 13 欄刪除次數（缺欄視為 0）
+    "3500",
+    "2026/12/07 08:00:00",
+    "",
+  ]);
+
+  // 入列並送出新版 finmind_盤後 -> 舊版（含發送重試 3 次的 oldFinMindRow 與 12 欄舊列 3500）都必須呼叫 deleteMessage 並標記 deleted！
+  ctx.enqueueTelegramEvent_("finmind_盤後", "💼 籌碼與營收重點", ["・<b>2330 台積電</b>：新版內容"], "2026/12/07");
+  const procNewFinMind = ctx.processTelegramQueue_({ nowMs: nowMs + 40000 });
+  assert.equal(procNewFinMind.sent, 1);
+  assert.equal(procNewFinMind.deleted, 2, "發送曾重試 3 次的舊版與舊 12 欄列皆應正常呼叫 deleteMessage 刪除");
+  assert.equal(oldFinMindRow[6], "deleted");
+  assert.equal(oldFinMindRow[8], "3", "刪除流程不得改動第 9 欄發送嘗試次數");
+  assert.equal(oldFinMindRow[12], "1", "第 13 欄刪除嘗試次數應記為 1");
+
+  // 驗證刪除遇 5xx 三次跨輪計數（第 13 欄 1 -> 2 -> 3，第 3 次後標 delete_failed）：
+  sheetMap["TG佇列"]._data.splice(1);
+  apiCalls.length = 0;
+  deleteBehaviorByMsgId = {
+    "3601": () => ({
+      getResponseCode: () => 502,
+      getContentText: () => JSON.stringify({ ok: false, error_code: 502, description: "Bad Gateway" }),
+    }),
+  };
+  sheetMap["TG佇列"]._data.push(
+    ["20261207_diag_defense_old5xx_1", "2026/12/07", "diag_defense", "1", "舊防守", "h_def_old", "sent", "", "1", "3601", "2026/12/07 08:00:00", "", "0"],
+    ["20261207_diag_defense_new_1", "2026/12/07", "diag_defense", "1", "新防守", "h_def_new", "sent", "", "1", "3602", "2026/12/07 08:05:00", "", "0"]
+  );
+  propsStore.TG_QUEUE_PENDING = "1";
+  const r5xx1 = ctx.processTelegramQueue_({ nowMs: nowMs + 50000 });
+  assert.equal(r5xx1.deleteFailed, 0);
+  assert.equal(sheetMap["TG佇列"]._data[1][6], "sent");
+  assert.equal(sheetMap["TG佇列"]._data[1][12], "1", "第 1 次 5xx 後第 13 欄為 1");
+
+  const r5xx2 = ctx.processTelegramQueue_({ nowMs: nowMs + 51000 });
+  assert.equal(r5xx2.deleteFailed, 0);
+  assert.equal(sheetMap["TG佇列"]._data[1][6], "sent");
+  assert.equal(sheetMap["TG佇列"]._data[1][12], "2", "第 2 次 5xx 後第 13 欄為 2");
+
+  const r5xx3 = ctx.processTelegramQueue_({ nowMs: nowMs + 52000 });
+  assert.equal(r5xx3.deleteFailed, 1, "第 3 次 5xx 後標記 delete_failed");
+  assert.equal(sheetMap["TG佇列"]._data[1][6], "delete_failed");
+  assert.equal(sheetMap["TG佇列"]._data[1][12], "3", "第 3 次 5xx 後第 13 欄為 3");
+
+  // =========================================================================
+  // 4. 阻擋項 3（未通知的 unknown 列不得刪除，通知重試成功並標 Y 後才刪）+ 建議項 2（送出時間缺失/無法解析/晚於現在保守標 delete_skipped）
+  // =========================================================================
+  sheetMap["TG佇列"]._data.splice(1);
+  apiCalls.length = 0;
+  deleteBehaviorByMsgId = {};
+
+  sheetMap["TG佇列"]._data.push(
+    // (a) 送出時間缺失 ("") -> delete_skipped，不呼叫 API
+    ["20261207_diag_upgrade_ts_empty", "2026/12/07", "diag_upgrade", "1", "時間空", "h_ts_1", "sent", "", "1", "3701", "", "", "0"],
+    // (b) 送出時間無法解析 ("invalid-date") -> delete_skipped，不呼叫 API
+    ["20261207_diag_upgrade_ts_bad", "2026/12/07", "diag_upgrade", "1", "時間壞", "h_ts_2", "sent", "", "1", "3702", "invalid-date", "", "0"],
+    // (c) 送出時間晚於現在 ("2026/12/07 12:00:00" > now 08:01:00) -> delete_skipped，不呼叫 API
+    ["20261207_diag_upgrade_ts_future", "2026/12/07", "diag_upgrade", "1", "時間未來", "h_ts_3", "sent", "", "1", "3703", "2026/12/07 12:00:00", "", "0"],
+    // (d) 未通知的 unknown 舊列（第 12 欄為空白，有 message_id=3704） -> 未通知前絕不可刪除！
+    ["20261207_diag_upgrade_unk_unnotified", "2026/12/07", "diag_upgrade", "1", "未知舊列", "h_ts_4", "unknown", "", "1", "3704", "2026/12/07 07:50:00", "", "0"],
+    // (e) 最新版 (已 sent)
+    ["20261207_diag_upgrade_latest", "2026/12/07", "diag_upgrade", "1", "最新升級", "h_ts_latest", "sent", "", "1", "3799", "2026/12/07 08:00:00", "", "0"]
+  );
+
+  // 模擬第 1 輪：通知寫入失敗（暫時讓 writeIntelPart_ 拋錯）
+  const origWriteIntelPart = ctx.writeIntelPart_;
+  ctx.writeIntelPart_ = function () {
+    throw new Error("Simulated writeIntelPart_ failure");
+  };
+  propsStore.TG_QUEUE_PENDING = "1";
+  const rUnkRun1 = ctx.processTelegramQueue_({ nowMs: nowMs + 60000 });
+  assert.equal(rUnkRun1.deleteSkipped, 3, "時間缺失、無法解析、晚於現在的 3 列應標為 delete_skipped");
+  assert.equal(rUnkRun1.deleted, 0, "未通知的 unknown 列 3704 絕不可在通知完成前被刪除");
+  assert.equal(apiCalls.filter((c) => c.method === "deleteMessage").length, 0, "3701~3703 為 delete_skipped、3704 未通知，本輪 deleteMessage 呼叫數必為 0");
+  const row3704 = sheetMap["TG佇列"]._data.find((r) => r[9] === "3704");
+  assert.equal(row3704[6], "unknown", "通知寫入失敗時 3704 仍為 unknown");
+  assert.equal(row3704[11], "", "通知寫入失敗時第 12 欄仍為空白");
+  assert.equal(propsStore.TG_QUEUE_PENDING, "1");
+
+  // 第 2 輪：恢復 writeIntelPart_，本輪步驟 4b 進場時 3704 第 12 欄仍為空白故不刪，接著步驟 6 成功寫入【通知】並將 3704 第 12 欄標為 Y，且保留 TG_QUEUE_PENDING="1"
+  ctx.writeIntelPart_ = origWriteIntelPart;
+  const rUnkRun2 = ctx.processTelegramQueue_({ nowMs: nowMs + 65000 });
+  assert.equal(rUnkRun2.deleted, 0, "步驟 4b 執行時 3704 尚未通知，本輪先完成通知寫入與標記 Y");
+  assert.equal(rUnkRun2.notifiedRowCount, 1, "步驟 6 成功為 3704 寫入【通知】");
+  assert.equal(row3704[6], "unknown");
+  assert.equal(row3704[11], "Y", "通知成功後第 12 欄標為 Y");
+  assert.equal(rUnkRun2.hasMorePending, true, "3704 標為 Y 後成為可刪除候選，hasMorePending 必須為 true");
+  assert.equal(propsStore.TG_QUEUE_PENDING, "1");
+
+  // 第 3 輪：3704 已通知（第 12 欄 === "Y"），正式呼叫 deleteMessage 刪除並改為 deleted！
+  const rUnkRun3 = ctx.processTelegramQueue_({ nowMs: nowMs + 70000 });
+  assert.equal(rUnkRun3.deleted, 1, "已通知的 unknown 舊列 3704 在下一輪正式刪除");
+  assert.equal(row3704[6], "deleted");
+  assert.equal(row3704[11], "Y", "第 12 欄已通知標記 Y 完整保留");
+  assert.equal(propsStore.TG_QUEUE_PENDING, "0");
+});
+
+test("s31c 修正驗證：連結+對象去重（跨段部分送出重跑不漏送、早盤2330送過盤後2303照送、續塊開頭解析、舊格式相容）、極長來源/跳脫膨脹標題/3000字連結防護（絕不進純文字截斷）、先去同批重複再計N、刪除只寫G/H/K/M欄", () => {
+  const apiCalls = [];
+  let nextMsgId = 5000;
+
+  const { ctx, propsStore, sheetMap, logs } = loadBackend({
+    properties: {
+      TELEGRAM_ENABLED: "Y",
+      TELEGRAM_BOT_TOKEN: FAKE_BOT_TOKEN,
+      TELEGRAM_CHAT_ID: FAKE_CHAT_ID,
+      TG_TOPIC_20261207: "501",
+    },
+    sheets: {
+      持股: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+        ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+        ["2303", "聯電", 100000, 2000, 50, 52, 4000, 0.04],
+      ],
+      消息原始: [
+        ["日期", "代號", "題材", "標題", "連結", "來源名稱", "來源等級", "擷取時間", "語言"],
+        // 週四 (2026/12/03)：對週一 (2026/12/07) 屬過期
+        ["2026/12/03", "2330", "", "週四過期新聞", "https://news.example.com/expired-dup-test", "經濟日報", "第三方", "2026/12/03 19:00:00", "zh"],
+        ["2026/12/07", "2330", "", "今日新聞", "https://news.example.com/shared-cross-chunk", "經濟日報", "第三方", "2026/12/07 06:10:00", "zh"],
+      ],
+      每日情報: [
+        ["日期", "時段", "分類", "代號", "名稱", "標題", "摘要", "數值", "來源網址", "來源名稱", "來源等級", "時間碼", "需查證", "寫入時間", "部分", "原始標題"],
+      ],
+      TG佇列: [
+        ["id", "日期", "事件鍵", "序號", "內容", "內容雜湊", "狀態", "notBefore", "嘗試次數", "message_id", "更新時間", "已通知", "刪除嘗試次數"],
+      ],
+    },
+    fetch: (url, opts) => {
+      const method = url.split("/").pop();
+      const body = JSON.parse(opts.payload || "{}");
+      apiCalls.push({ method, body });
+      if (method === "deleteMessage") {
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ ok: true, result: true }),
+        };
+      }
+      nextMsgId += 1;
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ ok: true, result: { message_id: nextMsgId } }),
+      };
+    },
+  });
+
+  const nowMs = new Date("2026-12-07T08:00:00+08:00").getTime();
+
+  // =========================================================================
+  // 1. 阻擋項 1（已依 s31d 更新語意）：buildTelegramAiGroupKey_ 只用於同批去重與組 block、不帶對象抽鍵、部分分段送出後重跑、早盤 2330 送過盤後出現在 2303 不再送
+  // =========================================================================
+  {
+    assert.equal(typeof ctx.parseTelegramAiGroupHeader_, "undefined", "s31d 已移除 parseTelegramAiGroupHeader_");
+    const cases = [
+      { item: { cat: "個股", code: "2330", name: "台積電" }, expectedKey: "2330" },
+      { item: { cat: "個股", code: "00881", name: "國泰台灣5G+" }, expectedKey: "00881" },
+      { item: { cat: "個股", code: "", name: "未上市特殊公司 & Co." }, expectedKey: "name:未上市特殊公司 & Co." },
+      { item: { cat: "題材", code: "", name: "AI 伺服器 & 水冷" }, expectedKey: "theme:AI 伺服器 & 水冷" },
+    ];
+    for (const c of cases) {
+      const k = ctx.buildTelegramAiGroupKey_(c.item);
+      assert.equal(k, c.expectedKey);
+    }
+
+    // 分段開頭為「（續）」組標題時，extractTelegramAiSentKeysFromHtml_ 只抽連結鍵與標題鍵（不帶對象）
+    const contChunkHtml =
+      '<b>🤖 AI 個股消息摘要（2026/12/07 早盤）</b>\n\n📌 <b>2303 聯電（續）</b>\n・<b>聯電續段新聞</b>\n  └ 摘要（[第三方] <a href="https://news.example.com/umc-cont">經濟日報</a>）';
+    const contSet = ctx.extractTelegramAiSentKeysFromHtml_(contChunkHtml, {});
+    assert.equal(contSet["url:https://news.example.com/umc-cont"], true, "只抽 href 連結鍵，不帶對象");
+    assert.equal(contSet["title:聯電續段新聞"], true, "只抽標題鍵，不帶對象");
+
+    // 舊格式內容（無組標題）：同樣以「僅連結」鍵記錄
+    const legacyHtml =
+      '<b>🤖 AI 個股消息摘要（2026/12/03 早盤）</b>\n\n・<b>舊格式新聞標題</b>\n  └ 摘要（[第三方] <a href="https://news.example.com/legacy-no-group">經濟日報</a>）';
+    const legacySet = ctx.extractTelegramAiSentKeysFromHtml_(legacyHtml, {});
+    assert.equal(legacySet["url:https://news.example.com/legacy-no-group"], true, "無組標題的舊格式訊息同樣記錄『僅連結』鍵");
+  }
+
+  // (1b) 端到端驗證（s31d 語意）：同一連結 (shared-cross-chunk) 對應 2330 與 2303，被分在兩段：
+  //      第 1 段（含 2330 + shared-cross-chunk）已 sent，第 2 段（含 2303 + shared-cross-chunk 與 2303 獨立新聞）仍 pending ->
+  //      此時重跑帶上新項目並實際執行 processTelegramQueue_ ->
+  //      因為 shared-cross-chunk 已在第 1 段送達使用者，新版中 2330 與 2303 的 shared-cross-chunk 都不再送（omittedCount = 12），
+  //      而第 2 段未送出的獨立新聞與新增新聞保留在新版中並最終送出，舊第 2 段標為 superseded！
+  {
+    sheetMap["TG佇列"]._data.splice(1);
+    apiCalls.length = 0;
+
+    // 造一組會分成 2 個 chunk 的早盤摘要：2330 有 10 筆填充新聞 + shared-cross-chunk（位於第 1 段），2303 有 10 筆填充新聞 + shared-cross-chunk（位於第 2 段）
+    const padSum = "丙".repeat(160);
+    const v1Rows = [];
+    for (let i = 1; i <= 10; i++) {
+      v1Rows.push([
+        "2026/12/07",
+        "早盤",
+        "個股",
+        "2330",
+        "台積電",
+        `台積電填充新聞${i}`,
+        padSum,
+        "",
+        `https://news.example.com/tsmc-pad-${i}`,
+        "經濟日報",
+        "第三方",
+        "",
+        "是",
+        "2026/12/07 07:30:00",
+        "消息摘要",
+        "",
+      ]);
+    }
+    v1Rows.push([
+      "2026/12/07",
+      "早盤",
+      "個股",
+      "2330",
+      "台積電",
+      "晶圓代工共同新聞(台積電)",
+      "台積電角度摘要",
+      "",
+      "https://news.example.com/shared-cross-chunk",
+      "經濟日報",
+      "第三方",
+      "",
+      "是",
+      "2026/12/07 07:30:00",
+      "消息摘要",
+      "",
+    ]);
+    for (let i = 1; i <= 10; i++) {
+      v1Rows.push([
+        "2026/12/07",
+        "早盤",
+        "個股",
+        "2303",
+        "聯電",
+        `聯電填充新聞${i}`,
+        padSum,
+        "",
+        `https://news.example.com/umc-pad-${i}`,
+        "經濟日報",
+        "第三方",
+        "",
+        "是",
+        "2026/12/07 07:30:00",
+        "消息摘要",
+        "",
+      ]);
+    }
+    v1Rows.push([
+      "2026/12/07",
+      "早盤",
+      "個股",
+      "2303",
+      "聯電",
+      "晶圓代工共同新聞(聯電)",
+      "聯電角度摘要",
+      "",
+      "https://news.example.com/shared-cross-chunk",
+      "經濟日報",
+      "第三方",
+      "",
+      "是",
+      "2026/12/07 07:30:00",
+      "消息摘要",
+      "",
+    ]);
+
+    const enqV1 = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "早盤", v1Rows);
+    assert.equal(enqV1.ok, true);
+    assert.equal(enqV1.enqueuedChunks, 2, "應切分為 2 段：第 1 段為 2330，第 2 段含 2303");
+
+    // 執行 processTelegramQueue_ 時限制 maxItems: 1，使第 1 段（2330）變成 sent，第 2 段（2303）仍留在 pending
+    const procPart1 = ctx.processTelegramQueue_({ nowMs, maxItems: 1 });
+    assert.equal(procPart1.sent, 1);
+    assert.equal(sheetMap["TG佇列"]._data[1][6], "sent", "第 1 段已 sent");
+    assert.equal(sheetMap["TG佇列"]._data[2][6], "pending", "第 2 段仍為 pending");
+    assert.equal(sheetMap["TG佇列"]._data[1][4].includes("晶圓代工共同新聞(台積電)"), true);
+    assert.equal(sheetMap["TG佇列"]._data[2][4].includes("晶圓代工共同新聞(聯電)"), true);
+
+    // 此時早盤重跑，帶上原本 v1Rows 及 1 筆新項目 (rerun-extra-item)：
+    // - 第 1 段已送的 11 個連結（含 shared-cross-chunk）跨次只看連結，故 2330 的 11 筆與 2303 的 shared-cross-chunk 共 12 筆被略過
+    // - 第 2 段尚未送出的 umc-pad-1..10 與新增的 rerun-extra-item 保留在新版中並送出！
+    const v2Rows = v1Rows.concat([
+      [
+        "2026/12/07",
+        "早盤",
+        "個股",
+        "2303",
+        "聯電",
+        "早盤重跑新增聯電新聞",
+        "新增摘要",
+        "",
+        "https://news.example.com/rerun-extra-item",
+        "經濟日報",
+        "第三方",
+        "",
+        "是",
+        "2026/12/07 07:40:00",
+        "消息摘要",
+        "",
+      ],
+    ]);
+    const enqV2 = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "早盤", v2Rows);
+    assert.equal(enqV2.ok, true);
+    assert.equal(enqV2.skipped, false);
+    assert.equal(enqV2.omittedCount, 12, "第 1 段已送的 11 個連結（對應 2330 的 11 筆 + 2303 共用的 1 筆）共 12 筆被略過");
+
+    // 實際執行 processTelegramQueue_ 送出新版（舊版第 2 段被標為 superseded，新版正式送出）
+    apiCalls.length = 0;
+    const procV2 = ctx.processTelegramQueue_({ nowMs: nowMs + 5000, maxItems: 10 });
+    assert.equal(procV2.ok, true);
+    assert.equal(procV2.superseded, 1, "舊版未送的第 2 段被標為 superseded");
+    const sentV2Texts = apiCalls.filter((c) => c.method === "sendMessage").map((c) => c.body.text).join("\n\n");
+    assert.equal(sentV2Texts.includes("晶圓代工共同新聞(台積電)"), false, "已送出的連結不重送");
+    assert.equal(sentV2Texts.includes("晶圓代工共同新聞(聯電)"), false, "s31d 跨次只看連結：第 1 段已送過該連結，第 2 段那檔股票的同連結不再送");
+    assert.equal(sentV2Texts.includes("聯電填充新聞1"), true, "第 2 段未送出的其他連結新聞完整保留並送出");
+    assert.equal(sentV2Texts.includes("早盤重跑新增聯電新聞"), true);
+  }
+
+  // (1c) 同一篇新聞早盤在 2330 送過、盤後出現在 2303 -> 跨次只看連結，盤後不送，計入 N
+  {
+    sheetMap["TG佇列"]._data.splice(1);
+    apiCalls.length = 0;
+    const morningOnly2330 = [
+      ["2026/12/07", "早盤", "個股", "2330", "台積電", "早盤2330獨送新聞", "摘要", "", "https://news.example.com/morning-2330-only", "經濟日報", "第三方", "", "是", "2026/12/07 07:30:00", "消息摘要", ""],
+    ];
+    ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "早盤", morningOnly2330);
+    ctx.processTelegramQueue_({ nowMs: nowMs + 10000 });
+
+    const afternoon2303AndNew = [
+      ["2026/12/07", "盤後", "個股", "2303", "聯電", "盤後2303出現早盤已送連結", "聯電摘要", "", "https://news.example.com/morning-2330-only", "經濟日報", "第三方", "", "是", "2026/12/07 20:30:00", "消息摘要", ""],
+      ["2026/12/07", "盤後", "個股", "2303", "聯電", "盤後2303全新新聞", "聯電新摘要", "", "https://news.example.com/afternoon-2303-fresh", "經濟日報", "第三方", "", "是", "2026/12/07 20:30:00", "消息摘要", ""],
+    ];
+    const enqAfter = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "盤後", afternoon2303AndNew);
+    assert.equal(enqAfter.ok, true);
+    assert.equal(enqAfter.skipped, false);
+    assert.equal(enqAfter.omittedCount, 1);
+    const afterRowHtml = sheetMap["TG佇列"]._data[sheetMap["TG佇列"].getLastRow() - 1][4];
+    assert.equal(afterRowHtml.includes("盤後2303出現早盤已送連結"), false, "早盤已在 2330 送過該連結，盤後出現在 2303 不再送");
+    assert.equal(afterRowHtml.includes("盤後2303全新新聞"), true);
+    assert.equal(afterRowHtml.includes("（另有 1 則先前已發送或過期，完整內容見情報頁）"), true);
+  }
+
+  // =========================================================================
+  // 2. 阻擋項 2：任何 AI block 都不得進入純文字截斷
+  //    - 來源名稱 4,000 字（Codex 重現資料） -> 縮短後鍵抽得回來
+  //    - 標題含大量 &<> 跳脫後膨脹 -> 在跳脫後計算長度，長度正確且鍵抽得回來
+  //    - 連結 3,000 字 -> 該項目被丟棄 (oversizedDropped=1)，記一行固定日誌，不計入「另有 N 則」，其他項目照送
+  //    - spy normalizeSingleTelegramBlock_ 確認所有 AI block 長度皆 <= blockLimit，0 次進入純文字截斷分支
+  // =========================================================================
+  {
+    sheetMap["TG佇列"]._data.splice(1);
+    apiCalls.length = 0;
+    logs.length = 0;
+
+    let plainTextFallbackTriggered = 0;
+    const origNormBlock = ctx.normalizeSingleTelegramBlock_;
+    ctx.normalizeSingleTelegramBlock_ = function (blockHtml, maxBlockLen) {
+      const limit = typeof maxBlockLen === "number" && maxBlockLen > 0 ? maxBlockLen : 3500;
+      const s = String(blockHtml || "").trim();
+      if (s.length > limit) {
+        plainTextFallbackTriggered += 1;
+      }
+      return origNormBlock.call(this, blockHtml, maxBlockLen);
+    };
+
+    try {
+      const src4000 = "源".repeat(4000);
+      const val2000 = "值".repeat(2000);
+      const ampTitle = "&<>".repeat(40); // 120 字元含大量 &<>，跳脫後膨脹為 520 字元，依規則縮短至 60 字以內並保留連結鍵
+      const url3000 = "https://news.example.com/" + "u".repeat(3000);
+
+      const extremeRows = [
+        // (a) 來源名稱 4,000 字 + value 2,000 字
+        [
+          "2026/12/07",
+          "早盤",
+          "個股",
+          "2330",
+          "台積電",
+          "來源名稱4000字測試標題",
+          "正常摘要內容",
+          val2000,
+          "https://news.example.com/src-4000-url",
+          src4000,
+          "第三方",
+          "",
+          "是",
+          "2026/12/07 07:30:00",
+          "消息摘要",
+          "",
+        ],
+        // (b) 標題含大量 &<> 跳脫後膨脹 + 超長摘要 3,400 字
+        [
+          "2026/12/07",
+          "早盤",
+          "個股",
+          "2330",
+          "台積電",
+          ampTitle,
+          "摘".repeat(3400),
+          "重訊&<>".repeat(15),
+          "https://news.example.com/amp-title-url",
+          "公開觀測站&<>".repeat(10),
+          "官方",
+          "",
+          "",
+          "2026/12/07 07:30:00",
+          "消息摘要",
+          "",
+        ],
+        // (c) 連結本身極長 (3,000 字) -> 必須被丟棄 (oversizedDropped=1)，不寫入 Telegram、不計入「另有 N 則」
+        [
+          "2026/12/07",
+          "早盤",
+          "個股",
+          "2330",
+          "台積電",
+          "連結3000字極長項目",
+          "這筆因連結極長應被丟棄",
+          "",
+          url3000,
+          "經濟日報",
+          "第三方",
+          "",
+          "是",
+          "2026/12/07 07:30:00",
+          "消息摘要",
+          "",
+        ],
+      ];
+
+      const enqExtreme = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "早盤", extremeRows);
+      assert.equal(enqExtreme.ok, true);
+      assert.equal(enqExtreme.skipped, false);
+      assert.equal(enqExtreme.oversizedDropped, 1, "連結 3,000 字的項目應計入 oversizedDropped=1");
+      assert.equal(plainTextFallbackTriggered, 0, "任何 AI block 都不得超過切分上限或進入 normalizeSingleTelegramBlock_ 截斷分支");
+      assert.ok(
+        logs.some((l) => l.includes("Telegram AI 摘要略過超長或無法保留去重鍵之項目: count=1")),
+        "丟棄超長連結項目時應記一行固定日誌"
+      );
+
+      const enqRows = sheetMap["TG佇列"]._data.slice(1);
+      const allEnqHtml = enqRows.map((r) => r[4]).join("\n\n");
+      assert.equal(allEnqHtml.includes("連結3000字極長項目"), false, "連結 3,000 字項目不得寫入 Telegram");
+      assert.equal(allEnqHtml.includes("先前已發送或過期"), false, "oversizedDropped 不得計入『另有 N 則先前已發送或過期』");
+
+      const extractedExtreme = {};
+      enqRows.forEach((r) => ctx.extractTelegramAiSentKeysFromHtml_(r[4], extractedExtreme));
+      assert.equal(
+        extractedExtreme["url:https://news.example.com/src-4000-url"],
+        true,
+        "來源名稱 4,000 字縮短後，URL 鍵必須完整抽回"
+      );
+      assert.equal(
+        extractedExtreme["url:https://news.example.com/amp-title-url"],
+        true,
+        "標題含大量 &<> 跳脫膨脹縮短後，URL 鍵必須完整抽回"
+      );
+    } finally {
+      ctx.normalizeSingleTelegramBlock_ = origNormBlock;
+    }
+  }
+
+  // =========================================================================
+  // 3. 阻擋項 3：先去同批重複，再判斷已送與過期
+  //    - 同連結同代號重複兩筆且先前已送，另有 1 筆新新聞 -> N = 1
+  //    - 同連結同代號重複兩筆且過期，另有 1 筆新新聞 -> N = 1
+  // =========================================================================
+  {
+    sheetMap["TG佇列"]._data.splice(1);
+    sheetMap["TG佇列"]._data.push([
+      "20261206_ai_消息摘要_盤後_prev_1",
+      "2026/12/06",
+      "ai_消息摘要_盤後",
+      "1",
+      '<b>🤖 AI</b>\n\n📌 <b>2330 台積電</b>\n・<b>先前已送標題</b>\n  └ 摘要（[第三方] <a href="https://news.example.com/already-sent-dup">經濟日報</a>）',
+      "h_prev",
+      "sent",
+      "",
+      "1",
+      "5201",
+      "2026/12/06 20:35:00",
+      "",
+      "0",
+    ]);
+
+    // (3a) 同連結同代號重複兩筆且先前已送 + 1 筆新新聞 -> N = 1
+    const dupSentBatch = [
+      ["2026/12/07", "早盤", "個股", "2330", "台積電", "已送重複筆1", "摘要1", "", "https://news.example.com/already-sent-dup", "經濟日報", "第三方", "", "是", "2026/12/07 07:30:00", "消息摘要", ""],
+      ["2026/12/07", "早盤", "個股", "2330", "台積電", "已送重複筆2", "摘要2", "", "https://news.example.com/already-sent-dup", "經濟日報", "第三方", "", "是", "2026/12/07 07:30:00", "消息摘要", ""],
+      ["2026/12/07", "早盤", "個股", "2330", "台積電", "今日新新聞A", "新摘要A", "", "https://news.example.com/new-item-a", "經濟日報", "第三方", "", "是", "2026/12/07 07:30:00", "消息摘要", ""],
+    ];
+    const resDupSent = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "早盤", dupSentBatch);
+    assert.equal(resDupSent.ok, true);
+    const htmlDupSent = sheetMap["TG佇列"]._data[sheetMap["TG佇列"].getLastRow() - 1][4];
+    assert.equal(
+      htmlDupSent.includes("（另有 1 則先前已發送或過期，完整內容見情報頁）"),
+      true,
+      "同連結同代號重複兩筆且先前已送時，先去同批重複再計已送，N 必須為 1（非 2）"
+    );
+
+    // (3b) 同連結同代號重複兩筆且在消息原始屬過期 (2026/12/03 週四) + 1 筆新新聞 -> N = 1
+    const dupExpiredBatch = [
+      ["2026/12/07", "盤後", "個股", "2330", "台積電", "過期重複筆1", "摘要1", "", "https://news.example.com/expired-dup-test", "經濟日報", "第三方", "", "是", "2026/12/07 20:30:00", "消息摘要", ""],
+      ["2026/12/07", "盤後", "個股", "2330", "台積電", "過期重複筆2", "摘要2", "", "https://news.example.com/expired-dup-test", "經濟日報", "第三方", "", "是", "2026/12/07 20:30:00", "消息摘要", ""],
+      ["2026/12/07", "盤後", "個股", "2330", "台積電", "今日新新聞B", "新摘要B", "", "https://news.example.com/new-item-b", "經濟日報", "第三方", "", "是", "2026/12/07 20:30:00", "消息摘要", ""],
+    ];
+    const resDupExpired = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "盤後", dupExpiredBatch);
+    assert.equal(resDupExpired.ok, true);
+    const htmlDupExpired = sheetMap["TG佇列"]._data[sheetMap["TG佇列"].getLastRow() - 1][4];
+    assert.equal(
+      htmlDupExpired.includes("（另有 1 則先前已發送或過期，完整內容見情報頁）"),
+      true,
+      "同連結同代號重複兩筆且過期時，先去同批重複再計過期，N 必須為 1（非 2）"
+    );
+  }
+
+  // =========================================================================
+  // 4. 建議項：刪除流程只寫實際需要的欄位（G、需要時的 H、K、M），第 9 欄與第 12 欄絕不寫入
+  // =========================================================================
+  {
+    sheetMap["TG佇列"]._data.splice(1);
+    sheetMap["TG佇列"]._data.push(
+      ["20261207_diag_stand2_old_1", "2026/12/07", "diag_stand2", "1", "舊立2", "h_st2_old", "sent", "", "1", "5301", "2026/12/07 07:50:00", "", "0"],
+      ["20261207_diag_stand2_new_1", "2026/12/07", "diag_stand2", "1", "新立2", "h_st2_new", "sent", "", "1", "5302", "2026/12/07 07:55:00", "", "0"]
+    );
+
+    const writtenRanges = [];
+    const origGetRange = sheetMap["TG佇列"].getRange.bind(sheetMap["TG佇列"]);
+    sheetMap["TG佇列"].getRange = function (row, col, numRows = 1, numCols = 1) {
+      const rng = origGetRange(row, col, numRows, numCols);
+      const origSetValues = rng.setValues.bind(rng);
+      rng.setValues = function (vals) {
+        writtenRanges.push({ row, col, numRows, numCols });
+        return origSetValues(vals);
+      };
+      return rng;
+    };
+
+    try {
+      propsStore.TG_QUEUE_PENDING = "1";
+      const delRes = ctx.processTelegramQueue_({ nowMs: nowMs + 20000 });
+      assert.equal(delRes.deleted, 1);
+      // 檢查對第 2 列（舊列 5301）寫入的所有欄範圍：只能包含 G(7)、H(8)、K(11)、M(13)，絕不能涵蓋第 9 欄(I)、第 10 欄(J) 或第 12 欄(L)
+      assert.ok(writtenRanges.length > 0);
+      for (const wr of writtenRanges) {
+        const startCol = wr.col;
+        const endCol = wr.col + wr.numCols - 1;
+        for (let c = startCol; c <= endCol; c++) {
+          assert.ok(
+            c === 7 || c === 8 || c === 11 || c === 13,
+            `刪除流程寫入欄位不得包含第 ${c} 欄（實際寫入範圍 col=${wr.col}, numCols=${wr.numCols}）`
+          );
+        }
+      }
+    } finally {
+      sheetMap["TG佇列"].getRange = origGetRange;
+    }
+  }
+});
+
+test("s31d 修正驗證：Codex verify2 重現資料（無代號數字名2330、英文代號TSLA、題材晶片與晶片（續））、同連結跨次只看連結、部分分段重跑（2330+X已送、2303+X與2317+Y待送時重跑只送2317+Y）、刪除次數先寫再呼叫三種故障注入", () => {
+  const apiCalls = [];
+  let nextMsgId = 6000;
+  let customDeleteHandler = null;
+
+  const { ctx, propsStore, sheetMap } = loadBackend({
+    properties: {
+      TELEGRAM_ENABLED: "Y",
+      TELEGRAM_BOT_TOKEN: FAKE_BOT_TOKEN,
+      TELEGRAM_CHAT_ID: FAKE_CHAT_ID,
+      TG_TOPIC_20261207: "601",
+    },
+    sheets: {
+      持股: [
+        ["表頭1"],
+        ["股號", "股名", "成本", "股數", "均價", "現價", "未實現損益", "損益率"],
+        ["2330", "台積電", 1000000, 1000, 1000, 1050, 50000, 0.05],
+        ["2303", "聯電", 100000, 2000, 50, 52, 4000, 0.04],
+        ["2317", "鴻海", 200000, 1000, 200, 210, 10000, 0.05],
+      ],
+      消息原始: [
+        ["日期", "代號", "題材", "標題", "連結", "來源名稱", "來源等級", "擷取時間", "語言"],
+      ],
+      每日情報: [
+        ["日期", "時段", "分類", "代號", "名稱", "標題", "摘要", "數值", "來源網址", "來源名稱", "來源等級", "時間碼", "需查證", "寫入時間", "部分", "原始標題"],
+      ],
+      TG佇列: [
+        ["id", "日期", "事件鍵", "序號", "內容", "內容雜湊", "狀態", "notBefore", "嘗試次數", "message_id", "更新時間", "已通知", "刪除嘗試次數"],
+      ],
+    },
+    fetch: (url, opts) => {
+      const method = url.split("/").pop();
+      const body = JSON.parse(opts.payload || "{}");
+      apiCalls.push({ method, body });
+      if (method === "deleteMessage") {
+        if (typeof customDeleteHandler === "function") {
+          return customDeleteHandler(body);
+        }
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ ok: true, result: true }),
+        };
+      }
+      nextMsgId += 1;
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ ok: true, result: { message_id: nextMsgId } }),
+      };
+    },
+  });
+
+  const nowMs = new Date("2026-12-07T08:00:00+08:00").getTime();
+
+  // =========================================================================
+  // 1. Codex verify2 的重現資料都不再被丟棄（keptItemsCount = 1, oversizedDropped = 0），重跑時也能正確濾掉
+  //    - {cat:"個股", code:"", name:"2330", title:"新聞", url:"https://example.com/a"}
+  //    - 英文代號 TSLA
+  //    - 題材「晶片」與「晶片（續）」
+  // =========================================================================
+  {
+    const reproNoCode2330 = { cat: "個股", code: "", name: "2330", title: "新聞", summary: "無代號數字名稱摘要", url: "https://example.com/a", src: "來源", level: "第三方" };
+    const st1 = ctx.buildTelegramAiSummaryBlocksWithStats_([reproNoCode2330]);
+    assert.equal(st1.keptItemsCount, 1, "無代號數字名稱 2330 不得被丟棄");
+    assert.equal(st1.oversizedDropped, 0);
+
+    const reproTsla = { cat: "個股", code: "TSLA", name: "Tesla", title: "特斯拉新聞", summary: "英文代號摘要", url: "https://example.com/tsla", src: "Reuters", level: "第三方" };
+    const st2 = ctx.buildTelegramAiSummaryBlocksWithStats_([reproTsla]);
+    assert.equal(st2.keptItemsCount, 1, "英文代號 TSLA 不得被丟棄");
+    assert.equal(st2.oversizedDropped, 0);
+
+    const reproChip1 = { cat: "題材", code: "", name: "晶片", title: "晶片題材新聞", summary: "晶片摘要", url: "https://example.com/chip-shared", src: "經濟日報", level: "第三方" };
+    const reproChip2 = { cat: "題材", code: "", name: "晶片（續）", title: "晶片續題材新聞", summary: "晶片（續）摘要", url: "https://example.com/chip-shared", src: "經濟日報", level: "第三方" };
+    const stChip1 = ctx.buildTelegramAiSummaryBlocksWithStats_([reproChip1]);
+    const stChip2 = ctx.buildTelegramAiSummaryBlocksWithStats_([reproChip2]);
+    assert.equal(stChip1.keptItemsCount, 1);
+    assert.equal(stChip1.oversizedDropped, 0);
+    assert.equal(stChip2.keptItemsCount, 1);
+    assert.equal(stChip2.oversizedDropped, 0);
+    assert.notEqual(
+      ctx.buildTelegramAiGroupKey_(reproChip1),
+      ctx.buildTelegramAiGroupKey_(reproChip2),
+      "題材『晶片』與『晶片（續）』的同批對象鍵必須區分開，不得合併"
+    );
+
+    // 同一批同時送出上述四筆（其中「晶片」與「晶片（續）」共用同一連結 https://example.com/chip-shared）：
+    // 首次同批對象不同，4 筆都送出；重跑時因連結皆已送出，4 筆全部濾掉！
+    const reproRows = [
+      ["2026/12/07", "早盤", "個股", "", "2330", "新聞", "無代號數字名稱摘要", "", "https://example.com/a", "來源", "第三方", "", "", "2026/12/07 07:30:00", "消息摘要", ""],
+      ["2026/12/07", "早盤", "個股", "TSLA", "Tesla", "特斯拉新聞", "英文代號摘要", "", "https://example.com/tsla", "Reuters", "第三方", "", "", "2026/12/07 07:30:00", "消息摘要", ""],
+      ["2026/12/07", "早盤", "題材", "", "晶片", "晶片題材新聞", "晶片摘要", "", "https://example.com/chip-shared", "經濟日報", "第三方", "", "", "2026/12/07 07:30:00", "題材消息", ""],
+      ["2026/12/07", "早盤", "題材", "", "晶片（續）", "晶片續題材新聞", "晶片（續）摘要", "", "https://example.com/chip-shared", "經濟日報", "第三方", "", "", "2026/12/07 07:30:00", "題材消息", ""],
+    ];
+    const enqRepro = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "早盤", reproRows);
+    assert.equal(enqRepro.ok, true);
+    assert.equal(enqRepro.skipped, false);
+    assert.equal(enqRepro.oversizedDropped, 0);
+    const procRepro = ctx.processTelegramQueue_({ nowMs });
+    assert.equal(procRepro.sent, 1);
+    const sentReproText = apiCalls.filter((c) => c.method === "sendMessage").map((c) => c.body.text).join("\n\n");
+    assert.equal(sentReproText.includes("無代號數字名稱摘要"), true);
+    assert.equal(sentReproText.includes("英文代號摘要"), true);
+    assert.equal(sentReproText.includes("晶片題材新聞"), true, "題材『晶片』應送出");
+    assert.equal(sentReproText.includes("晶片續題材新聞"), true, "題材『晶片（續）』同批同連結也應送出");
+
+    // 重跑：全部被濾掉！
+    const rerunRepro = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "早盤", reproRows);
+    assert.equal(rerunRepro.ok, true);
+    assert.equal(rerunRepro.skipped, true);
+    assert.equal(rerunRepro.reason, "no_new_items_after_dedupe");
+    assert.equal(rerunRepro.omittedCount, 4);
+  }
+
+  // =========================================================================
+  // 2. 同一連結：
+  //    - 首次在 2330、2303 兩檔底下都送
+  //    - 之後任何一檔都不再送
+  //    - 早盤在 2330 送過，盤後出現在 2303 -> 不送，計入 N
+  // =========================================================================
+  {
+    sheetMap["TG佇列"]._data.splice(1);
+    apiCalls.length = 0;
+
+    const firstBoth = [
+      ["2026/12/07", "早盤", "個股", "2330", "台積電", "共同新聞2330標題", "2330摘要", "", "https://example.com/same-link-1", "經濟日報", "第三方", "", "", "2026/12/07 07:30:00", "消息摘要", ""],
+      ["2026/12/07", "早盤", "個股", "2303", "聯電", "共同新聞2303標題", "2303摘要", "", "https://example.com/same-link-1", "經濟日報", "第三方", "", "", "2026/12/07 07:30:00", "消息摘要", ""],
+    ];
+    const enqBoth = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "早盤", firstBoth);
+    assert.equal(enqBoth.ok, true);
+    assert.equal(enqBoth.skipped, false);
+    ctx.processTelegramQueue_({ nowMs: nowMs + 1000 });
+    const firstBothText = apiCalls.filter((c) => c.method === "sendMessage").map((c) => c.body.text).join("\n\n");
+    assert.equal(firstBothText.includes("共同新聞2330標題"), true, "首次在 2330 送出");
+    assert.equal(firstBothText.includes("共同新聞2303標題"), true, "首次在 2303 也送出");
+
+    // 之後出現在 2317（任何一檔）都不再送
+    const laterAnyStock = [
+      ["2026/12/07", "盤後", "個股", "2317", "鴻海", "共同新聞2317標題", "2317摘要", "", "https://example.com/same-link-1", "經濟日報", "第三方", "", "", "2026/12/07 20:30:00", "消息摘要", ""],
+    ];
+    const enqLaterAny = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "盤後", laterAnyStock);
+    assert.equal(enqLaterAny.ok, true);
+    assert.equal(enqLaterAny.skipped, true);
+    assert.equal(enqLaterAny.omittedCount, 1, "之後在任何一檔都不再送並計入 N=1");
+
+    // 早盤只在 2330 送過 same-link-2，盤後出現在 2303 -> 不送，計入 N
+    const morning2330 = [
+      ["2026/12/07", "早盤", "個股", "2330", "台積電", "早盤2330標題", "摘要", "", "https://example.com/same-link-2", "經濟日報", "第三方", "", "", "2026/12/07 07:40:00", "消息摘要", ""],
+    ];
+    ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "早盤", morning2330);
+    ctx.processTelegramQueue_({ nowMs: nowMs + 2000 });
+
+    const afternoon2303Only = [
+      ["2026/12/07", "盤後", "個股", "2303", "聯電", "盤後2303標題", "摘要", "", "https://example.com/same-link-2", "經濟日報", "第三方", "", "", "2026/12/07 20:30:00", "消息摘要", ""],
+    ];
+    const enqAfter2303 = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "盤後", afternoon2303Only);
+    assert.equal(enqAfter2303.ok, true);
+    assert.equal(enqAfter2303.skipped, true);
+    assert.equal(enqAfter2303.omittedCount, 1, "早盤在 2330 送過，盤後出現在 2303 不送且計入 N=1");
+  }
+
+  // =========================================================================
+  // 3. 部分分段重跑：第 1 段已送（2330 + X）、第 2 段待送（2303 + X、2317 + Y）
+  //    - 新版只帶 2317 + Y
+  //    - 舊第 2 段 superseded
+  //    - 斷言 Y 最終送出、X 不重送
+  // =========================================================================
+  {
+    sheetMap["TG佇列"]._data.splice(1);
+    apiCalls.length = 0;
+
+    // 讓第 1 段為 2330 + X（摘要 3,200 字，單一 block 約 3,300 字），第 2 段為 2303 + X（摘要 1,500 字）與 2317 + Y（3300 + 1600 > 4096 拆成第 2 段）
+    const batchRows = [
+      ["2026/12/07", "早盤", "個股", "2330", "台積電", "2330的X新聞", "丁".repeat(3200), "", "https://example.com/news-X", "經濟日報", "第三方", "", "", "2026/12/07 07:30:00", "消息摘要", ""],
+      ["2026/12/07", "早盤", "個股", "2303", "聯電", "2303的X新聞", "戊".repeat(1500), "", "https://example.com/news-X", "經濟日報", "第三方", "", "", "2026/12/07 07:30:00", "消息摘要", ""],
+      ["2026/12/07", "早盤", "個股", "2317", "鴻海", "2317的Y新聞", "摘要Y", "", "https://example.com/news-Y", "經濟日報", "第三方", "", "", "2026/12/07 07:30:00", "消息摘要", ""],
+    ];
+
+    const enqInit = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "早盤", batchRows);
+    assert.equal(enqInit.ok, true);
+    assert.equal(enqInit.enqueuedChunks, 2, "分為 2 段：第 1 段為 2330+X，第 2 段為 2303+X 與 2317+Y");
+
+    // 先只送第 1 段（maxItems: 1）
+    const p1 = ctx.processTelegramQueue_({ nowMs: nowMs + 5000, maxItems: 1 });
+    assert.equal(p1.sent, 1);
+    assert.equal(sheetMap["TG佇列"]._data[1][6], "sent");
+    assert.equal(sheetMap["TG佇列"]._data[2][6], "pending");
+    assert.equal(sheetMap["TG佇列"]._data[1][4].includes("2330的X新聞"), true);
+    assert.equal(sheetMap["TG佇列"]._data[2][4].includes("2303的X新聞"), true);
+    assert.equal(sheetMap["TG佇列"]._data[2][4].includes("2317的Y新聞"), true);
+
+    // 重跑同一批 batchRows：第 1 段的連結 X 已送出，所以新版只帶 2317 + Y（2330+X 與 2303+X 共 2 筆被略過，omittedCount = 2）
+    const enqRerun = ctx.dispatchTelegramIntelHook_("消息摘要", "2026/12/07", "早盤", batchRows);
+    assert.equal(enqRerun.ok, true);
+    assert.equal(enqRerun.skipped, false);
+    assert.equal(enqRerun.omittedCount, 2, "2330+X 與 2303+X 共 2 筆因連結 X 已送出而被略過");
+
+    apiCalls.length = 0;
+    const p2 = ctx.processTelegramQueue_({ nowMs: nowMs + 6000, maxItems: 10 });
+    assert.equal(p2.ok, true);
+    assert.equal(p2.superseded, 1, "舊第 2 段被標為 superseded");
+    assert.equal(sheetMap["TG佇列"]._data[2][6], "superseded");
+
+    const rerunSentTexts = apiCalls.filter((c) => c.method === "sendMessage").map((c) => c.body.text).join("\n\n");
+    assert.equal(rerunSentTexts.includes("2317的Y新聞"), true, "Y 最終送出");
+    assert.equal(rerunSentTexts.includes("https://example.com/news-Y"), true, "Y 的連結最終送出");
+    assert.equal(rerunSentTexts.includes("2330的X新聞"), false, "X 不重送");
+    assert.equal(rerunSentTexts.includes("2303的X新聞"), false, "2303 的 X 也不重送");
+    assert.equal(rerunSentTexts.includes("https://example.com/news-X"), false, "連結 X 不重送");
+  }
+
+  // =========================================================================
+  // 4. 刪除次數先寫再呼叫（s31d §2 三種故障注入）
+  //    (4a) 次數寫入失敗 -> 不呼叫 API
+  //    (4b) 狀態寫入失敗 -> 下一輪 not found -> deleted
+  //    (4c) 429 後次數已寫入 -> 累計到 3 次，標 delete_failed
+  // =========================================================================
+  {
+    // (4a) 次數寫入失敗（第 13 欄 M setValues 拋錯） -> 不呼叫 deleteMessage API
+    sheetMap["TG佇列"]._data.splice(1);
+    apiCalls.length = 0;
+    customDeleteHandler = null;
+    sheetMap["TG佇列"]._data.push(
+      ["20261207_diag_defense_old_a", "2026/12/07", "diag_defense", "1", "舊防守A", "h_old_a", "sent", "", "1", "6101", "2026/12/07 07:50:00", "", "0"],
+      ["20261207_diag_defense_new_a", "2026/12/07", "diag_defense", "1", "新防守A", "h_new_a", "sent", "", "1", "6102", "2026/12/07 07:55:00", "", "0"]
+    );
+
+    const origGetRange = sheetMap["TG佇列"].getRange.bind(sheetMap["TG佇列"]);
+    sheetMap["TG佇列"].getRange = function (row, col, numRows = 1, numCols = 1) {
+      const rng = origGetRange(row, col, numRows, numCols);
+      if (row === 2 && col === 13) {
+        rng.setValues = function () {
+          throw new Error("Simulated col 13 write failure");
+        };
+      }
+      return rng;
+    };
+
+    try {
+      propsStore.TG_QUEUE_PENDING = "1";
+      const resFailCol13 = ctx.processTelegramQueue_({ nowMs: nowMs + 10000 });
+      assert.equal(resFailCol13.deleted, 0);
+      assert.equal(
+        apiCalls.filter((c) => c.method === "deleteMessage").length,
+        0,
+        "第 13 欄刪除次數寫入失敗時，本輪絕不可呼叫 deleteMessage API"
+      );
+      assert.equal(sheetMap["TG佇列"]._data[1][6], "sent", "狀態仍為 sent 留待下一輪");
+      assert.equal(sheetMap["TG佇列"]._data[1][12], "0", "第 13 欄未寫入成功");
+      assert.equal(propsStore.TG_QUEUE_PENDING, "1", "待辦旗標保持為 1");
+    } finally {
+      sheetMap["TG佇列"].getRange = origGetRange;
+    }
+
+    // (4b) 狀態寫入失敗（第 1 輪第 13 欄寫入成功、API 刪除成功，但第 7 欄 G 狀態寫回拋錯） ->
+    //      第 2 輪恢復寫入後再呼叫 deleteMessage 得到 "message to delete not found" -> 視為 deleted！
+    sheetMap["TG佇列"]._data.splice(1);
+    apiCalls.length = 0;
+    let msg6201DeletedOnRemote = false;
+    customDeleteHandler = (body) => {
+      if (String(body.message_id) === "6201") {
+        if (!msg6201DeletedOnRemote) {
+          msg6201DeletedOnRemote = true;
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify({ ok: true, result: true }),
+          };
+        }
+        return {
+          getResponseCode: () => 400,
+          getContentText: () => JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: message to delete not found" }),
+        };
+      }
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ ok: true, result: true }),
+      };
+    };
+
+    sheetMap["TG佇列"]._data.push(
+      ["20261207_diag_defense_old_b", "2026/12/07", "diag_defense", "1", "舊防守B", "h_old_b", "sent", "", "1", "6201", "2026/12/07 07:50:00", "", "0"],
+      ["20261207_diag_defense_new_b", "2026/12/07", "diag_defense", "1", "新防守B", "h_new_b", "sent", "", "1", "6202", "2026/12/07 07:55:00", "", "0"]
+    );
+
+    let failStatusWriteOnce = true;
+    sheetMap["TG佇列"].getRange = function (row, col, numRows = 1, numCols = 1) {
+      const rng = origGetRange(row, col, numRows, numCols);
+      if (failStatusWriteOnce && row === 2 && col === 7) {
+        rng.setValues = function () {
+          throw new Error("Simulated col 7 status write failure");
+        };
+      }
+      return rng;
+    };
+
+    try {
+      propsStore.TG_QUEUE_PENDING = "1";
+      const resRound1 = ctx.processTelegramQueue_({ nowMs: nowMs + 20000 });
+      assert.equal(resRound1.deleted, 0, "第 1 輪狀態寫回失敗");
+      assert.equal(msg6201DeletedOnRemote, true, "第 1 輪已實際呼叫 deleteMessage");
+      assert.equal(sheetMap["TG佇列"]._data[1][12], "1", "第 1 輪呼叫前已先寫入第 13 欄次數 = 1");
+      assert.equal(sheetMap["TG佇列"]._data[1][6], "sent", "狀態寫回失敗故仍為 sent");
+      assert.equal(propsStore.TG_QUEUE_PENDING, "1", "待辦旗標保持為 1");
+
+      // 第 2 輪：恢復第 7 欄寫入，API 回傳 not found -> 視為 deleted！
+      failStatusWriteOnce = false;
+      const resRound2 = ctx.processTelegramQueue_({ nowMs: nowMs + 25000 });
+      assert.equal(resRound2.deleted, 1, "第 2 輪收到 not found 視為 deleted");
+      assert.equal(sheetMap["TG佇列"]._data[1][6], "deleted");
+      assert.equal(sheetMap["TG佇列"]._data[1][12], "2", "第 2 輪第 13 欄次數 = 2");
+      assert.equal(propsStore.TG_QUEUE_PENDING, "0");
+    } finally {
+      sheetMap["TG佇列"].getRange = origGetRange;
+    }
+
+    // (4c) 429 後次數已寫入（即使 429 後的狀態/notBefore 寫回在前兩次失敗） -> 累計到 3 次即標 delete_failed，絕不超過 3 次 API 呼叫
+    sheetMap["TG佇列"]._data.splice(1);
+    apiCalls.length = 0;
+    customDeleteHandler = () => ({
+      getResponseCode: () => 429,
+      getContentText: () => JSON.stringify({ ok: false, error_code: 429, description: "Too Many Requests: retry after 1", parameters: { retry_after: 1 } }),
+    });
+
+    sheetMap["TG佇列"]._data.push(
+      ["20261207_diag_defense_old_c", "2026/12/07", "diag_defense", "1", "舊防守C", "h_old_c", "sent", "", "1", "6301", "2026/12/07 07:50:00", "", "0"],
+      ["20261207_diag_defense_new_c", "2026/12/07", "diag_defense", "1", "新防守C", "h_new_c", "sent", "", "1", "6302", "2026/12/07 07:55:00", "", "0"]
+    );
+
+    let fail429StatusWrite = true;
+    sheetMap["TG佇列"].getRange = function (row, col, numRows = 1, numCols = 1) {
+      const rng = origGetRange(row, col, numRows, numCols);
+      if (fail429StatusWrite && row === 2 && col === 7) {
+        rng.setValues = function () {
+          throw new Error("Simulated post-429 status/notBefore write failure");
+        };
+      }
+      return rng;
+    };
+
+    try {
+      propsStore.TG_QUEUE_PENDING = "1";
+      // 第 1 次 429：呼叫前 M 已寫成 1，呼叫後 G:H 寫入失敗
+      ctx.processTelegramQueue_({ nowMs: nowMs + 30000 });
+      assert.equal(sheetMap["TG佇列"]._data[1][12], "1", "第 1 次 429 前第 13 欄已寫為 1");
+      assert.equal(sheetMap["TG佇列"]._data[1][6], "sent");
+
+      // 第 2 次 429：呼叫前 M 已寫成 2，呼叫後 G:H 寫入失敗
+      ctx.processTelegramQueue_({ nowMs: nowMs + 35000 });
+      assert.equal(sheetMap["TG佇列"]._data[1][12], "2", "第 2 次 429 前第 13 欄已寫為 2");
+      assert.equal(sheetMap["TG佇列"]._data[1][6], "sent");
+
+      // 第 3 次 429：恢復 G:H 寫入，呼叫前 M 寫成 3，達 3 次上限標為 delete_failed
+      fail429StatusWrite = false;
+      const r429Try3 = ctx.processTelegramQueue_({ nowMs: nowMs + 40000 });
+      assert.equal(r429Try3.deleteFailed, 1, "累計 3 次 429 後標為 delete_failed");
+      assert.equal(sheetMap["TG佇列"]._data[1][12], "3", "第 13 欄為 3");
+      assert.equal(sheetMap["TG佇列"]._data[1][6], "delete_failed");
+      assert.equal(
+        apiCalls.filter((c) => c.method === "deleteMessage").length,
+        3,
+        "總共只呼叫 3 次 deleteMessage，不會超過 3 次"
+      );
+    } finally {
+      sheetMap["TG佇列"].getRange = origGetRange;
+      customDeleteHandler = null;
+    }
+  }
+  // s31 最終修正：模擬第 13 欄緩衝寫入，只有 flush 成功才持久化。
+  {
+    const sh = sheetMap["TG佇列"];
+    const origGetRange = sh.getRange.bind(sh);
+    const origFlush = ctx.SpreadsheetApp.flush;
+    let buffered = null;
+    let failFlush = true;
+    sh._data.splice(1);
+    sh._data.push(
+      ["old", "2026/12/07", "diag_defense", "1", "舊", "old", "sent", "", "1", "6401", "2026/12/07 07:50:00", "", "0"],
+      ["new", "2026/12/07", "diag_defense", "1", "新", "new", "sent", "", "1", "6402", "2026/12/07 07:55:00", "", "0"]
+    );
+    sh.getRange = function (row, col, nr = 1, nc = 1) {
+      const rng = origGetRange(row, col, nr, nc);
+      if (row === 2 && col === 13) rng.setValues = function (values) { buffered = values[0][0]; };
+      return rng;
+    };
+    ctx.SpreadsheetApp.flush = function () {
+      if (failFlush) { buffered = null; throw new Error("simulated flush failure"); }
+      if (buffered !== null) { sh._data[1][12] = buffered; buffered = null; }
+    };
+    customDeleteHandler = () => ({ getResponseCode: () => 500, getContentText: () => JSON.stringify({ ok: false, error_code: 500 }) });
+    apiCalls.length = 0;
+    try {
+      propsStore.TG_QUEUE_PENDING = "1";
+      ctx.processTelegramQueue_({ nowMs: nowMs + 50000 });
+      assert.equal(apiCalls.filter(c => c.method === "deleteMessage").length, 0);
+      assert.equal(sh._data[1][12], "0");
+      assert.equal(propsStore.TG_QUEUE_PENDING, "1");
+      failFlush = false;
+      for (let n = 0; n < 4; n++) ctx.processTelegramQueue_({ nowMs: nowMs + 55000 + n * 1000 });
+      assert.equal(apiCalls.filter(c => c.method === "deleteMessage").length, 3);
+      assert.equal(sh._data[1][12], "3");
+      assert.equal(sh._data[1][6], "delete_failed");
+
+      // 第 3 次遠端成功，但狀態回寫失敗：下一輪以結果不明終態結束。
+      sh._data[1][6] = "sent";
+      sh._data[1][12] = "2";
+      apiCalls.length = 0;
+      propsStore.TG_QUEUE_PENDING = "1";
+      customDeleteHandler = () => ({ getResponseCode: () => 200, getContentText: () => JSON.stringify({ ok: true, result: true }) });
+      let failStatus = true;
+      const bufferedGetRange = sh.getRange;
+      sh.getRange = function (row, col, nr = 1, nc = 1) {
+        const rng = bufferedGetRange(row, col, nr, nc);
+        if (failStatus && row === 2 && col === 7) rng.setValues = () => { throw new Error("status failure"); };
+        return rng;
+      };
+      ctx.processTelegramQueue_({ nowMs: nowMs + 65000 });
+      assert.equal(sh._data[1][12], "3");
+      assert.equal(sh._data[1][6], "sent");
+      failStatus = false;
+      ctx.processTelegramQueue_({ nowMs: nowMs + 66000 });
+      assert.equal(sh._data[1][6], "delete_failed");
+      assert.equal(apiCalls.filter(c => c.method === "deleteMessage").length, 1);
+    } finally {
+      sh.getRange = origGetRange;
+      ctx.SpreadsheetApp.flush = origFlush;
+      customDeleteHandler = null;
+    }
+  }
+});
 

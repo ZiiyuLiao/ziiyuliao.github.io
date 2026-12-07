@@ -98,7 +98,8 @@ function isTradingDay_(date) {
   var dow = parseInt(Utilities.formatDate(d, "Asia/Taipei", "u"), 10);
   if (dow > 5) return false;
   var key = Utilities.formatDate(d, "Asia/Taipei", "yyyy/M/d");
-  return CONFIG.HOLIDAYS.indexOf(key) === -1;
+  var keyPadded = Utilities.formatDate(d, "Asia/Taipei", "yyyy/MM/dd");
+  return CONFIG.HOLIDAYS.indexOf(key) === -1 && CONFIG.HOLIDAYS.indexOf(keyPadded) === -1;
 }
 
 /**
@@ -18889,7 +18890,7 @@ function getStage3AiContext_(recentDays, withFollowup, statusOnly) {
  * ===================================================================== */
 
 var TG_QUEUE_SHEET_NAME = "TG佇列";
-var TG_QUEUE_HEADERS = ["id", "日期", "事件鍵", "序號", "內容", "內容雜湊", "狀態", "notBefore", "嘗試次數", "message_id", "更新時間", "已通知"];
+var TG_QUEUE_HEADERS = ["id", "日期", "事件鍵", "序號", "內容", "內容雜湊", "狀態", "notBefore", "嘗試次數", "message_id", "更新時間", "已通知", "刪除嘗試次數"];
 var DIAG_SNAPSHOT_SHEET_NAME = "體檢快照";
 var DIAG_SNAPSHOT_HEADERS = ["日期", "代號", "名稱", "對象類別", "立數", "立級", "破數", "破級", "防守價", "收盤", "成立原因", "寫入時間"];
 var DIAG_SNAPSHOT_KEEP_DAYS = 10;
@@ -18911,6 +18912,19 @@ var TG_QUEUE_MAX_ITEMS_PER_RUN = 5;
 var TG_QUEUE_MAX_ITEMS_TRADING = 2;
 var TG_SENDING_STALE_MS = 5 * 60 * 1000;
 var TG_QUEUE_SCAN_INTERVAL_MS = 30 * 60 * 1000;
+var TG_AI_DEDUPE_DAYS = 7;
+var TG_REPLACE_PREVIOUS_EVENT_PREFIXES = [
+  "diag_defense",
+  "diag_keylevels",
+  "diag_upgrade",
+  "diag_downgrade",
+  "diag_stand2",
+  "diag_break2",
+  "finmind_"
+];
+var TG_DELETE_MAX_AGE_MS = 47 * 60 * 60 * 1000;
+var TG_DELETE_MAX_ATTEMPTS = 3;
+var TG_DELETE_MAX_PER_RUN = 20;
 
 /**
  * 階段 T (D-T2 & D-T10)：初始化並隱藏「TG佇列」工作表（屬上線閘門動作，僅在獲授權上線或手動初始化時執行）
@@ -18919,7 +18933,7 @@ function setupTelegramQueueSheet() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var existed = Boolean(ss && ss.getSheetByName(TG_QUEUE_SHEET_NAME));
   var sh = alertGetSheet_(ss, TG_QUEUE_SHEET_NAME, TG_QUEUE_HEADERS);
-  sh.getRange("A:L").setNumberFormat("@");
+  sh.getRange("A:M").setNumberFormat("@");
   if (typeof sh.hideSheet === "function") {
     try { sh.hideSheet(); } catch (eHide) {}
   }
@@ -19051,16 +19065,150 @@ function tgEscapeHtml_(raw) {
 }
 
 /**
+ * s31 §1-1 純函式：反跳脫 HTML 實體（供從 TG佇列 內容 href="..." 或標題還原原始字串後統一正規化）
+ */
+function unescapeTelegramHtmlEntities_(raw) {
+  return String(raw === undefined || raw === null ? "" : raw)
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+/**
+ * s31 §1-1 純函式：AI 摘要連結正規化（與 tgSafeHttpsLink_ 產生 href、TG佇列 href 擷取、消息原始日期對照共用同一正規化函式）
+ */
+function normalizeTelegramAiUrlKey_(rawUrl) {
+  var u = unescapeTelegramHtmlEntities_(rawUrl).replace(/^'/, "").trim();
+  if (!u) return "";
+  var norm = typeof validateAndNormalizeHttpsUrl_ === "function"
+    ? validateAndNormalizeHttpsUrl_(u)
+    : (/^https:\/\/[a-z0-9.-]+\.[a-z]{2,}(\/|$)/i.test(u) ? u : "");
+  if (!norm || !/^https:\/\//i.test(norm)) return "";
+  return norm;
+}
+
+/**
+ * s31 §1-1 純函式：無連結項目之標題正規化比對鍵
+ */
+function normalizeTelegramAiTitleKey_(rawTitle) {
+  var t = unescapeTelegramHtmlEntities_(rawTitle).replace(/^'/, "").replace(/\s+/g, " ").trim();
+  return t;
+}
+
+/**
+ * s31c §1 & s31d §1 純函式：計算 AI 摘要項目的同批分組對象鍵（個股代號、theme:<題材名>、或 name:<名稱>），只用於同批去重與組 block，不做反解
+ */
+function buildTelegramAiGroupKey_(itemOrRow) {
+  var unq = function(v) {
+    var s = String(v === undefined || v === null ? "" : v).trim();
+    return s.charAt(0) === "'" ? s.substring(1) : s;
+  };
+  var cat = "", code = "", name = "";
+  if (Array.isArray(itemOrRow)) {
+    cat = unq(itemOrRow[2]);
+    code = normalizeCode_(unq(itemOrRow[3]));
+    name = unq(itemOrRow[4]);
+  } else if (itemOrRow && typeof itemOrRow === "object") {
+    cat = unq(itemOrRow.cat);
+    code = normalizeCode_(unq(itemOrRow.code));
+    name = unq(itemOrRow.name || itemOrRow.theme);
+  }
+  var cleanName = name.replace(/\s+/g, " ").trim();
+  if (cat === "題材") {
+    return "theme:" + (cleanName || "其他題材");
+  }
+  if (code) {
+    return code;
+  }
+  return "name:" + (cleanName || "其他個股");
+}
+
+/**
+ * s31c §1 & s31d §1 純函式：產生 AI 摘要組標題 HTML（📌 <b>代號 名稱</b> 或 🏷 <b>題材：名稱</b>，支援「（續）」）
+ */
+function buildTelegramAiGroupHeaderHtml_(itemOrRow, isContinuation) {
+  var unq = function(v) {
+    var s = String(v === undefined || v === null ? "" : v).trim();
+    return s.charAt(0) === "'" ? s.substring(1) : s;
+  };
+  var cat = "", code = "", name = "";
+  if (Array.isArray(itemOrRow)) {
+    cat = unq(itemOrRow[2]);
+    code = normalizeCode_(unq(itemOrRow[3]));
+    name = unq(itemOrRow[4]);
+  } else if (itemOrRow && typeof itemOrRow === "object") {
+    cat = unq(itemOrRow.cat);
+    code = normalizeCode_(unq(itemOrRow.code));
+    name = unq(itemOrRow.name || itemOrRow.theme);
+  }
+  var cleanName = name.replace(/\s+/g, " ").trim();
+  var suffix = isContinuation ? "（續）" : "";
+  if (cat === "題材") {
+    var thLabel = (cleanName || "其他題材") + suffix;
+    return "🏷 <b>題材：" + tgEscapeHtml_(thLabel) + "</b>";
+  }
+  if (code) {
+    var stLabel = (code + (cleanName ? (" " + cleanName) : "")) + suffix;
+    return "📌 <b>" + tgEscapeHtml_(stLabel) + "</b>";
+  }
+  var noCodeLabel = (cleanName || "其他個股") + suffix;
+  return "📌 <b>" + tgEscapeHtml_(noCodeLabel) + "</b>";
+}
+
+/**
+ * s31 §1-1 & s31d §1 純函式：從 TG佇列「內容」HTML 擷取已發送之連結鍵（url:<正規化連結>）與標題鍵（title:<正規化標題>，供無連結項目使用），不帶對象、不追蹤組標題
+ */
+function extractTelegramAiSentKeysFromHtml_(html, outSet) {
+  var set = (outSet && typeof outSet === "object") ? outSet : {};
+  var s = String(html === undefined || html === null ? "" : html);
+  if (!s) return set;
+
+  var hrefRe = /href="([^"]+)"/g;
+  var mHref;
+  while ((mHref = hrefRe.exec(s)) !== null) {
+    var normU = normalizeTelegramAiUrlKey_(mHref[1]);
+    if (normU) {
+      set["url:" + normU] = true;
+    }
+  }
+
+  var titleRe = /・<b>([\s\S]*?)<\/b>/g;
+  var mTitle;
+  while ((mTitle = titleRe.exec(s)) !== null) {
+    var normT = normalizeTelegramAiTitleKey_(mTitle[1]);
+    if (normT) {
+      set["title:" + normT] = true;
+    }
+  }
+  return set;
+}
+
+/**
+ * s31 §2 純函式：判斷事件鍵是否屬於「新版全部送出後刪除舊版訊息」的白名單事件
+ */
+function isTelegramReplacePreviousEvent_(evKey) {
+  var k = String(evKey || "").trim();
+  if (!k) return false;
+  for (var i = 0; i < TG_REPLACE_PREVIOUS_EVENT_PREFIXES.length; i++) {
+    var p = TG_REPLACE_PREVIOUS_EVENT_PREFIXES[i];
+    if (p.charAt(p.length - 1) === "_") {
+      if (k.indexOf(p) === 0) return true;
+    } else if (k === p) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * 階段 T 純函式：產生安全之 HTML 連結（僅接受驗證通過之 https 連結；否則僅輸出跳脫後之純文字）
  */
 function tgSafeHttpsLink_(rawUrl, labelText) {
   var safeLabel = tgEscapeHtml_(labelText || "來源連結");
-  var u = String(rawUrl === undefined || rawUrl === null ? "" : rawUrl).replace(/^'/, "").trim();
-  if (!u) return safeLabel;
-  var norm = typeof validateAndNormalizeHttpsUrl_ === "function"
-    ? validateAndNormalizeHttpsUrl_(u)
-    : (/^https:\/\/[a-z0-9.-]+\.[a-z]{2,}(\/|$)/i.test(u) ? u : "");
-  if (!norm || !/^https:\/\//i.test(norm)) return safeLabel;
+  var norm = normalizeTelegramAiUrlKey_(rawUrl);
+  if (!norm) return safeLabel;
   return '<a href="' + tgEscapeHtml_(norm) + '">' + safeLabel + '</a>';
 }
 
@@ -19545,12 +19693,13 @@ function enqueueTelegramEvent_(eventKey, headerTitle, blocksOrHtml, dateKeyOrDat
   }
 
   var options = (opts && typeof opts === "object") ? opts : {};
+  var hasDynamicBuilder = typeof options.buildBlocksWithSentKeys === "function";
   var rawBlocks = Array.isArray(blocksOrHtml)
     ? blocksOrHtml.map(function(b) { return String(b === undefined || b === null ? "" : b).trim(); }).filter(Boolean)
     : (String(blocksOrHtml === undefined || blocksOrHtml === null ? "" : blocksOrHtml).trim()
         ? String(blocksOrHtml).trim().split(/\n\n+/)
         : []);
-  if (!rawBlocks.length && !options.allowHeaderOnly) {
+  if (!hasDynamicBuilder && !rawBlocks.length && !options.allowHeaderOnly) {
     return { ok: false, skipped: true, reason: "empty_content", enqueuedChunks: 0 };
   }
 
@@ -19558,10 +19707,14 @@ function enqueueTelegramEvent_(eventKey, headerTitle, blocksOrHtml, dateKeyOrDat
   var baseTitle = String(headerTitle || "系統摘要").trim();
   var dateStr = normalizeTelegramDateSlash_(dateKeyOrDate);
   var ymd = dateStr.replace(/\//g, "");
-  var canonicalText = (typeof options.hashSource === "string" && options.hashSource.length > 0)
-    ? options.hashSource
-    : (baseTitle + "\n" + rawBlocks.join("\n\n"));
-  var eventHash = computeTelegramHash_(canonicalText);
+  var canonicalText = "";
+  var eventHash = "";
+  if (!hasDynamicBuilder) {
+    canonicalText = (typeof options.hashSource === "string" && options.hashSource.length > 0)
+      ? options.hashSource
+      : (baseTitle + "\n" + rawBlocks.join("\n\n"));
+    eventHash = computeTelegramHash_(canonicalText);
+  }
 
   var lock = null;
   try { lock = LockService.getScriptLock(); } catch (eL) {}
@@ -19607,6 +19760,52 @@ function enqueueTelegramEvent_(eventKey, headerTitle, blocksOrHtml, dateKeyOrDat
           row: r
         });
       }
+    }
+
+    // s31 §1-1 & §1-4 & s31b §4.1：在鎖內用已讀出的 existingEntries 組出 sentKeySet（寫入日與前 6 天，共 7 個日曆日），回呼產生過濾後的 blocks 與 hashSource（不另外再讀 TG佇列）
+    var dynOversizedDropped = 0;
+    var dynOmittedCount = 0;
+    if (hasDynamicBuilder) {
+      var aiDedupeCutoffStr = alertShiftDays_(dateStr, -(TG_AI_DEDUPE_DAYS - 1));
+      var sentKeySet = {};
+      for (var si = 0; si < existingEntries.length; si++) {
+        var sEnt = existingEntries[si];
+        if (!sEnt || sEnt.evKey.indexOf("ai_") !== 0) continue;
+        if (sEnt.status !== "sent" && sEnt.status !== "sending" && sEnt.status !== "unknown") continue;
+        if (!sEnt.dateStr || sEnt.dateStr < aiDedupeCutoffStr || sEnt.dateStr > dateStr) continue;
+        extractTelegramAiSentKeysFromHtml_(unq(sEnt.row[4]), sentKeySet);
+      }
+      var dynRes = options.buildBlocksWithSentKeys(sentKeySet);
+      dynOversizedDropped = Number(dynRes && dynRes.oversizedDropped) || 0;
+      dynOmittedCount = Number(dynRes && dynRes.omittedCount) || 0;
+      if (dynRes && dynRes.skipEnqueue) {
+        return {
+          ok: true,
+          skipped: true,
+          reason: dynRes.reason || "no_new_items_after_dedupe",
+          omittedCount: Number(dynRes.omittedCount) || 0,
+          oversizedDropped: dynOversizedDropped,
+          enqueuedCount: 0,
+          enqueuedChunks: 0
+        };
+      }
+      var dynBlocksRaw = (dynRes && Array.isArray(dynRes.blocks)) ? dynRes.blocks : [];
+      rawBlocks = dynBlocksRaw.map(function(b) { return String(b === undefined || b === null ? "" : b).trim(); }).filter(Boolean);
+      if (!rawBlocks.length && !options.allowHeaderOnly) {
+        return {
+          ok: false,
+          skipped: true,
+          reason: "empty_content",
+          oversizedDropped: dynOversizedDropped,
+          enqueuedChunks: 0
+        };
+      }
+      canonicalText = (dynRes && typeof dynRes.hashSource === "string" && dynRes.hashSource.length > 0)
+        ? dynRes.hashSource
+        : ((typeof options.hashSource === "string" && options.hashSource.length > 0)
+            ? options.hashSource
+            : (baseTitle + "\n" + rawBlocks.join("\n\n")));
+      eventHash = computeTelegramHash_(canonicalText);
     }
 
     // 檢查同日同事件（14 天保留視窗內）既有有效列
@@ -19663,9 +19862,16 @@ function enqueueTelegramEvent_(eventKey, headerTitle, blocksOrHtml, dateKeyOrDat
       };
     }
 
-    // s20c §3：是否已送過以佇列狀態為準（診斷段落以 activeSameEventEntries.length > 0 判斷；一般事件維持 sent / sending / unknown）
+    // s20c §3 & s31 §2-7：是否已送過以佇列狀態為準（診斷段落以 activeSameEventEntries.length > 0 判斷；一般事件含 sent / sending / unknown / deleted / delete_skipped / delete_failed）
     var hasPriorDeliveredOrInFlight = sameEventEntries.some(function(ent) {
-      return ent.status === "sent" || ent.status === "sending" || ent.status === "unknown";
+      return (
+        ent.status === "sent" ||
+        ent.status === "sending" ||
+        ent.status === "unknown" ||
+        ent.status === "deleted" ||
+        ent.status === "delete_skipped" ||
+        ent.status === "delete_failed"
+      );
     });
     var isUpdated = options.useQueueActiveForUpdate
       ? (activeSameEventEntries.length > 0)
@@ -19713,7 +19919,8 @@ function enqueueTelegramEvent_(eventKey, headerTitle, blocksOrHtml, dateKeyOrDat
         "0",
         "",
         nowStamp,
-        "" // 第 12 欄：已通知（空白或 Y）
+        "",  // 第 12 欄：已通知（空白或 Y）
+        "0"  // 第 13 欄：刪除嘗試次數（s31b §2，與第 9 欄發送嘗試次數分開）
       ];
     });
 
@@ -19743,6 +19950,8 @@ function enqueueTelegramEvent_(eventKey, headerTitle, blocksOrHtml, dateKeyOrDat
         flagWriteFailed: true,
         updated: isUpdated,
         hash: eventHash,
+        omittedCount: dynOmittedCount,
+        oversizedDropped: dynOversizedDropped,
         enqueuedCount: chunks.length,
         enqueuedChunks: chunks.length,
         totalChunks: chunks.length
@@ -19755,6 +19964,8 @@ function enqueueTelegramEvent_(eventKey, headerTitle, blocksOrHtml, dateKeyOrDat
       enqueued: true,
       updated: isUpdated,
       hash: eventHash,
+      omittedCount: dynOmittedCount,
+      oversizedDropped: dynOversizedDropped,
       enqueuedCount: chunks.length,
       enqueuedChunks: chunks.length,
       totalChunks: chunks.length
@@ -19862,14 +20073,81 @@ function buildUnknownNoticeBatches_(unnotifiedRows, maxSummaryLen) {
  *   2. 每一輪持鎖時，找出狀態為 unknown 且「已通知」空白的列，彙整成一則通知內容，然後釋放鎖
  *   3. 呼叫 writeIntelPart_("通知", ..., { skipTelegramEnqueue: true })；成功後重新取鎖，只把這幾列的「已通知」改成 Y
  */
+function collectDeletableOldTelegramRowIndices_(vals, todayKey, unq, fmtRowDate) {
+  var list = Array.isArray(vals) ? vals : [];
+  if (list.length < 2) return [];
+  var allIndicesByEvent = {};
+  for (var pIdx = 0; pIdx < list.length; pIdx++) {
+    var pRow = list[pIdx];
+    var pDate = fmtRowDate(pRow[1]) || todayKey;
+    var pEv = unq(pRow[2]).trim();
+    if (!pEv || !isTelegramReplacePreviousEvent_(pEv)) continue;
+    var evGroupKey = pDate + "||" + pEv;
+    if (!allIndicesByEvent[evGroupKey]) allIndicesByEvent[evGroupKey] = [];
+    allIndicesByEvent[evGroupKey].push(pIdx);
+  }
+
+  var deletableIndices = [];
+  Object.keys(allIndicesByEvent).forEach(function(evGroupKey) {
+    var idxList = allIndicesByEvent[evGroupKey];
+    if (!idxList || idxList.length < 2) return;
+    var maxRowIdx = idxList[idxList.length - 1];
+    var latestHash = unq(list[maxRowIdx][5]).trim();
+    var currentMinSeq = parseInt(unq(list[maxRowIdx][3]).trim(), 10) || 1;
+    var latestVersionSet = {};
+    var latestVersionIndices = [maxRowIdx];
+    latestVersionSet[maxRowIdx] = true;
+
+    for (var pos = idxList.length - 2; pos >= 0; pos--) {
+      var candIdx = idxList[pos];
+      var candRow = list[candIdx];
+      var candHash = unq(candRow[5]).trim();
+      var candSeq = parseInt(unq(candRow[3]).trim(), 10) || 1;
+      if (candHash === latestHash && candSeq < currentMinSeq) {
+        latestVersionSet[candIdx] = true;
+        latestVersionIndices.push(candIdx);
+        currentMinSeq = candSeq;
+      } else {
+        break;
+      }
+    }
+
+    if (currentMinSeq !== 1) return;
+    var allLatestSent = latestVersionIndices.every(function(li) {
+      return unq(list[li][6]).trim() === "sent";
+    });
+    if (!allLatestSent) return;
+
+    for (var j = 0; j < idxList.length; j++) {
+      var rowIdx = idxList[j];
+      if (latestVersionSet[rowIdx]) continue;
+      var rObj = list[rowIdx];
+      var rHash = unq(rObj[5]).trim();
+      if (!latestHash || rHash === latestHash) continue;
+      var rSt = unq(rObj[6]).trim();
+      var rNotified = unq(rObj[11]).trim();
+      // s31b §3：unknown 舊列只有在第 12 欄「已通知」為 Y 時，才能進入刪除候選；未通知的先留著等 D-T10 通知完成
+      if (rSt !== "sent" && !(rSt === "unknown" && rNotified === "Y")) continue;
+      var rMsgId = unq(rObj[9]).trim();
+      if (!rMsgId) continue;
+      deletableIndices.push(rowIdx);
+    }
+  });
+  return deletableIndices;
+}
+
 function processTelegramQueue_(opts) {
   opts = opts || {};
-  var clockFn = typeof opts.nowFn === "function" ? opts.nowFn : function() { return Date.now(); };
+  var hasCustomClock = typeof opts.nowFn === "function";
+  var clockFn = hasCustomClock ? opts.nowFn : function() { return Date.now(); };
   var nowObj = (opts.now instanceof Date)
     ? opts.now
     : (typeof opts.nowMs === "number" && isFinite(opts.nowMs) ? new Date(opts.nowMs) : new Date(clockFn()));
   var nowMs = nowObj.getTime();
   var startedWallMs = clockFn();
+  var getStampDate = function() {
+    return hasCustomClock ? new Date(clockFn()) : nowObj;
+  };
   var budgetMs = (typeof opts.budgetMs === "number" && opts.budgetMs > 0)
     ? opts.budgetMs
     : ((typeof opts.timeBudgetMs === "number" && opts.timeBudgetMs > 0) ? opts.timeBudgetMs : TG_QUEUE_TIME_BUDGET_MS);
@@ -19888,6 +20166,7 @@ function processTelegramQueue_(opts) {
   } catch (eTh) {}
   var defaultMaxItems = isTradingHours ? TG_QUEUE_MAX_ITEMS_TRADING : TG_QUEUE_MAX_ITEMS_PER_RUN;
   var maxItems = (typeof opts.maxItems === "number" && opts.maxItems > 0) ? opts.maxItems : defaultMaxItems;
+  var maxDeletes = (typeof opts.maxDeletes === "number" && opts.maxDeletes > 0) ? opts.maxDeletes : TG_DELETE_MAX_PER_RUN;
   var scanIntervalMs = (typeof opts.scanIntervalMs === "number" && opts.scanIntervalMs > 0)
     ? opts.scanIntervalMs
     : TG_QUEUE_SCAN_INTERVAL_MS;
@@ -19948,6 +20227,10 @@ function processTelegramQueue_(opts) {
   var supersededCount = 0;
   var failedCount = 0;
   var deferred429Count = 0;
+  var deletedCount = 0;
+  var deleteSkippedCount = 0;
+  var deleteFailedCount = 0;
+  var deletedApiCallCount = 0;
   var stoppedByBudget = false;
   var selfHealedFlag = false;
   var unnotifiedUnknownRows = [];
@@ -19956,7 +20239,7 @@ function processTelegramQueue_(opts) {
 
   var getElapsedMs = function() {
     return (typeof opts.elapsedMsFn === "function")
-      ? opts.elapsedMsFn(processedCount)
+      ? opts.elapsedMsFn(processedCount + deletedApiCallCount)
       : (clockFn() - startedWallMs);
   };
   var hasEnoughRemainingTime = function() {
@@ -19988,6 +20271,9 @@ function processTelegramQueue_(opts) {
 
     var lastRow = sh.getLastRow();
     var vals = lastRow >= 2 ? sh.getRange(2, 1, lastRow - 1, TG_QUEUE_HEADERS.length).getValues() : [];
+    for (var padIdx = 0; padIdx < vals.length; padIdx++) {
+      while (vals[padIdx].length < TG_QUEUE_HEADERS.length) vals[padIdx].push("");
+    }
     var updateRowStatusCells = function(rowIdxZeroBased, newStatus, newNotBefore, newAttempts, newMsgId, newStamp) {
       var targetRow = vals[rowIdxZeroBased];
       sh.getRange(rowIdxZeroBased + 2, 7, 1, 5).setValues([[
@@ -20002,6 +20288,34 @@ function processTelegramQueue_(opts) {
       targetRow[8] = newAttempts;
       targetRow[9] = newMsgId;
       targetRow[10] = newStamp;
+    };
+    var writeRowDeleteAttempt = function(rowIdxZeroBased, newDelAttempts) {
+      var targetRow = vals[rowIdxZeroBased];
+      var rowNo = rowIdxZeroBased + 2;
+      var delAttStr = String(newDelAttempts);
+      sh.getRange(rowNo, 13, 1, 1).setValues([[delAttStr]]);
+      targetRow[12] = delAttStr;
+    };
+    var updateRowDeleteCells = function(rowIdxZeroBased, newStatus, newNotBefore, newDelAttempts, newStamp) {
+      var targetRow = vals[rowIdxZeroBased];
+      var rowNo = rowIdxZeroBased + 2;
+      var prevNb = unq(targetRow[7]).trim();
+      var nextNb = String(newNotBefore === undefined || newNotBefore === null ? "" : newNotBefore);
+      // s31c §4 & s31d §2：刪除流程只寫實際需要的欄位：狀態 G（7）、需要時的 notBefore H（8）、更新時間 K（11）；第 13 欄 M 在呼叫 API 前先寫入；第 9 欄與第 12 欄絕不寫入
+      if (nextNb !== "" || prevNb !== "") {
+        sh.getRange(rowNo, 7, 1, 2).setValues([[newStatus, nextNb]]);
+      } else {
+        sh.getRange(rowNo, 7, 1, 1).setValues([[newStatus]]);
+      }
+      targetRow[6] = newStatus;
+      targetRow[7] = nextNb;
+      sh.getRange(rowNo, 11, 1, 1).setValues([[newStamp]]);
+      targetRow[10] = newStamp;
+      if (newDelAttempts !== undefined && newDelAttempts !== null && String(targetRow[12]) !== String(newDelAttempts)) {
+        var delAttStr = String(newDelAttempts);
+        sh.getRange(rowNo, 13, 1, 1).setValues([[delAttStr]]);
+        targetRow[12] = delAttStr;
+      }
     };
 
     var scanStampStr = Utilities.formatDate(nowObj, "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
@@ -20088,13 +20402,13 @@ function processTelegramQueue_(opts) {
       }
     });
 
-    // 3. s16 A1：若原本 TG_QUEUE_PENDING !== "1"，掃描發現有待處理列（pending 或未通知之 unknown）時自動修正為 "1"
+    // 3. s16 A1 & s31 §2-7：若原本 TG_QUEUE_PENDING !== "1"，掃描發現有待處理列（pending、未通知之 unknown、或待刪除之舊版訊息）時自動修正為 "1"
     if (pendingFlag !== "1") {
       var foundWorkOnScan = vals.some(function(r) {
         var st = unq(r[6]).trim();
         var notified = unq(r[11]).trim();
         return st === "pending" || (st === "unknown" && notified !== "Y");
-      });
+      }) || collectDeletableOldTelegramRowIndices_(vals, todayKey, unq, fmtRowDate).length > 0;
       if (foundWorkOnScan) {
         try {
           props.setProperty(TG_QUEUE_PENDING_PROP, "1");
@@ -20197,7 +20511,7 @@ function processTelegramQueue_(opts) {
 
       var sendRes = telegramApiCallWithRetry_(cfg.token, "sendMessage", msgPayload);
       processedCount++;
-      var afterStamp = Utilities.formatDate(new Date(clockFn()), "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
+      var afterStamp = Utilities.formatDate(getStampDate(), "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
 
       if (sendRes.ok) {
         updateRowStatusCells(
@@ -20211,7 +20525,7 @@ function processTelegramQueue_(opts) {
         sentCount++;
       } else if (sendRes.unknownRemoteState) {
         // D-T4 & D-T10：網路錯誤、逾時等結果不明的情況，改成 unknown（第 12 欄「已通知」維持空白，交由下方 D-T10 流程彙整通知）
-        updateRowStatusCells(i, "unknown", unq(row[7]).trim(), String(attempts), unq(row[9]).trim(), afterStamp);
+        updateRowStatusCells(i, "unknown", "", String(attempts), unq(row[9]).trim(), afterStamp);
         unknownCount++;
       } else if (sendRes.error_code === 429) {
         // D-T4：429 依 retry_after 設定 notBefore，狀態回到 pending，不在同一次執行中等待
@@ -20226,7 +20540,112 @@ function processTelegramQueue_(opts) {
       }
     }
 
-    // 5. D-T10：持鎖時找出狀態為 unknown 且「已通知」（第 12 欄）空白的列，並檢查是否仍有 pending / sending 列
+    // 4b. s31 §2 & s31b §2~§4：在發送之後，針對整份重送白名單事件（diag_defense..diag_break2、finmind_*），
+    //     若最新版本的所有分段皆已 sent，刪除同一（日期，事件鍵）較舊版本（雜湊不同、狀態 sent 或已通知之 unknown、有 message_id）的訊息；
+    //     刪除嘗試次數只讀寫第 13 欄（缺欄視為 0），與第 9 欄發送嘗試次數完全分開
+    var deletableRowIndices = collectDeletableOldTelegramRowIndices_(vals, todayKey, unq, fmtRowDate);
+    for (var dPos = 0; dPos < deletableRowIndices.length; dPos++) {
+      var dIdx = deletableRowIndices[dPos];
+      var dRow = vals[dIdx];
+      var dSt = unq(dRow[6]).trim();
+      var dNbRaw = unq(dRow[7]).trim();
+      var dMsgId = unq(dRow[9]).trim();
+      var dStampRaw = unq(dRow[10]).trim();
+      var prevDelAttempts = parseInt(unq(dRow[12]).trim(), 10) || 0;
+
+      // (a) s31 §2-3 & s31b §4.2：舊列更新時間（送出時間）缺失、無法解析、晚於現在、或距今超過 47 小時，保守標記 delete_skipped，不呼叫 API
+      var dSentMs = parseTelegramQueueStampMs_(dRow[10]);
+      if (!isFinite(dSentMs) || dSentMs > nowMs || (nowMs - dSentMs) > TG_DELETE_MAX_AGE_MS) {
+        var skipStamp = Utilities.formatDate(getStampDate(), "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
+        try {
+          updateRowDeleteCells(dIdx, "delete_skipped", "", prevDelAttempts, skipStamp);
+          deleteSkippedCount++;
+        } catch (eSkipWr) {
+          Logger.log("⚠️ processTelegramQueue_ delete_skipped 寫入失敗: " + redactTelegramSecrets_(String((eSkipWr && eSkipWr.message) || eSkipWr)));
+        }
+        continue;
+      }
+
+      // (b) s31b §2：只依第 13 欄「刪除嘗試次數」檢查是否已達 3 次上限
+      if (prevDelAttempts >= TG_DELETE_MAX_ATTEMPTS) {
+        var exStamp = Utilities.formatDate(getStampDate(), "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
+        try {
+          updateRowDeleteCells(dIdx, "delete_failed", "", prevDelAttempts, exStamp);
+          deleteFailedCount++;
+        } catch (eExWr) {
+          Logger.log("⚠️ processTelegramQueue_ delete_failed 寫入失敗: " + redactTelegramSecrets_(String((eExWr && eExWr.message) || eExWr)));
+        }
+        continue;
+      }
+
+      // (c) 檢查 429 notBefore 延後時間
+      if (dNbRaw && dNbRaw !== "0") {
+        var dNbMs = Number(dNbRaw);
+        if (isFinite(dNbMs) && dNbMs > nowMs) {
+          continue;
+        }
+      }
+
+      // (d) s31 §2-6：每輪最多刪除 20 則，且受既有時間預算約束
+      if (deletedApiCallCount >= maxDeletes) {
+        break;
+      }
+      if (!hasEnoughRemainingTime()) {
+        stoppedByBudget = true;
+        break;
+      }
+
+      // (e) s31d §2：每列刪除前先把第 13 欄刪除嘗試次數 +1 並寫回；寫入成功才呼叫 deleteMessage，寫入失敗則本輪不呼叫 API，留到下一輪
+      var curDelAttempts = prevDelAttempts + 1;
+      try {
+        writeRowDeleteAttempt(dIdx, curDelAttempts);
+        SpreadsheetApp.flush();
+      } catch (eWriteDelAtt) {
+        Logger.log("⚠️ processTelegramQueue_ 刪除嘗試次數寫入失敗，本輪略過: " + redactTelegramSecrets_(String((eWriteDelAtt && eWriteDelAtt.message) || eWriteDelAtt)));
+        continue;
+      }
+
+      var delMsgIdVal = /^\d+$/.test(dMsgId) ? parseInt(dMsgId, 10) : dMsgId;
+      var delRes = telegramApiCallWithRetry_(cfg.token, "deleteMessage", {
+        chat_id: cfg.chatId,
+        message_id: delMsgIdVal
+      });
+      deletedApiCallCount++;
+      var afterDelStamp = Utilities.formatDate(getStampDate(), "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
+      var isMsgNotFound = !delRes.ok && /message[_\s]+to[_\s]+delete[_\s]+not[_\s]+found|message not found/i.test(String(delRes.description || ""));
+
+      try {
+        if (delRes.ok || isMsgNotFound) {
+          updateRowDeleteCells(dIdx, "deleted", "", curDelAttempts, afterDelStamp);
+          deletedCount++;
+        } else if (delRes.error_code === 429 || delRes.unknownRemoteState || delRes.error_code >= 500 || delRes.error_code === 0) {
+          // s31 §2-4：429、5xx、網路錯誤留給下一輪重試；每列最多嘗試 3 次，達 3 次標記 delete_failed
+          if (curDelAttempts >= TG_DELETE_MAX_ATTEMPTS) {
+            updateRowDeleteCells(dIdx, "delete_failed", "", curDelAttempts, afterDelStamp);
+            deleteFailedCount++;
+          } else if (delRes.error_code === 429) {
+            var delWaitSec = delRes.retry_after || 5;
+            updateRowDeleteCells(dIdx, dSt, String(nowMs + delWaitSec * 1000), curDelAttempts, dStampRaw || afterDelStamp);
+            deferred429Count++;
+            break;
+          } else {
+            updateRowDeleteCells(dIdx, dSt, "0", curDelAttempts, dStampRaw || afterDelStamp);
+          }
+        } else {
+          // 其他 400 / 4xx 錯誤：標記 delete_failed，不重試
+          updateRowDeleteCells(dIdx, "delete_failed", "", curDelAttempts, afterDelStamp);
+          deleteFailedCount++;
+        }
+      } catch (eWriteDelSt) {
+        Logger.log("⚠️ processTelegramQueue_ 刪除後狀態寫回失敗，留待下一輪重試: " + redactTelegramSecrets_(String((eWriteDelSt && eWriteDelSt.message) || eWriteDelSt)));
+        if (delRes.error_code === 429) {
+          deferred429Count++;
+          break;
+        }
+      }
+    }
+
+    // 5. D-T10 & s31 §2-7：持鎖時找出狀態為 unknown 且「已通知」（第 12 欄）空白的列，並檢查是否仍有 pending / sending 列或待刪除舊列
     for (var k = 0; k < vals.length; k++) {
       var stAfter = unq(vals[k][6]).trim();
       var notifiedAfter = unq(vals[k][11]).trim();
@@ -20241,6 +20660,9 @@ function processTelegramQueue_(opts) {
           rowSeq: unq(vals[k][3]).trim() || "1"
         });
       }
+    }
+    if (!stillPendingRows && collectDeletableOldTelegramRowIndices_(vals, todayKey, unq, fmtRowDate).length > 0) {
+      stillPendingRows = true;
     }
 
     var keepFlagActive = stillPendingRows || unnotifiedUnknownRows.length > 0;
@@ -20366,6 +20788,9 @@ function processTelegramQueue_(opts) {
               break;
             }
           }
+          if (!anyRemainingAfter && collectDeletableOldTelegramRowIndices_(valsAfter, todayKey, unq, fmtRowDate).length > 0) {
+            anyRemainingAfter = true;
+          }
           stillPendingRows = anyRemainingAfter;
           try {
             props.setProperty(TG_QUEUE_PENDING_PROP, anyRemainingAfter ? "1" : "0");
@@ -20407,6 +20832,9 @@ function processTelegramQueue_(opts) {
       failed: failedCount,
       deferred429: deferred429Count,
       rateLimited: deferred429Count,
+      deleted: deletedCount,
+      deleteSkipped: deleteSkippedCount,
+      deleteFailed: deleteFailedCount,
       stoppedByBudget: stoppedByBudget,
       selfHealedFlag: selfHealedFlag,
       isPeriodicScan: isPeriodicScan,
@@ -20430,6 +20858,9 @@ function processTelegramQueue_(opts) {
     failed: failedCount,
     deferred429: deferred429Count,
     rateLimited: deferred429Count,
+    deleted: deletedCount,
+    deleteSkipped: deleteSkippedCount,
+    deleteFailed: deleteFailedCount,
     stoppedByBudget: stoppedByBudget,
     selfHealedFlag: selfHealedFlag,
     isPeriodicScan: isPeriodicScan,
@@ -22331,10 +22762,138 @@ function buildTelegramFinMindHtml_(rawRowsOrItems) {
 }
 
 /**
- * 階段 T (D-T5) 純函式：產生「AI 消息摘要」區塊陣列（每檔個股或每個題材一個區塊）
+ * s31c §2 純函式：在不切斷 UTF-16 surrogate pair 的前提下截取原始字串前 maxChars 個字元（跳脫前進行）
  */
-function buildTelegramAiSummaryBlocks_(rawRowsOrItems) {
+function sliceSurrogateSafe_(rawStr, maxChars) {
+  var s = String(rawStr === undefined || rawStr === null ? "" : rawStr);
+  if (typeof maxChars !== "number" || maxChars <= 0) return "";
+  if (s.length <= maxChars) return s;
+  var cut = maxChars;
+  var prevCode = s.charCodeAt(cut - 1);
+  if (prevCode >= 0xD800 && prevCode <= 0xDBFF) {
+    cut--;
+  }
+  return cut > 0 ? s.slice(0, cut) : "";
+}
+
+/**
+ * s31b §1 & s31c §2 純函式：格式化單則 AI 摘要項目 HTML（在跳脫之後計算長度）
+ * - 先依序縮短可縮短的欄位：摘要 -> 來源名稱（上限 30 字）-> value（上限 30 字）-> 標題（上限 60 字）；縮短在跳脫前進行，不切斷 HTML 實體或代理對
+ * - 縮短後仍超過上限（例如連結本身極長或連結無效無法產生 href）：回傳空字串 ""，由呼叫端丟棄並計入 oversizedDropped
+ */
+function formatSingleTelegramAiItemHtml_(parts, maxItemLen) {
+  var p = parts || {};
+  var limit = (typeof maxItemLen === "number" && maxItemLen > 0) ? maxItemLen : TG_MAX_BLOCK_LEN;
+  var rawUrl = String(p.url === undefined || p.url === null ? "" : p.url).replace(/^'/, "").trim();
+  var normUrl = rawUrl ? normalizeTelegramAiUrlKey_(rawUrl) : "";
+  if (rawUrl && !normUrl) {
+    // 附有連結但連結超長或無法正規化產生 <a href="...">：不得無連結送出，直接丟棄
+    return "";
+  }
+
+  var curTitle = String(p.title === undefined || p.title === null ? "" : p.title);
+  var curValue = String(p.value === undefined || p.value === null ? "" : p.value);
+  var curSrc = String(p.src === undefined || p.src === null ? "" : p.src);
+  var curSummary = String(p.summary === undefined || p.summary === null ? "" : p.summary);
+  var verifyTag = p.verify ? " ⚠️<b>【需查證】</b>" : "";
+  var lvlTag = p.level ? ("[" + tgEscapeHtml_(p.level) + "]") : "";
+
+  var assembleItem = function(titleStr, valStr, srcStr, sumEscStr) {
+    var srcLink = normUrl
+      ? ('<a href="' + tgEscapeHtml_(normUrl) + '">' + tgEscapeHtml_(srcStr || "來源連結") + '</a>')
+      : tgEscapeHtml_(srcStr || "無連結");
+    var valBadge = valStr ? ("（" + tgEscapeHtml_(valStr) + "）") : "";
+    var prefixHtml = "・<b>" + tgEscapeHtml_(titleStr) + "</b>" + valBadge + verifyTag + "\n  └ ";
+    var suffixHtml = "（" + lvlTag + " " + srcLink + "）";
+    return {
+      prefixHtml: prefixHtml,
+      suffixHtml: suffixHtml,
+      html: prefixHtml + sumEscStr + suffixHtml
+    };
+  };
+
+  var tryFitByShorteningSummary = function(titleStr, valStr, srcStr, sumRawStr) {
+    var fullSumEsc = tgEscapeHtml_(sumRawStr);
+    var fullBuilt = assembleItem(titleStr, valStr, srcStr, fullSumEsc);
+    if (fullBuilt.html.length <= limit) {
+      return fullBuilt.html;
+    }
+    var availForSummary = limit - fullBuilt.prefixHtml.length - fullBuilt.suffixHtml.length - 3;
+    if (availForSummary <= 0) {
+      var minBuilt = assembleItem(titleStr, valStr, srcStr, "...");
+      return minBuilt.html.length <= limit ? minBuilt.html : "";
+    }
+    var targetLen = Math.min(sumRawStr.length, availForSummary);
+    while (targetLen > 0) {
+      var sub = sliceSurrogateSafe_(sumRawStr, targetLen);
+      if (!sub) break;
+      var subEsc = tgEscapeHtml_(sub) + "...";
+      var candBuilt = assembleItem(titleStr, valStr, srcStr, subEsc);
+      if (candBuilt.html.length <= limit) {
+        return candBuilt.html;
+      }
+      var excess = candBuilt.html.length - limit;
+      targetLen = sub.length - Math.max(1, Math.ceil(excess / 2));
+    }
+    var fallbackBuilt = assembleItem(titleStr, valStr, srcStr, "...");
+    return fallbackBuilt.html.length <= limit ? fallbackBuilt.html : "";
+  };
+
+  // 步驟 1：只縮短摘要（僅當來源名稱、value、標題未超長且固定外殼留有空間時直接採用；若固定外殼過長則繼續依序縮短來源名稱/value/標題）
+  var shell0 = assembleItem(curTitle, curValue, curSrc, "");
+  if (shell0.html.length + tgEscapeHtml_(curSummary).length <= limit) {
+    return assembleItem(curTitle, curValue, curSrc, tgEscapeHtml_(curSummary)).html;
+  }
+  var canKeepUnshortenedMeta = (
+    curSrc.length <= 30 &&
+    curValue.length <= 30 &&
+    curTitle.length <= 60 &&
+    (limit - shell0.html.length) >= 4
+  );
+  if (canKeepUnshortenedMeta) {
+    var fitStep1 = tryFitByShorteningSummary(curTitle, curValue, curSrc, curSummary);
+    if (fitStep1) return fitStep1;
+  }
+
+  // 步驟 2：縮短來源名稱（上限 30 字，跳脫前進行）
+  if (curSrc.length > 30) {
+    curSrc = sliceSurrogateSafe_(curSrc, 30) + "...";
+  }
+  var shell2 = assembleItem(curTitle, curValue, curSrc, "");
+  if (curValue.length <= 30 && curTitle.length <= 60 && (limit - shell2.html.length) >= 4) {
+    var fitStep2 = tryFitByShorteningSummary(curTitle, curValue, curSrc, curSummary);
+    if (fitStep2) return fitStep2;
+  }
+
+  // 步驟 3：縮短 value（上限 30 字，跳脫前進行）
+  if (curValue.length > 30) {
+    curValue = sliceSurrogateSafe_(curValue, 30) + "...";
+  }
+  var shell3 = assembleItem(curTitle, curValue, curSrc, "");
+  if (curTitle.length <= 60 && (limit - shell3.html.length) >= 4) {
+    var fitStep3 = tryFitByShorteningSummary(curTitle, curValue, curSrc, curSummary);
+    if (fitStep3) return fitStep3;
+  }
+
+  // 步驟 4：縮短標題（上限 60 字，跳脫前進行；注意無連結項目以標題為鍵，只有在有連結時才允許縮短標題，否則若無連結項目連 60 字標題都放不下則直接丟棄以免鍵不一致）
+  if (normUrl && curTitle.length > 60) {
+    curTitle = sliceSurrogateSafe_(curTitle, 60) + "...";
+  }
+  var fitStep4 = tryFitByShorteningSummary(curTitle, curValue, curSrc, curSummary);
+  if (fitStep4 && fitStep4.length <= limit) {
+    return fitStep4;
+  }
+  return "";
+}
+
+/**
+ * s31b §1 & s31c §1~§2 純函式：產生「AI 消息摘要」區塊陣列並統計因超長或無法抽回鍵而丟棄的項目數（oversizedDropped）
+ * - 以單則新聞為不可分割的單位組 block，確保每個 block 長度皆 <= blockLimit
+ * - 輸出前做最後檢查：任何單則或組裝後的 block 超過切分上限，或抽不回該 block 內所有項目的鍵時，丟棄該項目，絕不交給 splitTelegramBlocksToChunks_
+ */
+function buildTelegramAiSummaryBlocksWithStats_(rawRowsOrItems, maxBlockLenOpt) {
   var list = Array.isArray(rawRowsOrItems) ? rawRowsOrItems : [];
+  var blockLimit = (typeof maxBlockLenOpt === "number" && maxBlockLenOpt > 0) ? maxBlockLenOpt : TG_MAX_BLOCK_LEN;
   var unq = function(v) {
     var s = String(v === undefined || v === null ? "" : v).trim();
     return s.charAt(0) === "'" ? s.substring(1) : s;
@@ -22344,6 +22903,7 @@ function buildTelegramAiSummaryBlocks_(rawRowsOrItems) {
   var stockOrder = [];
   var themeGroups = {};
   var themeOrder = [];
+  var oversizedDropped = 0;
 
   list.forEach(function(r) {
     var cat = "", code = "", name = "", title = "", summary = "", value = "", url = "", src = "", level = "", verify = false;
@@ -22372,46 +22932,149 @@ function buildTelegramAiSummaryBlocks_(rawRowsOrItems) {
     }
     if (!title) return;
 
-    var verifyTag = verify ? " ⚠️<b>【需查證】</b>" : "";
-    var lvlTag = level ? ("[" + tgEscapeHtml_(level) + "]") : "";
-    var srcLink = url ? tgSafeHttpsLink_(url, src || "來源連結") : tgEscapeHtml_(src || "無連結");
-    var valBadge = value ? ("（" + tgEscapeHtml_(value) + "）") : "";
-    var itemLine =
-      "・<b>" + tgEscapeHtml_(title) + "</b>" + valBadge + verifyTag +
-      "\n  └ " + tgEscapeHtml_(summary) +
-      "（" + lvlTag + " " + srcLink + "）";
+    var rawUrlTrimmed = String(url || "").replace(/^'/, "").trim();
+    var normUrl = rawUrlTrimmed ? normalizeTelegramAiUrlKey_(rawUrlTrimmed) : "";
+    if (rawUrlTrimmed && !normUrl) {
+      oversizedDropped++;
+      return;
+    }
+
+    var itemParts = {
+      cat: cat,
+      code: code,
+      name: name,
+      title: title,
+      summary: summary,
+      value: value,
+      url: normUrl,
+      src: src,
+      level: level,
+      verify: verify
+    };
+    var grpKey = buildTelegramAiGroupKey_(itemParts);
+    var expectedKey = normUrl
+      ? ("url:" + normUrl)
+      : ("title:" + normalizeTelegramAiTitleKey_(title));
+    itemParts.expectedKey = expectedKey;
 
     if (cat === "題材") {
-      var thKey = name || "其他題材";
-      if (!themeGroups[thKey]) {
-        themeGroups[thKey] = [];
-        themeOrder.push(thKey);
+      if (!themeGroups[grpKey]) {
+        themeGroups[grpKey] = { sampleItem: itemParts, items: [] };
+        themeOrder.push(grpKey);
       }
-      themeGroups[thKey].push(itemLine);
+      themeGroups[grpKey].items.push(itemParts);
     } else {
-      var stKey = (code ? (code + (name ? " " + name : "")) : (name || "其他個股"));
-      if (!stockGroups[stKey]) {
-        stockGroups[stKey] = [];
-        stockOrder.push(stKey);
+      if (!stockGroups[grpKey]) {
+        stockGroups[grpKey] = { sampleItem: itemParts, items: [] };
+        stockOrder.push(grpKey);
       }
-      stockGroups[stKey].push(itemLine);
+      stockGroups[grpKey].items.push(itemParts);
     }
   });
 
   var blocks = [];
-  if (stockOrder.length > 0) {
-    blocks.push("📰 <b>個股消息摘要</b>");
-    stockOrder.forEach(function(k) {
-      blocks.push("📌 <b>" + tgEscapeHtml_(k) + "</b>\n" + stockGroups[k].join("\n"));
+  var keptItemsCount = 0;
+
+  var pushGroupAsAtomicItemBlocks = function(groupObj) {
+    if (!groupObj || !groupObj.items || !groupObj.items.length) return;
+    var firstHeader = buildTelegramAiGroupHeaderHtml_(groupObj.sampleItem, false);
+    var contHeader = buildTelegramAiGroupHeaderHtml_(groupObj.sampleItem, true);
+    var maxHeaderLen = Math.max(firstHeader.length, contHeader.length);
+    var maxSingleItemLen = blockLimit - maxHeaderLen - 1;
+    if (maxSingleItemLen <= 20) {
+      oversizedDropped += groupObj.items.length;
+      return;
+    }
+
+    var verifiedEntries = [];
+    groupObj.items.forEach(function(parts) {
+      var lineHtml = formatSingleTelegramAiItemHtml_(parts, maxSingleItemLen);
+      if (!lineHtml) {
+        oversizedDropped++;
+        return;
+      }
+      var singleBlockTest = contHeader + "\n" + lineHtml;
+      if (singleBlockTest.length > blockLimit) {
+        oversizedDropped++;
+        return;
+      }
+      var extractedSingle = extractTelegramAiSentKeysFromHtml_(singleBlockTest, {});
+      if (!parts.expectedKey || !extractedSingle[parts.expectedKey]) {
+        oversizedDropped++;
+        return;
+      }
+      verifiedEntries.push({
+        lineHtml: lineHtml,
+        expectedKey: parts.expectedKey
+      });
     });
+
+    if (!verifiedEntries.length) return;
+
+    var finalizeAndPushBlock = function(blkHtml, entriesInBlock) {
+      if (!blkHtml || blkHtml.length > blockLimit) {
+        oversizedDropped += entriesInBlock.length;
+        return;
+      }
+      var extractedBlk = extractTelegramAiSentKeysFromHtml_(blkHtml, {});
+      var allKeysPresent = entriesInBlock.every(function(e) {
+        return Boolean(extractedBlk[e.expectedKey]);
+      });
+      if (!allKeysPresent) {
+        oversizedDropped += entriesInBlock.length;
+        return;
+      }
+      blocks.push(blkHtml);
+      keptItemsCount += entriesInBlock.length;
+    };
+
+    var curBlock = firstHeader + "\n" + verifiedEntries[0].lineHtml;
+    var curEntries = [verifiedEntries[0]];
+    for (var idx = 1; idx < verifiedEntries.length; idx++) {
+      var entry = verifiedEntries[idx];
+      var candidate = curBlock + "\n" + entry.lineHtml;
+      if (candidate.length <= blockLimit) {
+        curBlock = candidate;
+        curEntries.push(entry);
+      } else {
+        finalizeAndPushBlock(curBlock, curEntries);
+        curBlock = contHeader + "\n" + entry.lineHtml;
+        curEntries = [entry];
+      }
+    }
+    if (curEntries.length > 0) {
+      finalizeAndPushBlock(curBlock, curEntries);
+    }
+  };
+
+  if (stockOrder.length > 0) {
+    var beforeStockBlockIdx = blocks.length;
+    stockOrder.forEach(function(gk) {
+      pushGroupAsAtomicItemBlocks(stockGroups[gk]);
+    });
+    if (blocks.length > beforeStockBlockIdx) {
+      blocks.splice(beforeStockBlockIdx, 0, "📰 <b>個股消息摘要</b>");
+    }
   }
   if (themeOrder.length > 0) {
-    blocks.push("🔥 <b>題材消息摘要</b>");
-    themeOrder.forEach(function(k) {
-      blocks.push("🏷 <b>題材：" + tgEscapeHtml_(k) + "</b>\n" + themeGroups[k].join("\n"));
+    var beforeThemeBlockIdx = blocks.length;
+    themeOrder.forEach(function(gk) {
+      pushGroupAsAtomicItemBlocks(themeGroups[gk]);
     });
+    if (blocks.length > beforeThemeBlockIdx) {
+      blocks.splice(beforeThemeBlockIdx, 0, "🔥 <b>題材消息摘要</b>");
+    }
   }
-  return blocks;
+
+  return {
+    blocks: blocks,
+    keptItemsCount: keptItemsCount,
+    oversizedDropped: oversizedDropped
+  };
+}
+
+function buildTelegramAiSummaryBlocks_(rawRowsOrItems, maxBlockLenOpt) {
+  return buildTelegramAiSummaryBlocksWithStats_(rawRowsOrItems, maxBlockLenOpt).blocks;
 }
 
 function buildTelegramAiSummaryHtml_(rawRowsOrItems) {
@@ -22460,7 +23123,169 @@ function buildTelegramNoticeHtml_(rawRowsOrItems) {
 }
 
 /**
- * 階段 T (D-T1)：情報寫入成功後的共用入列掛鉤（在 writeIntelPart_ 釋放鎖之後呼叫，只放進 TG佇列，不直接呼叫 Telegram）
+ * s31 §1-2：從「消息原始」建立 { 正規化連結: 日期(yyyy/MM/dd) } 對照表（在鎖外先讀好傳入，供 AI 摘要過期判定使用）
+ */
+function buildRawNewsDateMapByUrl_(ssOpt) {
+  var map = {};
+  try {
+    var ss = ssOpt || SpreadsheetApp.getActiveSpreadsheet();
+    var sh = ss ? ss.getSheetByName(RAW_NEWS_SHEET_NAME) : null;
+    if (!sh || sh.getLastRow() < 2) return map;
+    var vals = sh.getRange(2, 1, sh.getLastRow() - 1, Math.min(RAW_NEWS_HEADERS.length, Math.max(5, sh.getLastColumn()))).getValues();
+    var unq = function(v) {
+      var s = String(v === undefined || v === null ? "" : v).trim();
+      return s.charAt(0) === "'" ? s.substring(1) : s;
+    };
+    for (var i = 0; i < vals.length; i++) {
+      var r = vals[i];
+      var dRaw = r[0] instanceof Date
+        ? Utilities.formatDate(r[0], "Asia/Taipei", "yyyy/MM/dd")
+        : equityDateKey_(unq(r[0]));
+      var normUrl = normalizeTelegramAiUrlKey_(unq(r[4]));
+      if (!normUrl || !dRaw || !/^\d{4}\/\d{2}\/\d{2}$/.test(dRaw)) continue;
+      if (!map[normUrl]) {
+        map[normUrl] = dRaw;
+      }
+    }
+  } catch (eRawMap) {}
+  return map;
+}
+
+/**
+ * s31 §1-1 ~ §1-5 純函式：依已發送鍵集合（sentKeySet）與消息原始日期對照過濾 AI 摘要項目，產生過濾後的 blocks 與不含略過計數行之 hashSource
+ */
+function buildFilteredTelegramAiSummaryPayload_(rawRowsOrItems, headerTitle, opts) {
+  var list = Array.isArray(rawRowsOrItems) ? rawRowsOrItems : [];
+  var options = (opts && typeof opts === "object") ? opts : {};
+  var applyFilter = Boolean(options.applyFilter);
+  var sentKeySet = (options.sentKeySet && typeof options.sentKeySet === "object") ? options.sentKeySet : {};
+  var rawUrlDateMap = (options.rawNewsUrlDateMap && typeof options.rawNewsUrlDateMap === "object") ? options.rawNewsUrlDateMap : {};
+  var minAllowedNewsDate = String(options.minAllowedNewsDate || "").trim();
+  var unq = function(v) {
+    var s = String(v === undefined || v === null ? "" : v).trim();
+    return s.charAt(0) === "'" ? s.substring(1) : s;
+  };
+
+  var validItems = [];
+  list.forEach(function(r) {
+    var title = Array.isArray(r) ? unq(r[5]) : unq(r && r.title);
+    if (!title) return;
+    validItems.push(r);
+  });
+
+  if (!validItems.length) {
+    return {
+      skipEnqueue: true,
+      reason: "no_ai_summary_items",
+      blocks: [],
+      hashSource: "",
+      omittedCount: 0
+    };
+  }
+
+  var keptItems = [];
+  var omittedCount = 0;
+  var preOversizedDropped = 0;
+  var seenInBatch = {};
+
+  if (!applyFilter) {
+    validItems.forEach(function(r) {
+      var rawUrl = Array.isArray(r) ? unq(r[8]) : unq(r && r.url);
+      var normUrl = rawUrl ? normalizeTelegramAiUrlKey_(rawUrl) : "";
+      if (rawUrl && !normUrl) {
+        preOversizedDropped++;
+        return;
+      }
+      var title = Array.isArray(r) ? unq(r[5]) : unq(r && r.title);
+      var groupKey = buildTelegramAiGroupKey_(r);
+      var baseKey = normUrl
+        ? ("url:" + normUrl)
+        : ("title:" + normalizeTelegramAiTitleKey_(title));
+      var scopedKey = baseKey ? (baseKey + "||" + groupKey) : "";
+      if (scopedKey && seenInBatch[scopedKey]) {
+        return;
+      }
+      if (scopedKey) seenInBatch[scopedKey] = true;
+      keptItems.push(r);
+    });
+  } else {
+    validItems.forEach(function(r) {
+      var title = Array.isArray(r) ? unq(r[5]) : unq(r && r.title);
+      var rawUrl = Array.isArray(r) ? unq(r[8]) : unq(r && r.url);
+      var normUrl = rawUrl ? normalizeTelegramAiUrlKey_(rawUrl) : "";
+      if (rawUrl && !normUrl) {
+        // s31c §2：連結本身極長或無效無法產生 href，不寫入 Telegram、不算已送、不計入「另有 N 則」
+        preOversizedDropped++;
+        return;
+      }
+      var groupKey = buildTelegramAiGroupKey_(r);
+      var baseKey = normUrl
+        ? ("url:" + normUrl)
+        : ("title:" + normalizeTelegramAiTitleKey_(title));
+      var scopedKey = baseKey ? (baseKey + "||" + groupKey) : "";
+
+      // s31c §3 & s31d §1 步驟 1：先以「連結 + 對象」（無連結為「標題 + 對象」）去掉同批重複，靜默去掉，不計數
+      if (scopedKey && seenInBatch[scopedKey]) {
+        return;
+      }
+      if (scopedKey) seenInBatch[scopedKey] = true;
+
+      // s31d §1 步驟 2：對唯一的項目以「只看連結」（無連結時為標題，不帶對象）判斷已送與過期，略過的才計入 N
+      if (baseKey && sentKeySet[baseKey]) {
+        omittedCount++;
+        return;
+      }
+
+      if (minAllowedNewsDate && normUrl && Object.prototype.hasOwnProperty.call(rawUrlDateMap, normUrl)) {
+        var newsDate = String(rawUrlDateMap[normUrl] || "").trim();
+        if (newsDate && newsDate < minAllowedNewsDate) {
+          omittedCount++;
+          return;
+        }
+      }
+
+      keptItems.push(r);
+    });
+  }
+
+  var builtStats = keptItems.length > 0
+    ? buildTelegramAiSummaryBlocksWithStats_(keptItems, options.maxBlockLen)
+    : { blocks: [], keptItemsCount: 0, oversizedDropped: 0 };
+  var totalOversizedDropped = preOversizedDropped + (Number(builtStats.oversizedDropped) || 0);
+  if (totalOversizedDropped > 0) {
+    Logger.log("⚠️ Telegram AI 摘要略過超長或無法保留去重鍵之項目: count=" + totalOversizedDropped);
+  }
+
+  var stableBlocks = builtStats.blocks;
+  if (!stableBlocks.length) {
+    return {
+      skipEnqueue: true,
+      reason: "no_new_items_after_dedupe",
+      blocks: [],
+      hashSource: "",
+      omittedCount: omittedCount,
+      oversizedDropped: totalOversizedDropped
+    };
+  }
+
+  var baseTitle = String(headerTitle || "系統摘要").trim();
+  var hashSource = baseTitle + "\n" + stableBlocks.join("\n\n");
+  var finalBlocks = omittedCount > 0
+    ? stableBlocks.concat(["（另有 " + omittedCount + " 則先前已發送或過期，完整內容見情報頁）"])
+    : stableBlocks;
+
+  return {
+    skipEnqueue: false,
+    reason: "",
+    blocks: finalBlocks,
+    hashSource: hashSource,
+    omittedCount: omittedCount,
+    oversizedDropped: totalOversizedDropped
+  };
+}
+
+/**
+ * 階段 T (D-T1) & s31 §1 & s31c §2：情報寫入成功後的共用入列掛鉤（在 writeIntelPart_ 釋放鎖之後呼叫，只放進 TG佇列，不直接呼叫 Telegram）
  */
 function dispatchTelegramIntelHook_(part, date, session, actualNewRows) {
   var rows = Array.isArray(actualNewRows) ? actualNewRows : [];
@@ -22501,14 +23326,34 @@ function dispatchTelegramIntelHook_(part, date, session, actualNewRows) {
   }
 
   if (part === "消息摘要" || part === "題材消息") {
-    var aiBlocks = buildTelegramAiSummaryBlocks_(rows);
-    if (!aiBlocks.length) return { ok: false, skipped: true, reason: "no_ai_summary_items" };
+    var hasAnyTitledRow = rows.some(function(r) {
+      var t = Array.isArray(r) ? unq(r[5]) : unq(r && r.title);
+      return Boolean(t);
+    });
+    if (!hasAnyTitledRow) return { ok: false, skipped: true, reason: "no_ai_summary_items" };
     var partLabel = part === "題材消息" ? "AI 題材消息摘要" : "AI 個股消息摘要";
+    var aiHeaderTitle = "🤖 " + partLabel + "（" + date + " " + session + "）";
+    var normWriteDate = normalizeTelegramDateSlash_(date);
+    var writeDt = alertKeyToDate_(normWriteDate);
+    var isWriteTradingDay = Boolean(writeDt && isTradingDay_(writeDt));
+    var rawNewsUrlDateMap = isWriteTradingDay ? buildRawNewsDateMapByUrl_() : {};
+    var minAllowedNewsDate = isWriteTradingDay ? getExpectedPrevTradingDay_(normWriteDate) : "";
+
     return enqueueTelegramEvent_(
       "ai_" + part + "_" + session,
-      "🤖 " + partLabel + "（" + date + " " + session + "）",
-      aiBlocks,
-      date
+      aiHeaderTitle,
+      [],
+      date,
+      {
+        buildBlocksWithSentKeys: function(sentKeySet) {
+          return buildFilteredTelegramAiSummaryPayload_(rows, aiHeaderTitle, {
+            applyFilter: isWriteTradingDay,
+            sentKeySet: sentKeySet,
+            rawNewsUrlDateMap: rawNewsUrlDateMap,
+            minAllowedNewsDate: minAllowedNewsDate
+          });
+        }
+      }
     );
   }
 
