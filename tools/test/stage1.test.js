@@ -900,7 +900,7 @@ test("s19 網頁版本號、觀察清單同步可見化、持股依最近買進�
   {
     const html = ctx.buildMobileAppHtml(null, true);
     assert.ok(
-      html.includes('title="全部更新：持股、觀察清單、大盤、財報動態、績效"'),
+      html.includes('title="全部更新：持股、觀察清單、大盤、情報、績效、關鍵價"'),
       "全部更新按鈕 title 必須包含『觀察清單』"
     );
     assert.ok(html.includes('id="app-version-label"'), "標題列應包含版本號標籤");

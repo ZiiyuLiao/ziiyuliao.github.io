@@ -1104,16 +1104,16 @@ test("2-7 明日關鍵價：tickSize_ / roundToTick_ 升降單位邊界、六大
 test("階段 U (U1~U5)：紅立綠破與警示燈號、U2/U3 摺疊細項與 localStorage 容錯、U4 排除當沖與版位、U5 頁籤順序與狀態恢復", () => {
   const html = fs.readFileSync(path.resolve(__dirname, "..", "..", "realstock.html"), "utf8");
 
-  // U5：檢查 HTML 頁籤按鈕順序為 我的持股、觀察清單、情報、績效、財報動態
+  // U5 & s34：檢查 HTML 頁籤按鈕順序為 持股、觀察、情報、績效、關鍵價
   const idxHold = html.indexOf('id="btn-tab-holdings"');
   const idxWatch = html.indexOf('id="btn-tab-watch"');
   const idxIntel = html.indexOf('id="btn-tab-intel"');
   const idxPerf = html.indexOf('id="btn-tab-perf"');
-  const idxNews = html.indexOf('id="btn-tab-news"');
+  const idxKey = html.indexOf('id="btn-tab-key"');
   assert.ok(idxHold > 0 && idxHold < idxWatch, "我的持股應在觀察清單之前");
   assert.ok(idxWatch < idxIntel, "觀察清單應在情報之前");
   assert.ok(idxIntel < idxPerf, "情報應在績效之前");
-  assert.ok(idxPerf < idxNews, "績效應在財報動態之前");
+  assert.ok(idxPerf < idxKey, "績效應在關鍵價之前");
 
   // U4 版位：#perf-trade-review 必須位於 #perf-table 之後
   const posTable = html.indexOf('id="perf-table"');
@@ -2289,14 +2289,14 @@ test("s13b 2-7 修正：既有工作表尾端補欄位標題、JSON 不截斷往
   assert.equal(sigDay2.breakCount, 0, "第 2 日尚未滿 3 日，今日破數仍為 0");
   assert.ok(sigDay2.reasonText.includes("第 2 日，未滿 3 日"), `應顯示第 2 日未滿 3 日警示：${sigDay2.reasonText}`);
 
-  // (5e) U5 舊索引 0 到 4 全部轉換正確 ("0"->"holdings", "1"->"watch", "2"->"news", "3"->"perf", "4"->"intel")
+  // (5e) U5 & s34 舊索引 0 到 4 全部轉換正確 ("0"->"holdings", "1"->"watch", "2"->"key", "3"->"perf", "4"->"intel")
   const html = fs.readFileSync(path.resolve(__dirname, "..", "..", "realstock.html"), "utf8");
   const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(scriptMatch);
   const expectedLegacyMap = {
     "0": "holdings",
     "1": "watch",
-    "2": "news",
+    "2": "key",
     "3": "perf",
     "4": "intel",
   };
@@ -4772,10 +4772,10 @@ test("s27：持股卡字體放大 1px（僅限 #stock-list）、體檢與明日�
   assert.ok(fullHtml.includes(".d-pnl-amount { font-size: 16px;"));
   assert.ok(fullHtml.includes(".d-pnl-badge {\n      font-size: 13px;"));
   assert.ok(fullHtml.includes("#stock-list .d-stock-code { font-size: 12px; }"));
-  assert.ok(fullHtml.includes("#stock-list .rk-chip { font-size: 11px; }"));
-  assert.ok(fullHtml.includes("#stock-list .d-intel-badge { font-size: 11px; }"));
+  assert.ok(fullHtml.includes("#stock-list .rk-chip { font-size: 12px; }"));
+  assert.ok(fullHtml.includes("#stock-list .d-intel-badge { font-size: 12px; }"));
   assert.ok(fullHtml.includes("#stock-list .d-row-sub, #stock-list .d-sub-rt { font-size: 12px; }"));
-  assert.ok(fullHtml.includes("#stock-list .d-dot { font-size: 10px; }"));
+  assert.ok(fullHtml.includes("#stock-list .d-dot { font-size: 12px; }"));
   assert.ok(fullHtml.includes("#stock-list .d-row-today { font-size: 12px; }"));
   assert.ok(fullHtml.includes("#stock-list .d-diag-row, #stock-list .d-diag-row .diag-detail-btn { font-size: 12px; }"));
   assert.ok(fullHtml.includes("#stock-list .d-intel-list, #stock-list .d-intel-item { font-size: 12px; }"));

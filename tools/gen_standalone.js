@@ -212,10 +212,31 @@ function generateStandalone(opts = {}) {
     process.cwd(),
     opts.versionJsonPath || path.join(path.dirname(outPath), "version.json")
   );
+  const manifestPath = path.resolve(
+    process.cwd(),
+    opts.manifestPath || path.join(repoRoot, "realstock.webmanifest")
+  );
   const checkOnly = Boolean(opts.checkOnly);
   const nowMs = opts.nowMs !== undefined ? Number(opts.nowMs) : Date.now();
   const todayDotDate = opts.todayDotDate || formatTaipeiDotDate(nowMs);
   const backupDir = opts.backupDir || os.tmpdir();
+
+  // s34 §6：驗證 realstock.webmanifest 存在且 JSON 可解析
+  const manifestLookupFs =
+    typeof fsImpl.existsSync === "function" && fsImpl.existsSync(manifestPath) ? fsImpl : fs;
+  if (typeof manifestLookupFs.existsSync === "function" && !manifestLookupFs.existsSync(manifestPath)) {
+    throw new Error(`找不到 Web App Manifest：${manifestPath}`);
+  }
+  const manifestRaw = manifestLookupFs.readFileSync(manifestPath, "utf8");
+  let manifestObj = null;
+  try {
+    manifestObj = JSON.parse(manifestRaw);
+  } catch (eMan) {
+    throw new Error(`realstock.webmanifest JSON 解析失敗：${eMan.message}`);
+  }
+  if (!manifestObj || typeof manifestObj !== "object" || Array.isArray(manifestObj)) {
+    throw new Error("realstock.webmanifest 必須為 JSON 物件");
+  }
 
   const code = fsImpl.readFileSync(srcPath, "utf8");
   const sandbox = createGeneratorSandbox();
