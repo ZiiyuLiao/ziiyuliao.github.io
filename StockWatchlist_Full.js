@@ -1,8 +1,8 @@
 // ==========================================
 // 全域設定區
 // ==========================================
-var APP_VERSION = "2026.12.07-4";
-var APP_FRONTEND_HASH = "6b914b03772e4d8b";
+var APP_VERSION = "2026.12.09-6";
+var APP_FRONTEND_HASH = "3b4f8067154f6fc9";
 
 var CONFIG = {
   LIST_SHEET_NAME: "list",          // 自選股清單分頁名稱
@@ -302,6 +302,173 @@ function updateStockWatchlist(isManual) {
  *   - rows: [[代號, 資料時間, 交易狀態], ...]，原始 getValues() 值
  *   - todayKey: 台北日期 "yyyy/MM/dd"
  *   - formatDateFnOpt: 選填，格式化 Date 物件之函式 (date, tz, fmt) -> string；未傳入時使用內建 UTC+8 台北時區換算
+/**
+ * s32 §2 & s33 §2a：解析 list 工作表 Q 欄（資料時間）單一儲存格之純函式
+ * - 支援 Date 物件與字串（"M/d H:mm"、"MM/dd HH:mm"、"MM/dd HH:mm:ss"、"yyyy/MM/dd HH:mm[:ss]"，可含前導單引號）
+ * - 無年份字串依 todayKey（"yyyy/MM/dd"）推算年份：若 MM/dd <= todayMM/todayDD 為當年，否則為去年（todayYear - 1）
+ * - 檢查各月合法日數（2 月最多 29、4/6/9/11 月最多 30、其餘最多 31）
+ * - 回傳：{ ymd, md, hm, hhmm, fullKey, shortKey, isToday, isBeforeToday }；無法解析時回傳 null
+ */
+function parseListDataTimeCell_(rawTime, todayKey, formatDateFnOpt) {
+  if (rawTime === null || rawTime === undefined) return null;
+  var mToday = String(todayKey === null || todayKey === undefined ? "" : todayKey)
+    .trim()
+    .match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
+  var todayYear = 0;
+  var normTodayYmd = "";
+  var normTodayMd = "";
+  if (mToday) {
+    todayYear = parseInt(mToday[1], 10);
+    var tm = ("0" + parseInt(mToday[2], 10)).slice(-2);
+    var td = ("0" + parseInt(mToday[3], 10)).slice(-2);
+    normTodayYmd = mToday[1] + "/" + tm + "/" + td;
+    normTodayMd = tm + "/" + td;
+  }
+
+  var isDateObj = (rawTime instanceof Date) ||
+    (rawTime && Object.prototype.toString.call(rawTime) === "[object Date]" && typeof rawTime.getTime === "function");
+
+  if (isDateObj) {
+    var ymdStr = "";
+    var hhmmNum = NaN;
+    var hmStr = "";
+    if (typeof formatDateFnOpt === "function") {
+      ymdStr = String(formatDateFnOpt(rawTime, "Asia/Taipei", "yyyy/MM/dd") || "").trim();
+      var hhmmRaw = String(formatDateFnOpt(rawTime, "Asia/Taipei", "HHmm") || "").trim();
+      hhmmNum = parseInt(hhmmRaw, 10);
+      if (isFinite(hhmmNum)) {
+        var hh0 = Math.floor(hhmmNum / 100);
+        var mm0 = hhmmNum % 100;
+        hmStr = ("0" + hh0).slice(-2) + ":" + ("0" + mm0).slice(-2);
+      }
+    } else {
+      var ms = rawTime.getTime();
+      if (!isFinite(ms)) return null;
+      // 台北時區固定為 UTC+8（無日光節約時間），以純 JS 計算避免依賴 Apps Script 全域
+      var tpe = new Date(ms + 8 * 3600000);
+      var y = tpe.getUTCFullYear();
+      var m = ("0" + (tpe.getUTCMonth() + 1)).slice(-2);
+      var d = ("0" + tpe.getUTCDate()).slice(-2);
+      var hh = tpe.getUTCHours();
+      var mm = tpe.getUTCMinutes();
+      ymdStr = y + "/" + m + "/" + d;
+      hhmmNum = hh * 100 + mm;
+      hmStr = ("0" + hh).slice(-2) + ":" + ("0" + mm).slice(-2);
+    }
+    if (!ymdStr || !/^\d{4}\/\d{2}\/\d{2}$/.test(ymdStr) || !isFinite(hhmmNum) || !hmStr) return null;
+    var mdStr = ymdStr.slice(5);
+    return {
+      ymd: ymdStr,
+      md: mdStr,
+      hm: hmStr,
+      hhmm: hhmmNum,
+      fullKey: ymdStr + " " + hmStr,
+      shortKey: mdStr + " " + hmStr,
+      isToday: !!(normTodayYmd && ymdStr === normTodayYmd),
+      isBeforeToday: !!(normTodayYmd && ymdStr < normTodayYmd)
+    };
+  }
+
+  if (typeof rawTime === "string") {
+    var timeStr = rawTime.replace(/^'+/, "").trim();
+    var mTime = timeStr.match(/^(?:(\d{4})[\/\-])?(\d{1,2})\/(\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+    if (!mTime) return null;
+    var explicitYear = mTime[1] !== undefined ? parseInt(mTime[1], 10) : null;
+    var mon = parseInt(mTime[2], 10);
+    var day = parseInt(mTime[3], 10);
+    var hr = parseInt(mTime[4], 10);
+    var min = parseInt(mTime[5], 10);
+    var sec = mTime[6] !== undefined ? parseInt(mTime[6], 10) : 0;
+    var maxDayInMonth;
+    if (explicitYear !== null) {
+      // s33b §3：帶年份字串依該年實際日曆驗證（含閏年判斷）
+      var isLeapYear = (explicitYear % 4 === 0 && explicitYear % 100 !== 0) || (explicitYear % 400 === 0);
+      maxDayInMonth = (mon === 2)
+        ? (isLeapYear ? 29 : 28)
+        : ((mon === 4 || mon === 6 || mon === 9 || mon === 11) ? 30 : 31);
+    } else {
+      // 無年份字串維持 s32b 規則，2/29 視為可能存在
+      maxDayInMonth = (mon === 2)
+        ? 29
+        : ((mon === 4 || mon === 6 || mon === 9 || mon === 11) ? 30 : 31);
+    }
+    if (mon < 1 || mon > 12 || day < 1 || day > maxDayInMonth || hr < 0 || hr > 23 || min < 0 || min > 59 || sec < 0 || sec > 59) {
+      return null;
+    }
+    var rowMd = ("0" + mon).slice(-2) + "/" + ("0" + day).slice(-2);
+    var hmStr2 = ("0" + hr).slice(-2) + ":" + ("0" + min).slice(-2);
+    var rowHhmm = hr * 100 + min;
+    var inferredYear = explicitYear;
+    if (inferredYear === null) {
+      if (!todayYear || !normTodayMd) return null;
+      inferredYear = (rowMd <= normTodayMd) ? todayYear : (todayYear - 1);
+    }
+    var rowYmd = String(inferredYear) + "/" + rowMd;
+    var isTodayFlag = false;
+    var isBeforeTodayFlag = false;
+    if (explicitYear === null) {
+      // s32b §2：無年份字串且資料時間不可能晚於今天，月日不等於今天時一律視為早於今天（若 rowMd > normTodayMd 推算為去年）
+      isTodayFlag = !!(normTodayMd && rowMd === normTodayMd);
+      isBeforeTodayFlag = !!(normTodayMd && rowMd !== normTodayMd);
+    } else {
+      isTodayFlag = !!(normTodayYmd && rowYmd === normTodayYmd);
+      isBeforeTodayFlag = !!(normTodayYmd && rowYmd < normTodayYmd);
+    }
+    return {
+      ymd: rowYmd,
+      md: rowMd,
+      hm: hmStr2,
+      hhmm: rowHhmm,
+      fullKey: rowYmd + " " + hmStr2,
+      shortKey: rowMd + " " + hmStr2,
+      isToday: isTodayFlag,
+      isBeforeToday: isBeforeTodayFlag
+    };
+  }
+
+  return null;
+}
+
+/**
+ * s33 §2a：單列累加 quoteAsOf 統計（供 getMobileWatchlistData 迴圈與 computeQuoteAsOf_ 共用）
+ */
+function accumulateQuoteAsOfRow_(acc, rawTime, todayKey, formatDateFnOpt) {
+  if (!acc) return;
+  acc.total = (acc.total || 0) + 1;
+  var parsed = parseListDataTimeCell_(rawTime, todayKey, formatDateFnOpt);
+  if (!parsed) return;
+  if (parsed.isToday) {
+    acc.todayCount = (acc.todayCount || 0) + 1;
+  }
+  if (!acc.latestKey || parsed.fullKey > acc.latestKey) {
+    acc.latestKey = parsed.fullKey;
+    acc.latest = parsed.shortKey;
+  }
+}
+
+/**
+ * s33 §2a：由 list 列陣列計算 quoteAsOf 純函式
+ * - rows 每列可為 [code, rawTime]（測試精簡列）或 lData 30 欄列（K=0, L=1, Q=6）
+ * - 回傳：{ latestKey: string, latest: string, todayCount: number, total: number }
+ */
+function computeQuoteAsOf_(rows, todayKey, formatDateFnOpt) {
+  var list = Array.isArray(rows) ? rows : [];
+  var acc = { latestKey: "", latest: "", todayCount: 0, total: 0 };
+  for (var i = 0; i < list.length; i++) {
+    var r = list[i];
+    if (!Array.isArray(r)) continue;
+    var rawCode = (r.length >= 7) ? (r[0] || r[1] || "") : r[0];
+    var code = normalizeCode_(rawCode);
+    if (!code) continue;
+    var rawTime = (r.length >= 7) ? r[6] : r[1];
+    accumulateQuoteAsOfRow_(acc, rawTime, todayKey, formatDateFnOpt);
+  }
+  return acc;
+}
+
+/**
+ * s32 §2：判斷 list 工作表是否所有股票都已拿到今日收盤價之純函式
+ * - 輸入：rows = [[code, rawTime, rawStatus], ...]、todayKey = "yyyy/MM/dd"、formatDateFnOpt（可選）
  * - 回傳：{ complete: boolean, total: number, done: number, pending: number }（只有計數，不回傳代號清單）
  */
 function isListCloseDataComplete_(rows, todayKey, formatDateFnOpt) {
@@ -310,35 +477,12 @@ function isListCloseDataComplete_(rows, todayKey, formatDateFnOpt) {
     .trim()
     .match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
   var normTodayYmd = "";
-  var normTodayMd = "";
   if (mToday) {
     var ty = mToday[1];
     var tm = ("0" + parseInt(mToday[2], 10)).slice(-2);
     var td = ("0" + parseInt(mToday[3], 10)).slice(-2);
     normTodayYmd = ty + "/" + tm + "/" + td;
-    normTodayMd = tm + "/" + td;
   }
-
-  var formatTaipeiDateObj = function(dt) {
-    if (typeof formatDateFnOpt === "function") {
-      var ymdStr = String(formatDateFnOpt(dt, "Asia/Taipei", "yyyy/MM/dd") || "").trim();
-      var hhmmStr = String(formatDateFnOpt(dt, "Asia/Taipei", "HHmm") || "").trim();
-      return { ymd: ymdStr, hhmm: parseInt(hhmmStr, 10) };
-    }
-    var ms = dt.getTime();
-    if (!isFinite(ms)) return { ymd: "", hhmm: NaN };
-    // 台北時區固定為 UTC+8（無日光節約時間），以純 JS 計算避免依賴 Apps Script 全域
-    var tpe = new Date(ms + 8 * 3600000);
-    var y = tpe.getUTCFullYear();
-    var m = ("0" + (tpe.getUTCMonth() + 1)).slice(-2);
-    var d = ("0" + tpe.getUTCDate()).slice(-2);
-    var hh = tpe.getUTCHours();
-    var mm = tpe.getUTCMinutes();
-    return {
-      ymd: y + "/" + m + "/" + d,
-      hhmm: hh * 100 + mm
-    };
-  };
 
   var total = 0;
   var done = 0;
@@ -370,43 +514,13 @@ function isListCloseDataComplete_(rows, todayKey, formatDateFnOpt) {
     }
 
     var isRowDone = false;
-    var isDateObj = (rawTime instanceof Date) ||
-      (rawTime && Object.prototype.toString.call(rawTime) === "[object Date]" && typeof rawTime.getTime === "function");
-
-    if (isDateObj) {
-      var dtInfo = formatTaipeiDateObj(rawTime);
-      if (dtInfo.ymd && /^\d{4}\/\d{2}\/\d{2}$/.test(dtInfo.ymd) && isFinite(dtInfo.hhmm)) {
-        if (dtInfo.ymd === normTodayYmd && dtInfo.hhmm >= 1330) {
-          isRowDone = true;
-        } else if (dtInfo.ymd < normTodayYmd) {
-          // 交易狀態 === "收盤" 且資料時間的日期早於今天（停牌或當日無成交）
-          isRowDone = true;
-        }
-      }
-    } else if (typeof rawTime === "string") {
-      var timeStr = rawTime.replace(/^'+/, "").trim();
-      var mTime = timeStr.match(/^(\d{1,2})\/(\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
-      if (mTime) {
-        var mon = parseInt(mTime[1], 10);
-        var day = parseInt(mTime[2], 10);
-        var hr = parseInt(mTime[3], 10);
-        var min = parseInt(mTime[4], 10);
-        var sec = mTime[5] !== undefined ? parseInt(mTime[5], 10) : 0;
-        var maxDayInMonth = (mon === 2)
-          ? 29
-          : ((mon === 4 || mon === 6 || mon === 9 || mon === 11) ? 30 : 31);
-        if (mon >= 1 && mon <= 12 && day >= 1 && day <= maxDayInMonth && hr >= 0 && hr <= 23 && min >= 0 && min <= 59 && sec >= 0 && sec <= 59) {
-          var rowMd = ("0" + mon).slice(-2) + "/" + ("0" + day).slice(-2);
-          var rowHhmm = hr * 100 + min;
-          if (rowMd === normTodayMd) {
-            if (rowHhmm >= 1330) {
-              isRowDone = true;
-            }
-          } else {
-            // s32b §2：字串沒有年份且資料時間不可能晚於今天，月日不等於今天時一律視為「早於今天」，狀態「收盤」就算完成
-            isRowDone = true;
-          }
-        }
+    var parsed = parseListDataTimeCell_(rawTime, normTodayYmd, formatDateFnOpt);
+    if (parsed) {
+      if (parsed.isToday && parsed.hhmm >= 1330) {
+        isRowDone = true;
+      } else if (parsed.isBeforeToday) {
+        // 交易狀態 === "收盤" 且資料時間的日期早於今天（停牌或當日無成交）
+        isRowDone = true;
       }
     }
 
@@ -5560,6 +5674,8 @@ function getMobileWatchlistData(forceRefresh, scope, pocketKey, sharedTargetsOpt
   // 2. 抓取即時行情快照 (修正 U 欄漲跌幅百分比)
   var listSheet = ss.getSheetByName(CONFIG.LIST_SHEET_NAME);
   var rtQuotes = {};
+  var todayKeyForPnl = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd");
+  var quoteAsOfAcc = { latestKey: "", latest: "", todayCount: 0, total: 0 };
   if (listSheet && listSheet.getLastRow() >= 2) {
     var lRows = listSheet.getLastRow() - 1;
     var lData = listSheet.getRange(2, 11, lRows, 30).getValues(); // K ~ AN 欄 (多讀到 AN「走勢數據」供個股 sparkline 使用)
@@ -5568,6 +5684,8 @@ function getMobileWatchlistData(forceRefresh, scope, pocketKey, sharedTargetsOpt
       var rawL = lData[li][1]; // L 欄股號
       var codeKey = normalizeCode_(rawK || rawL || "");
       if (!codeKey) continue;
+
+      accumulateQuoteAsOfRow_(quoteAsOfAcc, lData[li][6], todayKeyForPnl); // Q 欄資料時間（索引 6）
 
       var pVal = parseFloat(String(lData[li][8]).replace(/,/g, "")); // S 欄現價
       var hlVal = parseFloat(String(lData[li][9]).replace(/,/g, "")); // T 欄漲跌
@@ -5624,6 +5742,7 @@ function getMobileWatchlistData(forceRefresh, scope, pocketKey, sharedTargetsOpt
       };
     }
   }
+  result.quoteAsOf = quoteAsOfAcc;
 
   // 3. 抓取持股明細 (修正 H 欄損益率百分比)
   var chiguSheet = ss.getSheetByName(pk.holdingsSheet);
@@ -5631,7 +5750,6 @@ function getMobileWatchlistData(forceRefresh, scope, pocketKey, sharedTargetsOpt
   var totalUnrealizedSum = 0;
   var totalTodayPnl = 0;     // 今日損益合計 (見 computeTodayPnlForStock_：今天買進的部分用「現價-買進價」，其餘用「現價-昨收」)
   var todayQuoteMissing = 0; // 缺即時報價、無法計算今日損益的檔數
-  var todayKeyForPnl = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd");
   var pocketTradeLots = [];
   try { pocketTradeLots = readTradeLots_(pocketKey); } catch (eTl) { pocketTradeLots = []; }
   var todayBuysByCode = getTodayBuysByCode_(pocketKey, todayKeyForPnl, pocketTradeLots);
@@ -6044,6 +6162,7 @@ function getMobileWatchlistDataCombined_(forceRefresh, scope) {
 
   var result = {
     updateTime: base.updateTime,
+    quoteAsOf: base.quoteAsOf || null,
     market: base.market,
     stocks: [],
     companies: [],
@@ -7227,6 +7346,127 @@ function priceLevelChip_(kind, price, level, atr, opts) {
   return '<span class="pl-chip pl-far">' + escHtml("入場 " + levelTxt + "・距" + entryDistPct + "%" + closeSuffix) + '</span>';
 }
 
+/**
+ * s33 §2b：前端資料新鮮度判斷純函式
+ * @param {number} nowMs 目前時間戳（ms）
+ * @param {Object} state { lastOkMs, lastFailMs, lastFailReason, quoteAsOf, marketHours, marketClosedToday, fromCache, cacheSavedMs, updateTime }
+ * @returns {{ level: string, text: string }}
+ */
+function computeFreshnessState_(nowMs, state) {
+  var st = state || {};
+  var formatTpeParts = function(ms) {
+    var n = Number(ms);
+    if (!isFinite(n) || n <= 0) return null;
+    var tpe = new Date(n + 8 * 3600000);
+    var y = tpe.getUTCFullYear();
+    var m = ("0" + (tpe.getUTCMonth() + 1)).slice(-2);
+    var d = ("0" + tpe.getUTCDate()).slice(-2);
+    var hh = tpe.getUTCHours();
+    var mm = tpe.getUTCMinutes();
+    var hm = ("0" + hh).slice(-2) + ":" + ("0" + mm).slice(-2);
+    return {
+      ymd: y + "/" + m + "/" + d,
+      md: m + "/" + d,
+      hm: hm,
+      hhmm: hh * 100 + mm,
+      totalMins: hh * 60 + mm
+    };
+  };
+
+  var formatFailReason = function(reason) {
+    if (reason === "timeout") return "連線逾時";
+    if (reason === "server") return "伺服器錯誤";
+    if (reason === "auth") return "權杖錯誤";
+    if (reason === "config") return "尚未設定";
+    if (reason === "network" || reason === "empty") return "連線失敗";
+    if (typeof reason === "string" && reason.trim()) return reason.trim();
+    return "連線失敗";
+  };
+
+  // 1. fromCache 為 true（啟動時先顯示本機快取、最新請求尚未完成或首次請求失敗）
+  if (st.fromCache === true) {
+    var savedParts = formatTpeParts(st.cacheSavedMs);
+    var savedLabel = savedParts ? (savedParts.md + " " + savedParts.hm) : "";
+    var cacheText = savedLabel ? ("上次資料 " + savedLabel) : "上次資料";
+    if (Number(st.lastFailMs) > 0) {
+      cacheText += "・" + formatFailReason(st.lastFailReason);
+    }
+    return {
+      level: "warn",
+      text: cacheText
+    };
+  }
+
+  // 2. 尚未成功抓過任何一次（!(lastOkMs > 0)）
+  var lastOkMs = Number(st.lastOkMs);
+  if (!(lastOkMs > 0)) {
+    return { level: "loading", text: "讀取中" };
+  }
+
+  var nowParts = formatTpeParts(nowMs);
+  var inMarket = (st.marketHours === true && !st.marketClosedToday);
+
+  // 3. 盤中且 nowMs - lastOkMs > 180000（超過 3 分鐘沒成功拉到新資料）
+  if (inMarket && isFinite(Number(nowMs)) && (Number(nowMs) - lastOkMs > 180000)) {
+    var diffMins = Math.floor((Number(nowMs) - lastOkMs) / 60000);
+    var staleText = diffMins + " 分鐘未更新";
+    var lastFailMs = Number(st.lastFailMs);
+    if (lastFailMs > lastOkMs) {
+      staleText += "・" + formatFailReason(st.lastFailReason);
+    }
+    return { level: "warn", text: staleText };
+  }
+
+  var qa = (st.quoteAsOf && typeof st.quoteAsOf === "object") ? st.quoteAsOf : null;
+  var latestKeyStr = (qa && typeof qa.latestKey === "string") ? qa.latestKey.trim() : "";
+  var latestShortStr = (qa && typeof qa.latest === "string") ? qa.latest.trim() : "";
+  var mLatest = latestKeyStr.match(/^(\d{4}\/\d{2}\/\d{2})\s+(\d{2}):(\d{2})$/);
+
+  if (inMarket && nowParts && qa && qa.latestKey !== undefined) {
+    // 4. 盤中且台北時間 >= 09:05 && <= 13:33，且 quoteAsOf.latestKey 的日期不是今日
+    if (nowParts.hhmm >= 905 && nowParts.hhmm <= 1333) {
+      if (!mLatest || mLatest[1] !== nowParts.ymd) {
+        return { level: "warn", text: "報價非今日" };
+      }
+      // 5. 盤中且台北時間 >= 09:05 && <= 13:33，且 quoteAsOf.latestKey 落後目前台北時間超過 8 分鐘
+      var latestMins = parseInt(mLatest[2], 10) * 60 + parseInt(mLatest[3], 10);
+      if (nowParts.totalMins - latestMins > 8) {
+        return { level: "warn", text: "報價停在 " + mLatest[2] + ":" + mLatest[3] };
+      }
+    }
+    // 6. 盤中且台北時間 >= 13:34 && <= 13:50，且 quoteAsOf.latestKey 早於今日 13:30
+    if (nowParts.hhmm >= 1334 && nowParts.hhmm <= 1350) {
+      var todayCloseKey = nowParts.ymd + " 13:30";
+      if (!mLatest || latestKeyStr < todayCloseKey) {
+        return { level: "warn", text: "收盤資料未到" };
+      }
+    }
+  }
+
+  // 7. 其餘情況 -> level: "ok"
+  if (latestShortStr) {
+    var mShort = latestShortStr.match(/^(\d{2}\/\d{2})\s+(\d{2}:\d{2})$/);
+    var isSameDay = false;
+    var hmDisplay = "";
+    if (mLatest && nowParts) {
+      isSameDay = (mLatest[1] === nowParts.ymd);
+      hmDisplay = mLatest[2] + ":" + mLatest[3];
+    } else if (mShort && nowParts) {
+      isSameDay = (mShort[1] === nowParts.md);
+      hmDisplay = mShort[2];
+    }
+    if (isSameDay && hmDisplay) {
+      return { level: "ok", text: "報價 " + hmDisplay };
+    }
+    return { level: "ok", text: "報價 " + latestShortStr };
+  }
+
+  return {
+    level: "ok",
+    text: String(st.updateTime !== undefined && st.updateTime !== null ? st.updateTime : "")
+  };
+}
+
 function buildMobileAppHtml(data, standalone) {
   // 嵌入 <script> 前跳脫 < > & 與行分隔字元，避免內容含 "</script>" 時破壞頁面或被注入
   var rawAppVer = typeof APP_VERSION === "string" && APP_VERSION ? APP_VERSION.replace(/^v/i, "") : "2026.12.03-1";
@@ -7259,8 +7499,12 @@ function buildMobileAppHtml(data, standalone) {
       padding: 10px 10px 60px 10px;
     }
     .header-bar {
-      display: flex; justify-content: space-between; align-items: center;
-      margin-bottom: 10px; padding: 0 4px; gap: 6px;
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      margin-bottom: 10px; padding: 0 4px; gap: 4px 6px;
+    }
+    .header-actions {
+      display: flex; flex-wrap: wrap; gap: 4px 5px; align-items: center;
+      justify-content: flex-end; margin-left: auto; min-width: 0; max-width: 100%;
     }
     .app-title-wrap {
       display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 6px; min-width: 0;
@@ -7277,7 +7521,7 @@ function buildMobileAppHtml(data, standalone) {
     }
     .btn-refresh {
       background: #1e2433; border: 1px solid #2e384d; color: #93c5fd;
-      font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 16px;
+      font-size: 12px; font-weight: 600; padding: 5px 9px; border-radius: 16px;
       cursor: pointer; display: flex; align-items: center; gap: 4px; flex-shrink: 0; white-space: nowrap;
     }
     .btn-refresh:active { background: #283248; }
@@ -7498,9 +7742,10 @@ function buildMobileAppHtml(data, standalone) {
     .empty-box { text-align: center; padding: 40px 10px; color: #64748b; font-size: 13px; }
 
     /* ★ 自動更新狀態 ★ */
-    .status-col { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.25; }
+    .status-col { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.25; min-width: 0; }
     .auto-badge { font-size: 10px; font-weight: 700; color: #64748b; white-space: nowrap; }
-    .time-label { font-size: 10px; color: #94a3b8; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .time-label { font-size: 10px; color: #94a3b8; font-variant-numeric: tabular-nums; white-space: normal; text-align: right; }
+    .time-label.warn { color: #fbbf24; font-weight: 700; }
     .app-title { white-space: nowrap; font-size: 17px !important; }
     .btn-refresh { white-space: nowrap; }
     .auto-badge.on { color: #4ade80; }
@@ -7983,6 +8228,7 @@ function buildMobileAppHtml(data, standalone) {
     body.theme-paper .pl-far { color: #75684a; background: rgba(138, 124, 92, 0.10); border-color: #ddd0b0; }
     body.theme-paper .u6-inst-stale { color: #8a4b00; background: rgba(217, 119, 6, 0.12); border-color: rgba(217, 119, 6, 0.4); }
     body.theme-paper .u6-inst-5d { color: #75684a; }
+    body.theme-paper .time-label.warn { color: #b45309; font-weight: 700; }
     body.theme-paper .version-update-banner {
       background: rgba(47, 93, 138, 0.12); border-color: rgba(47, 93, 138, 0.4); color: #2f5d8a;
     }
@@ -7995,7 +8241,7 @@ function buildMobileAppHtml(data, standalone) {
       <div class="app-title">📊 即時持股看盤</div>
       <span id="app-version-label" class="app-version">v${appVersionHtml}</span>
     </div>
-    <div style="display:flex;gap:6px;align-items:center;flex-shrink:0">
+    <div class="header-actions">
       <div class="status-col">
         <span id="auto-badge" class="auto-badge" title="盤中每 30 秒自動更新「我的持股」">● 非盤中</span>
         <span id="time-label" class="time-label">讀取中</span>
@@ -8184,6 +8430,32 @@ function buildMobileAppHtml(data, standalone) {
     ${sortAndPartitionIntelCards_.toString()}
     ${filterIntelStockCards_.toString()}
     ${buildIntelHighlights_.toString()}
+    ${computeFreshnessState_.toString()}
+
+    /* ★ s33 & s33b：請求逾時、請求世代、自動更新卡死保護與本機快取常數 ★ */
+    var REQUEST_TIMEOUT_NORMAL_MS = 25000;
+    var REQUEST_TIMEOUT_FORCE_MS = 45000;
+    var VERSION_CHECK_TIMEOUT_MS = 15000;
+    var REQUEST_BUSY_RESET_MS = 60000;
+    var LAST_DATA_CACHE_KEY = "APP_LAST_DATA_V1";
+    var LAST_DATA_THROTTLE_MS = 120000;
+    var LAST_DATA_TTL_MS = 7 * 86400000;
+    var HOLDINGS_FIELDS = ["updateTime", "quoteAsOf", "portfolio", "market", "stocks", "marketClosedToday", "intraday"];
+
+    var lastOkMs_ = 0;
+    var lastFailMs_ = 0;
+    var lastFailReason_ = "";
+    var showingCachedData_ = false;
+    var cacheSavedMs_ = 0;
+    var lastCacheWriteMs_ = 0;
+    var pendingCacheData_ = null;
+    var requestSeq_ = 0;
+    var holdingsAppliedSeq_ = 0;
+    var holdingsAppliedSeqByPocket_ = {};
+    var fullAppliedSeqByPocket_ = {};
+    var fullBaseByPocket_ = {};
+    var pendingHoldingsCacheSaveByPocket_ = {};
+    var screenDataPocket_ = null;
 
     /* HTML 跳脫：所有來自試算表的文字插入 innerHTML 前都經過此函式 */
     function esc(v) {
@@ -8262,25 +8534,33 @@ function buildMobileAppHtml(data, standalone) {
       if (p === currentPocket) return;
       currentPocket = p;
       lsSet("APP_POCKET", p);
+      holdingsAppliedSeq_ = holdingsAppliedSeqByPocket_[p] || 0;
       renderPocketSwitch();
       if (dataByPocket[p]) {
-        // 已有這個錢袋的快取：立刻顯示，不等網路
+        // 已有這個錢袋的快取：立刻顯示，不等網路（switchPocket 不讀寫 APP_LAST_DATA_V1）
+        showingCachedData_ = false;
+        cacheSavedMs_ = 0;
         currentData = dataByPocket[p];
+        screenDataPocket_ = p;
         renderUI(currentData);
-        requestData(false, "", p, function(d) {
-          cachePocketData(d);
-          if (currentPocket === p) { currentData = d; renderUI(d); }
-        }, function() {});
+        requestData(false, "", p, function(d, meta) {
+          applyResponseData_(meta, d, true);
+        }, handlePocketFetchFail_);
       } else {
-        // 第一次切到這個錢袋，還沒有快取可用，只能先等一次
-        fetchLatestData(false);
+        // s33c §1 & s33d：目標錢袋沒有快取時，立即切到目標錢袋的讀取中空狀態（screenDataPocket_ = null），並立刻發一般 full 請求
+        showingCachedData_ = false;
+        cacheSavedMs_ = 0;
+        renderPocketLoadingState_(p);
+        fetchLatestData(false, true);
       }
     }
-    /* 背景預先抓好所有錢袋的資料，之後切換就能秒切 (不影響目前畫面，失敗也不提示) */
+    /* 背景預先抓好所有錢袋的資料，之後切換就能秒切；s33d：失敗時亦走統一失敗處理 */
     function prefetchOtherPockets() {
       ["1", "2", "combined"].forEach(function(p) {
         if (p === currentPocket) return;
-        requestData(false, "", p, cachePocketData, function() {});
+        requestData(false, "", p, function(d, meta) {
+          applyResponseData_(meta, d, true);
+        }, handlePocketFetchFail_);
       });
     }
 
@@ -10619,10 +10899,315 @@ function buildMobileAppHtml(data, standalone) {
       if (input) { input.value = ""; onSearchCompany(""); }
     }
 
+    function updateFreshnessLabel_(nowMsOpt) {
+      var label = document.getElementById("time-label");
+      if (!label) return null;
+      var nowMs = (typeof nowMsOpt === "number" && isFinite(nowMsOpt)) ? nowMsOpt : Date.now();
+      var st = computeFreshnessState_(nowMs, {
+        lastOkMs: lastOkMs_,
+        lastFailMs: lastFailMs_,
+        lastFailReason: lastFailReason_,
+        quoteAsOf: (currentData && currentData.quoteAsOf) ? currentData.quoteAsOf : null,
+        marketHours: isMarketHours(),
+        marketClosedToday: !!(currentData && currentData.marketClosedToday),
+        fromCache: showingCachedData_,
+        cacheSavedMs: cacheSavedMs_,
+        updateTime: (currentData && currentData.updateTime) ? currentData.updateTime : ""
+      });
+      label.innerText = st.text || "";
+      label.className = (st.level === "warn") ? "time-label warn" : "time-label";
+      return st;
+    }
+
+    function failReasonText_(reason) {
+      if (reason === "timeout") return "連線逾時";
+      if (reason === "server") return "伺服器錯誤";
+      if (reason === "auth") return "權杖錯誤";
+      if (reason === "config") return "尚未設定";
+      return "連線失敗";
+    }
+
+    function clearHoldingsDomForEmptyState_(boxHtml) {
+      var ps = document.getElementById("port-summary");
+      if (ps) ps.innerHTML = boxHtml;
+      var sl = document.getElementById("stock-list");
+      if (sl) sl.innerHTML = boxHtml;
+      var tCard = document.getElementById("alloc-treemap-card");
+      if (tCard) tCard.style.display = "none";
+      var tEl = document.getElementById("alloc-treemap");
+      if (tEl) tEl.innerHTML = "";
+      var gt = document.getElementById("group-toggle");
+      if (gt) gt.style.display = "none";
+      var aCard = document.getElementById("alert-card");
+      if (aCard) aCard.style.display = "none";
+      var rCard = document.getElementById("risk-card");
+      if (rCard) { rCard.style.display = "none"; rCard.innerHTML = ""; }
+    }
+
+    function renderPocketLoadingState_(pk) {
+      var p = pk || currentPocket;
+      screenDataPocket_ = null;
+      holdingsAppliedSeq_ = 0;
+      holdingsAppliedSeqByPocket_[p] = 0;
+      currentData = { pocket: p, _emptyBase: true };
+      clearHoldingsDomForEmptyState_('<div class="empty-box">⏳ 讀取中</div>');
+      if (currentTab === "perf") renderPerf(currentData);
+    }
+
+    function renderPocketEmptyErrorState_(pk, reason) {
+      var p = pk || currentPocket;
+      var rText = failReasonText_(reason);
+      screenDataPocket_ = null;
+      currentData = { pocket: p, _emptyBase: true, _emptyErrorReason: reason || "network" };
+      var msgHtml = '<div class="empty-box">⚠️ 無法載入（' + esc(rText) + '），請按更新重試</div>';
+      clearHoldingsDomForEmptyState_(msgHtml);
+      if (currentTab === "perf") renderPerf(currentData);
+    }
+
+    function clearLastDataCache_() {
+      pendingCacheData_ = null;
+      if (IS_GAS) return;
+      try { localStorage.removeItem(LAST_DATA_CACHE_KEY); } catch (e) {}
+    }
+
+    function writeLastDataCacheNow_(data) {
+      if (IS_GAS) return false;
+      if (!data || typeof data !== "object" || !data.pocket || data.pocket !== currentPocket) return false;
+      // s33c §2：只有完整基底才寫入本機快取，避免將部分 holdings 資料存為完整快取
+      if (data._emptyBase || data._partialHoldingsOnly || fullBaseByPocket_[data.pocket] !== true) return false;
+      var now = Date.now();
+      var payload = {
+        v: 1,
+        pocket: data.pocket,
+        savedMs: now,
+        data: data
+      };
+      try {
+        localStorage.setItem(LAST_DATA_CACHE_KEY, JSON.stringify(payload));
+        lastCacheWriteMs_ = now;
+        pendingCacheData_ = null;
+        return true;
+      } catch (eQuota) {
+        try { localStorage.removeItem(LAST_DATA_CACHE_KEY); } catch (eRm) {}
+        pendingCacheData_ = null;
+        return false;
+      }
+    }
+
+    function storePocketCacheWithSeq_(pk, d, seq) {
+      if (!pk || !d || typeof d !== "object") return;
+      d.pocket = pk;
+      var prevHoldSeq = holdingsAppliedSeqByPocket_[pk] || 0;
+      var prevFullSeq = fullAppliedSeqByPocket_[pk] || 0;
+      if (seq < prevFullSeq) return;
+      fullAppliedSeqByPocket_[pk] = seq;
+      fullBaseByPocket_[pk] = true;
+      if (seq < prevHoldSeq && dataByPocket[pk] && typeof dataByPocket[pk] === "object") {
+        var merged = Object.assign({}, d);
+        HOLDINGS_FIELDS.forEach(function(k) {
+          if (dataByPocket[pk][k] !== undefined) merged[k] = dataByPocket[pk][k];
+        });
+        delete merged._emptyBase;
+        delete merged._emptyErrorReason;
+        delete merged._partialHoldingsOnly;
+        merged.pocket = pk;
+        dataByPocket[pk] = merged;
+      } else {
+        holdingsAppliedSeqByPocket_[pk] = seq;
+        delete d._emptyBase;
+        delete d._emptyErrorReason;
+        delete d._partialHoldingsOnly;
+        dataByPocket[pk] = d;
+      }
+    }
+
+    function applyResponseData_(reqMeta, d, skipCacheWriteOpt) {
+      if (!d || typeof d !== "object") return false;
+      var meta = reqMeta || {};
+      var seq = Number(meta.seq) || (++requestSeq_);
+      var kind = (meta.kind === "holdings") ? "holdings" : "full";
+      var reqPocket = String(meta.pocket || d.pocket || currentPocket || "");
+      var dataPocket = (d && d.pocket) ? String(d.pocket) : reqPocket;
+      if (!reqPocket || reqPocket !== dataPocket) return false;
+      var respPocket = reqPocket;
+      d.pocket = respPocket;
+
+      // s33b §2 規則 1：回應所屬錢袋不等於目前 currentPocket -> 不渲染、不寫本機快取
+      if (respPocket !== currentPocket) {
+        if (kind === "full") {
+          storePocketCacheWithSeq_(respPocket, d, seq);
+        }
+        return false;
+      }
+
+      var curHoldSeq = holdingsAppliedSeq_;
+      if (kind === "holdings") {
+        // s33b §2 規則 2：holdings 回應的 seq 小於 holdingsAppliedSeq_ -> 整個丟棄
+        if (seq < curHoldSeq) {
+          return false;
+        }
+        holdingsAppliedSeq_ = seq;
+        holdingsAppliedSeqByPocket_[currentPocket] = seq;
+        showingCachedData_ = false;
+        cacheSavedMs_ = 0;
+        lastOkMs_ = Date.now();
+        lastFailMs_ = 0;
+        lastFailReason_ = "";
+        var hasFullBase = (fullBaseByPocket_[currentPocket] === true);
+        if (!currentData || typeof currentData !== "object" || currentData.pocket !== currentPocket || currentData._emptyBase) {
+          currentData = { pocket: currentPocket };
+          if (!hasFullBase) currentData._partialHoldingsOnly = true;
+        }
+        delete currentData._emptyBase;
+        delete currentData._emptyErrorReason;
+        HOLDINGS_FIELDS.forEach(function(k) {
+          if (d[k] !== undefined) currentData[k] = d[k];
+        });
+        currentData.pocket = currentPocket;
+        screenDataPocket_ = currentPocket;
+        if (hasFullBase) {
+          delete currentData._partialHoldingsOnly;
+          cachePocketData(currentData);
+        }
+        renderUI(currentData, true);
+        // s33c §2：只有在目前錢袋已有完整基底時才寫入本機快取；否則只更新畫面，不寫入
+        if (hasFullBase && !skipCacheWriteOpt && currentData.pocket === currentPocket) {
+          saveLastDataCache_(currentData, false);
+        } else if (!hasFullBase && !skipCacheWriteOpt) {
+          pendingHoldingsCacheSaveByPocket_[currentPocket] = true;
+        }
+        return true;
+      }
+
+      // kind === "full"
+      var curFullSeq = fullAppliedSeqByPocket_[currentPocket] || 0;
+      if (seq < curFullSeq) {
+        return false;
+      }
+      fullAppliedSeqByPocket_[currentPocket] = seq;
+      fullBaseByPocket_[currentPocket] = true;
+      showingCachedData_ = false;
+      cacheSavedMs_ = 0;
+      lastOkMs_ = Date.now();
+      lastFailMs_ = 0;
+      lastFailReason_ = "";
+
+      if (seq < curHoldSeq && currentData && typeof currentData === "object" && currentData.pocket === currentPocket && !currentData._emptyBase) {
+        // s33b §2 規則 2：full 回應的 seq 小於 holdingsAppliedSeq_ -> 其他欄位照常套用，持股相關欄位保留目前較新的值
+        var merged = Object.assign({}, d);
+        HOLDINGS_FIELDS.forEach(function(k) {
+          if (currentData[k] !== undefined) merged[k] = currentData[k];
+        });
+        delete merged._emptyBase;
+        delete merged._emptyErrorReason;
+        delete merged._partialHoldingsOnly;
+        merged.pocket = currentPocket;
+        currentData = merged;
+      } else {
+        holdingsAppliedSeq_ = seq;
+        holdingsAppliedSeqByPocket_[currentPocket] = seq;
+        delete d._emptyBase;
+        delete d._emptyErrorReason;
+        delete d._partialHoldingsOnly;
+        d.pocket = currentPocket;
+        currentData = d;
+      }
+      screenDataPocket_ = currentPocket;
+      cachePocketData(currentData);
+      renderUI(currentData);
+      var hadPendingHoldingsSave = !!pendingHoldingsCacheSaveByPocket_[currentPocket];
+      delete pendingHoldingsCacheSaveByPocket_[currentPocket];
+      // s33b §2 規則 3 & s33c §2：完整基底套用後寫入本機快取
+      if ((!skipCacheWriteOpt || hadPendingHoldingsSave) && currentData.pocket === currentPocket) {
+        saveLastDataCache_(currentData, !skipCacheWriteOpt);
+      }
+      return true;
+    }
+
+    function saveLastDataCache_(data, immediate) {
+      if (IS_GAS) return false;
+      if (!data || typeof data !== "object" || data.pocket !== currentPocket) return false;
+      if (data._emptyBase || data._partialHoldingsOnly || fullBaseByPocket_[currentPocket] !== true) return false;
+      var now = Date.now();
+      if (immediate === true || !(lastCacheWriteMs_ > 0) || (now - lastCacheWriteMs_) >= LAST_DATA_THROTTLE_MS) {
+        return writeLastDataCacheNow_(data);
+      }
+      pendingCacheData_ = data;
+      return false;
+    }
+
+    function flushPendingLastDataCache_() {
+      if (IS_GAS) return false;
+      if (
+        !pendingCacheData_ ||
+        typeof pendingCacheData_ !== "object" ||
+        pendingCacheData_.pocket !== currentPocket ||
+        pendingCacheData_._emptyBase ||
+        pendingCacheData_._partialHoldingsOnly ||
+        fullBaseByPocket_[currentPocket] !== true
+      ) {
+        return false;
+      }
+      return writeLastDataCacheNow_(pendingCacheData_);
+    }
+
+    function loadLastDataCache_(targetPocket, nowMsOpt) {
+      if (IS_GAS) return null;
+      var raw = null;
+      try {
+        raw = localStorage.getItem(LAST_DATA_CACHE_KEY);
+      } catch (eRead) {
+        return null;
+      }
+      if (!raw) return null;
+      var parsed = null;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (eParse) {
+        clearLastDataCache_();
+        return null;
+      }
+      var nowMs = (typeof nowMsOpt === "number" && isFinite(nowMsOpt)) ? nowMsOpt : Date.now();
+      var pk = targetPocket || currentPocket;
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        parsed.v !== 1 ||
+        parsed.pocket !== pk ||
+        typeof parsed.savedMs !== "number" ||
+        !isFinite(parsed.savedMs) ||
+        parsed.savedMs <= 0 ||
+        (nowMs - parsed.savedMs) > LAST_DATA_TTL_MS ||
+        !parsed.data ||
+        typeof parsed.data !== "object" ||
+        Array.isArray(parsed.data) ||
+        parsed.data.pocket !== pk
+      ) {
+        clearLastDataCache_();
+        return null;
+      }
+      return parsed;
+    }
+
     function renderUI(data, holdingsOnly) {
       if (!data) return;
+      if (data._emptyBase) {
+        updateAutoBadge();
+        if (data._emptyErrorReason) {
+          renderPocketEmptyErrorState_(data.pocket || currentPocket, data._emptyErrorReason);
+        } else {
+          renderPocketLoadingState_(data.pocket || currentPocket);
+        }
+        return;
+      }
+      if (data.pocket) {
+        screenDataPocket_ = String(data.pocket);
+        if (!holdingsOnly && !data._partialHoldingsOnly) {
+          fullBaseByPocket_[data.pocket] = true;
+        }
+      }
       document.getElementById("btn-icon").innerText = "🔄";
-      document.getElementById("time-label").innerText = data.updateTime || "";
+      updateFreshnessLabel_();
       updateAutoBadge();
 
       var p = data.portfolio || {};
@@ -10723,24 +11308,98 @@ function buildMobileAppHtml(data, standalone) {
 
     /* ★ 讀取資料：scope = "holdings" 只抓我的持股頁所需資料；其他 = 全部 ★ */
     /* pocket 省略時預設用目前畫面的 currentPocket，「全部更新」會明確指定 "1"/"2" 各抓一次 */
+    /* s33 §1 & s33b §1~§2：單次結算、逾時保護、請求世代 {seq, pocket, kind} 與統一錯誤分類（unauthorized -> auth、其他 error -> server） */
     function requestData(force, scope, pocket, onOk, onFail) {
-      var pk = pocket || currentPocket;
+      var pk = String(pocket || currentPocket || "1");
+      var reqMeta = {
+        seq: ++requestSeq_,
+        pocket: pk,
+        kind: (scope === "holdings") ? "holdings" : "full"
+      };
+      var settled = false;
+      var timerId = null;
+      var abortCtrl = null;
+      var timeoutMs = (force === true) ? REQUEST_TIMEOUT_FORCE_MS : REQUEST_TIMEOUT_NORMAL_MS;
+
+      function settleOk(d) {
+        if (settled) return;
+        settled = true;
+        if (timerId !== null) { clearTimeout(timerId); timerId = null; }
+        if (typeof onOk === "function") onOk(d, reqMeta);
+      }
+      function settleFail(reason) {
+        if (settled) return;
+        settled = true;
+        if (timerId !== null) { clearTimeout(timerId); timerId = null; }
+        if (reason === "auth") {
+          clearLastDataCache_();
+        }
+        if (typeof onFail === "function") onFail(reason, reqMeta);
+      }
+      function handlePayload(d) {
+        if (!d || typeof d !== "object") {
+          settleFail("empty");
+          return;
+        }
+        if (d.error) {
+          if (d.error === "unauthorized") {
+            settleFail("auth");
+          } else {
+            settleFail("server");
+          }
+          return;
+        }
+        settleOk(d);
+      }
+
+      if (!IS_GAS && !(apiCfg.url && apiCfg.token)) {
+        settleFail("config");
+        return reqMeta;
+      }
+
+      timerId = setTimeout(function() {
+        timerId = null;
+        if (abortCtrl && typeof abortCtrl.abort === "function") {
+          try { abortCtrl.abort(); } catch (eAbort) {}
+        }
+        settleFail("timeout");
+      }, timeoutMs);
+
       if (IS_GAS) {
-        google.script.run
-          .withSuccessHandler(function(d) { if (d) onOk(d); else onFail("empty"); })
-          .withFailureHandler(function() { onFail("network"); })
-          .getMobileWatchlistData(force === true, scope || "", pk);
-      } else if (apiCfg.url && apiCfg.token) {
+        try {
+          google.script.run
+            .withSuccessHandler(function(d) { handlePayload(d); })
+            .withFailureHandler(function() { settleFail("network"); })
+            .getMobileWatchlistData(force === true, scope || "", pk);
+        } catch (eGas) {
+          settleFail("network");
+        }
+      } else {
         var u = apiCfg.url + (apiCfg.url.indexOf("?") === -1 ? "?" : "&") + "api=json" +
           "&token=" + encodeURIComponent(apiCfg.token || "") + (force === true ? "&refresh=1" : "") +
           (scope ? "&scope=" + scope : "") + "&pocket=" + encodeURIComponent(pk || "1") + "&_=" + Date.now();
-        fetch(u, { cache: "no-store" })
-          .then(function(r) { return r.json(); })
-          .then(function(d) { if (d && d.error) onFail("auth"); else onOk(d); })
-          .catch(function() { onFail("network"); });
-      } else {
-        onFail("config");
+        var fetchOpts = { cache: "no-store" };
+        if (typeof AbortController === "function") {
+          try {
+            abortCtrl = new AbortController();
+            fetchOpts.signal = abortCtrl.signal;
+          } catch (eCtrl) {
+            abortCtrl = null;
+          }
+        }
+        try {
+          Promise.resolve(fetch(u, fetchOpts))
+            .then(function(r) { return r.json(); })
+            .then(function(d) { handlePayload(d); })
+            .catch(function(err) {
+              if (err && err.name === "AbortError") settleFail("timeout");
+              else settleFail("network");
+            });
+        } catch (eFetch) {
+          settleFail("network");
+        }
       }
+      return reqMeta;
     }
 
     /* ★ s19 §1 & s19b：獨立網頁版檢查同網站 version.json 是否存在更新版號（IS_GAS 為 true 時不檢查；點擊時以 URLSearchParams 設 v=<遠端版號> 並保留既有參數與 hash）★ */
@@ -10764,7 +11423,13 @@ function buildMobileAppHtml(data, standalone) {
       if (IS_GAS) return;
       if (typeof fetch !== "function") return;
       var banner = document.getElementById("version-update-banner");
+      var settled = false;
+      var timerId = null;
+      var abortCtrl = null;
       var clearBanner = function() {
+        if (settled) return;
+        settled = true;
+        if (timerId !== null) { clearTimeout(timerId); timerId = null; }
         latestRemoteVersion_ = "";
         if (banner) {
           banner.style.display = "none";
@@ -10772,8 +11437,25 @@ function buildMobileAppHtml(data, standalone) {
         }
       };
       try {
-        Promise.resolve(fetch("version.json?_=" + Date.now(), { cache: "no-store" }))
+        var fetchOpts = { cache: "no-store" };
+        if (typeof AbortController === "function") {
+          try {
+            abortCtrl = new AbortController();
+            fetchOpts.signal = abortCtrl.signal;
+          } catch (eCtrl) {
+            abortCtrl = null;
+          }
+        }
+        timerId = setTimeout(function() {
+          timerId = null;
+          if (abortCtrl && typeof abortCtrl.abort === "function") {
+            try { abortCtrl.abort(); } catch (eAbort) {}
+          }
+          clearBanner();
+        }, VERSION_CHECK_TIMEOUT_MS);
+        Promise.resolve(fetch("version.json?_=" + Date.now(), fetchOpts))
           .then(function(r) {
+            if (settled) return null;
             if (!r || !r.ok) {
               clearBanner();
               return null;
@@ -10781,6 +11463,7 @@ function buildMobileAppHtml(data, standalone) {
             return typeof r.json === "function" ? r.json() : null;
           })
           .then(function(d) {
+            if (settled) return;
             if (!d || typeof d.version !== "string") {
               clearBanner();
               return;
@@ -10792,6 +11475,8 @@ function buildMobileAppHtml(data, standalone) {
             }
             var cmp = compareAppVersions_(parsedRemote.normalized, PAGE_APP_VERSION);
             if (cmp !== null && cmp > 0) {
+              settled = true;
+              if (timerId !== null) { clearTimeout(timerId); timerId = null; }
               latestRemoteVersion_ = parsedRemote.normalized;
               if (banner) {
                 banner.innerHTML = "🔄 有新版 v" + esc(parsedRemote.normalized) + "，請重新整理";
@@ -10809,52 +11494,132 @@ function buildMobileAppHtml(data, standalone) {
       }
     }
 
+    function handlePocketFetchFail_(reason, meta) {
+      var btn = document.getElementById("btn-refresh");
+      var icon = document.getElementById("btn-icon");
+      var label = document.getElementById("time-label");
+      var targetPocket = (meta && meta.pocket) ? String(meta.pocket) : currentPocket;
+      if (targetPocket !== currentPocket && reason !== "auth" && reason !== "config") {
+        return;
+      }
+      var reqSeq = (meta && meta.seq) ? Number(meta.seq) : 0;
+      if (screenDataPocket_ === currentPocket && !showingCachedData_ && reqSeq > 0 && reqSeq < holdingsAppliedSeq_ && reason !== "auth" && reason !== "config") {
+        return;
+      }
+      if (btn) btn.style.opacity = "1";
+      lastFailMs_ = Date.now();
+      lastFailReason_ = reason || "network";
+      if (reason === "config") {
+        if (icon) icon.innerText = "⚙️";
+        if (label) {
+          label.className = "time-label warn";
+          label.innerText = "尚未設定";
+        }
+        if (screenDataPocket_ !== currentPocket) {
+          renderPocketEmptyErrorState_(currentPocket, "config");
+        }
+        openSettings();
+        return;
+      }
+      if (icon) icon.innerText = "❌";
+      if (reason === "auth") {
+        showingCachedData_ = false;
+        cacheSavedMs_ = 0;
+        clearLastDataCache_();
+        if (label) {
+          label.className = "time-label warn";
+          label.innerText = "權杖錯誤";
+        }
+        if (screenDataPocket_ !== currentPocket) {
+          renderPocketEmptyErrorState_(currentPocket, "auth");
+        }
+        openSettings("權杖不正確，請重新輸入");
+        return;
+      }
+      if (screenDataPocket_ !== currentPocket) {
+        renderPocketEmptyErrorState_(currentPocket, lastFailReason_);
+      }
+      if (showingCachedData_ && screenDataPocket_ === currentPocket) {
+        updateFreshnessLabel_();
+        return;
+      }
+      if (label) {
+        label.className = "time-label warn";
+        label.innerText = failReasonText_(lastFailReason_);
+      }
+    }
+
     /* ★ 全部更新 (按鈕、首次載入)：持股、觀察清單、大盤、財報動態、績效全部重抓 ★
        強制刷新時，不管目前在看哪個錢袋，錢袋1、錢袋2 都會一起強制重新計算，
        這樣更新完之後不管切去哪個錢袋畫面都是最新的，不用各自再按一次 ★ */
-    function fetchLatestData(force) {
+    function fetchLatestData(force, skipCacheWriteOpt) {
       checkRemoteVersion_();
       var btn = document.getElementById("btn-refresh");
       var icon = document.getElementById("btn-icon");
       var label = document.getElementById("time-label");
       icon.innerText = "⏳";
-      label.innerText = "更新中...";
+      if (!showingCachedData_ || force === true) {
+        label.className = "time-label";
+        label.innerText = "更新中...";
+      } else {
+        updateFreshnessLabel_();
+      }
       btn.style.opacity = "0.7";
 
-      function showResult(d) {
+      function showResult(d, meta) {
         btn.style.opacity = "1";
-        currentData = d;
-        cachePocketData(d);
-        renderUI(d);
+        applyResponseData_(meta, d, skipCacheWriteOpt);
       }
-      function showFail(reason) {
-        btn.style.opacity = "1";
-        if (reason === "config") { icon.innerText = "⚙️"; label.innerText = "尚未設定"; openSettings(); return; }
-        icon.innerText = "❌";
-        if (reason === "auth") { label.innerText = "權杖錯誤"; openSettings("權杖不正確，請重新輸入"); return; }
-        label.innerText = "連線失敗";
+      function showFail(reason, meta) {
+        handlePocketFetchFail_(reason, meta);
       }
 
       if (force === true) {
+        var batchSeq = requestSeq_ + 1;
         var results = {};
+        var metas = {};
+        var errs = {};
         var remaining = 2;
         var failReason = null;
-        function done(pk, err, d) {
-          if (!err) { results[pk] = d; cachePocketData(d); } else failReason = failReason || err;
+        function done(pk, err, d, meta) {
+          if (!err && d) {
+            results[pk] = d;
+            metas[pk] = meta;
+            if (pk !== currentPocket) {
+              storePocketCacheWithSeq_(pk, d, (meta && meta.seq) || (++requestSeq_));
+            }
+          } else {
+            errs[pk] = err || "network";
+            failReason = failReason || err;
+            if (pk === currentPocket && screenDataPocket_ !== currentPocket) {
+              showFail(errs[pk], meta || { seq: batchSeq, pocket: pk, kind: "full" });
+            }
+          }
           remaining--;
           if (remaining > 0) return;
           if (currentPocket === "1" || currentPocket === "2") {
-            if (results[currentPocket]) showResult(results[currentPocket]);
-            else showFail(failReason || "network");
-            // 順便把「合計」也重新組合好放進快取，之後切過去才能秒切
-            requestData(false, "", "combined", cachePocketData, function() {});
+            if (results[currentPocket]) {
+              showResult(results[currentPocket], metas[currentPocket]);
+            } else {
+              showFail(errs[currentPocket] || failReason || "network", metas[currentPocket] || { seq: batchSeq, pocket: currentPocket, kind: "full" });
+            }
+            if (results["1"] || results["2"]) {
+              // 順便把「合計」也重新組合好放進快取，之後切過去才能秒切
+              requestData(false, "", "combined", function(cd, cmeta) {
+                applyResponseData_(cmeta, cd, true);
+              }, handlePocketFetchFail_);
+            }
           } else {
-            // 合計畫面：底層兩個錢袋的快取都剛被強制刷新過，這裡不用再強制，直接組合最新結果即可
-            requestData(false, "", "combined", showResult, showFail);
+            // 合計畫面：若底層兩個錢袋都失敗則直接報錯；否則組合最新結果
+            if (!results["1"] && !results["2"]) {
+              showFail(failReason || "network", { seq: batchSeq, pocket: "combined", kind: "full" });
+            } else {
+              requestData(false, "", "combined", showResult, showFail);
+            }
           }
         }
-        requestData(true, "", "1", function(d) { done("1", null, d); }, function(r) { done("1", r, null); });
-        requestData(true, "", "2", function(d) { done("2", null, d); }, function(r) { done("2", r, null); });
+        metas["1"] = requestData(true, "", "1", function(d, meta) { done("1", null, d, meta); }, function(r, meta) { done("1", r, null, meta); });
+        metas["2"] = requestData(true, "", "2", function(d, meta) { done("2", null, d, meta); }, function(r, meta) { done("2", r, null, meta); });
       } else {
         requestData(force, "", currentPocket, showResult, showFail);
       }
@@ -10862,18 +11627,57 @@ function buildMobileAppHtml(data, standalone) {
 
     /* ★ 盤中自動更新：只更新「我的持股」(大盤、帳戶總覽、持股清單) ★ */
     var autoBusy = false;
+    var autoBusySeq_ = 0;
+    var autoBusySinceMs = 0;
     function refreshHoldings() {
-      if (autoBusy) return;
+      var now = Date.now();
+      if (autoBusy) {
+        if (autoBusySinceMs > 0 && (now - autoBusySinceMs) > REQUEST_BUSY_RESET_MS) {
+          autoBusy = false;
+          autoBusySeq_ = 0;
+          autoBusySinceMs = 0;
+        } else {
+          return;
+        }
+      }
+      var expectedSeq = requestSeq_ + 1;
       autoBusy = true;
-      requestData(false, "holdings", currentPocket, function(d) {
+      autoBusySeq_ = expectedSeq;
+      autoBusySinceMs = now;
+      requestData(false, "holdings", currentPocket, function(d, meta) {
+        var mySeq = (meta && meta.seq) || expectedSeq;
+        if (autoBusySeq_ !== mySeq) {
+          return;
+        }
         autoBusy = false;
-        if (!currentData) currentData = {};
-        ["updateTime", "portfolio", "market", "stocks", "marketClosedToday", "intraday"].forEach(function(k) {
-          if (d[k] !== undefined) currentData[k] = d[k];
-        });
-        cachePocketData(currentData);
-        renderUI(currentData, true);
-      }, function() { autoBusy = false; });
+        autoBusySeq_ = 0;
+        autoBusySinceMs = 0;
+        applyResponseData_(meta || { seq: mySeq, pocket: currentPocket, kind: "holdings" }, d, false);
+      }, function(reason, meta) {
+        var mySeq = (meta && meta.seq) || expectedSeq;
+        if (autoBusySeq_ !== mySeq) {
+          return;
+        }
+        autoBusy = false;
+        autoBusySeq_ = 0;
+        autoBusySinceMs = 0;
+        var reqPocket = (meta && meta.pocket) ? String(meta.pocket) : currentPocket;
+        if (reqPocket !== currentPocket && reason !== "auth") {
+          return;
+        }
+        if (reason === "auth" || screenDataPocket_ !== currentPocket) {
+          handlePocketFetchFail_(reason || "network", meta || { seq: mySeq, pocket: reqPocket, kind: "holdings" });
+          return;
+        }
+        if (!showingCachedData_ && mySeq > 0 && mySeq < holdingsAppliedSeq_) {
+          return;
+        }
+        lastFailMs_ = Date.now();
+        lastFailReason_ = reason || "network";
+        if (lastOkMs_ > 0 || showingCachedData_) {
+          updateFreshnessLabel_();
+        }
+      });
     }
 
     /* 台北時間是否在盤中 (週一~五 09:00~13:50)；今日確定休市則不更新。
@@ -10937,19 +11741,45 @@ function buildMobileAppHtml(data, standalone) {
       apiCfg.token = document.getElementById("cfg-token").value.trim();
       lsSet("APP_API_URL", apiCfg.url);
       lsSet("APP_API_TOKEN", apiCfg.token);
+      showingCachedData_ = false;
+      cacheSavedMs_ = 0;
+      clearLastDataCache_();
       closeSettings();
       fetchLatestData(false);
     }
 
     if (!IS_GAS) document.getElementById("btn-settings").style.display = "";
 
-    renderPocketSwitch();
-    if (currentData && currentData.pocket === currentPocket) {
-      checkRemoteVersion_();
-      cachePocketData(currentData);
-      renderUI(currentData);
+    function initAppOnLoad_() {
+      renderPocketSwitch();
+      if (currentData && currentData.pocket === currentPocket && !showingCachedData_) {
+        var initSeq = ++requestSeq_;
+        holdingsAppliedSeq_ = initSeq;
+        holdingsAppliedSeqByPocket_[currentPocket] = initSeq;
+        fullAppliedSeqByPocket_[currentPocket] = initSeq;
+        fullBaseByPocket_[currentPocket] = true;
+        screenDataPocket_ = currentPocket;
+        lastOkMs_ = Date.now();
+        checkRemoteVersion_();
+        cachePocketData(currentData);
+        renderUI(currentData);
+        return;
+      }
+      if (!IS_GAS && apiCfg.url && apiCfg.token) {
+        var cached = loadLastDataCache_(currentPocket, Date.now());
+        if (cached) {
+          currentData = cached.data;
+          fullBaseByPocket_[currentPocket] = true;
+          screenDataPocket_ = currentPocket;
+          cachePocketData(currentData);
+          showingCachedData_ = true;
+          cacheSavedMs_ = cached.savedMs;
+          renderUI(currentData);
+        }
+      }
+      fetchLatestData(false);
     }
-    else fetchLatestData(false);
+    initAppOnLoad_();
     // 背景偷偷把其他錢袋的資料也先抓好，之後切換就能秒切畫面不用等
     setTimeout(prefetchOtherPockets, 1500);
     /* 自動刷新讀取伺服器快取 (試算表約每分鐘才更新一次)；手動按鈕才強制刷新 */
@@ -10961,10 +11791,27 @@ function buildMobileAppHtml(data, standalone) {
     }
     setInterval(function() {
       updateAutoBadge();
+      if (lastOkMs_ > 0 || showingCachedData_) {
+        updateFreshnessLabel_();
+      }
       if (canAutoRefresh()) refreshHoldings();
     }, 30000);
     document.addEventListener("visibilitychange", function() {
-      if (document.visibilityState === "visible" && canAutoRefresh()) refreshHoldings();
+      if (document.visibilityState === "hidden") {
+        flushPendingLastDataCache_();
+      } else if (document.visibilityState === "visible") {
+        updateAutoBadge();
+        if (lastOkMs_ > 0 || showingCachedData_) {
+          updateFreshnessLabel_();
+        }
+        if (canAutoRefresh()) refreshHoldings();
+      }
+    });
+    window.addEventListener("pagehide", function() {
+      flushPendingLastDataCache_();
+    });
+    window.addEventListener("pageshow", function(ev) {
+      if (ev && ev.persisted && canAutoRefresh()) refreshHoldings();
     });
   </script>
 </body>
