@@ -651,7 +651,7 @@ test("2-5 & 2-6 技術體檢表寫入讀取、回測 (MA10 vs MA20、定義 A vs
   assert.equal(c8Run.ok, true, "C8：單檔 null 或例外時，其他正常股票應照常完成");
   assert.equal(c8Run.count, 1, "C8：僅 2330 計算成功");
   assert.deepEqual(Array.from(c8Run.stalePreservedCodes).sort(), ["2382", "3167"], "C8：回傳 null 與拋出例外的標的皆應保留舊列");
-  assert.equal(countAtClearTime, 3, "C8：必須先把全部 3 檔資料計算準備完成後，才執行 clearContent");
+  assert.equal(countAtClearTime, 4, "C8：必須先把全部 3 檔個股與大盤 TSE000 資料計算準備完成後，才執行 clearContent");
   const c8Api = ctxPart.getMobileWatchlistData(true, "", "1");
   assert.ok(c8Api.diagnosis.holdings["3167"].updatedAt.includes("資料過期"), "C8：回傳 null 的 3167 舊列應標示資料過期");
   assert.ok(c8Api.diagnosis.watchlist["2382"].updatedAt.includes("資料過期"), "C8：拋出例外的 2382 舊列應標示資料過期");
@@ -1686,7 +1686,8 @@ test("s12b F-DIAG 第 2 輪修正 (D-a, D-b, 1~8)：大盤不補值、嚴格時�
   assert.equal(failTrigRun.retryCount, 0, "觸發器建立失敗時不得增加計數");
   assert.ok(failTrigRun.networkFailed.some((x) => x.startsWith("2330(")), "應分別記錄網路失敗");
   assert.ok(failTrigRun.emptyDataFailed.some((x) => x.startsWith("2382(")), "應分別記錄空資料失敗");
-  assert.equal(smS12b["技術體檢"]._data.length, 2, "全部目標失敗時必須保留原工作表不覆寫");
+  assert.equal(smS12b["技術體檢"]._data[1][0], "'2330", "全部個股失敗時必須保留原工作表的個股列不清空");
+  assert.equal(smS12b["技術體檢"]._data.length, 4, "原表頭 1 列 + 原個股 1 列 + 更新之大盤 2 列 = 4 列");
 
   // (b) 觸發器建立恢復正常：雖全部目標失敗 (all_targets_failed)，鎖釋放後仍安排第 1 次重跑 (retryCount = 1)
   trigCreateShouldFail = false;
@@ -5837,6 +5838,7 @@ test("s28c：collectFinMindIntel 部分失敗/402/NODATA 時沿用既有舊列�
 
 test("s28d：writeIntelPart_ 持鎖範圍內 carryOver、讀既有列失敗中止寫入（不清空不發 TG）、並行交錯寫入不覆蓋較新值，且其他呼叫端不受影響", () => {
   const env = loadBackend({
+    now: new Date("2026-12-06T21:30:00+08:00"),
     sheets: {
       持股: [
         ["表頭1"],

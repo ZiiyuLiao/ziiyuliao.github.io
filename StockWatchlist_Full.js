@@ -1,8 +1,8 @@
 // ==========================================
 // 全域設定區
 // ==========================================
-var APP_VERSION = "2026.12.09-10";
-var APP_FRONTEND_HASH = "91c106024b4bd54a";
+var APP_VERSION = "2026.12.09-14";
+var APP_FRONTEND_HASH = "3eec7aa73593d041";
 
 var CONFIG = {
   LIST_SHEET_NAME: "list",          // 自選股清單分頁名稱
@@ -5981,7 +5981,7 @@ function getMobileWatchlistData(forceRefresh, scope, pocketKey, sharedTargetsOpt
   });
   result.holdingCodes = holdingCodes;
   try { result.watchlist = readWatchlist_(ss, true); } catch (eWl) { result.watchlist = []; }
-  try { result.diagnosis = readDiagnosisForApi_(ss, result.stocks, result.watchlist); } catch (eDg) { result.diagnosis = { updatedAt: "", holdings: {}, watchlist: {} }; }
+  try { result.diagnosis = readDiagnosisForApi_(ss, result.stocks, result.watchlist); } catch (eDg) { result.diagnosis = { updatedAt: "", holdings: {}, watchlist: {}, market: {} }; }
   try { result.themes = buildThemesForApi_(ss, result.stocks, result.watchlist, stage2Targets); } catch (eTh) { result.themes = { items: [], confirmedThemes: [], themeStocks: {}, codeThemes: {} }; }
 
   if (holdingsOnly) {
@@ -6228,7 +6228,7 @@ function getMobileWatchlistDataCombined_(forceRefresh, scope) {
   try {
     result.diagnosis = readDiagnosisForApi_(ssCombined || SpreadsheetApp.getActiveSpreadsheet(), result.stocks, result.watchlist);
   } catch (eDgC) {
-    result.diagnosis = base.diagnosis || { updatedAt: "", holdings: {}, watchlist: {} };
+    result.diagnosis = base.diagnosis || { updatedAt: "", holdings: {}, watchlist: {}, market: {} };
   }
   try {
     result.themes = buildThemesForApi_(ssCombined || SpreadsheetApp.getActiveSpreadsheet(), result.stocks, result.watchlist, sharedTargets);
@@ -7989,6 +7989,7 @@ function buildKeyPriceRows_(data, filter, nowMs) {
   var diagRoot = (d.diagnosis && typeof d.diagnosis === "object") ? d.diagnosis : {};
   var diagHold = (diagRoot.holdings && typeof diagRoot.holdings === "object") ? diagRoot.holdings : {};
   var diagWatch = (diagRoot.watchlist && typeof diagRoot.watchlist === "object") ? diagRoot.watchlist : {};
+  var diagMarket = (diagRoot.market && typeof diagRoot.market === "object") ? diagRoot.market : {};
 
   var rawDataDate = String(diagRoot.dataDate || "").trim();
   if (!rawDataDate) {
@@ -7999,6 +8000,175 @@ function buildKeyPriceRows_(data, filter, nowMs) {
     });
   }
   var dataDateMd = toShortMd(rawDataDate);
+
+  // s35 §3 & s35b §1 (C1) / §8 (N1)：建立「大盤」區塊兩列（加權 TSE000、櫃買 OTC000），列出最近的破線或立線觸發價（≤／≥）與距離；
+  // N1：當 diagnosis.market 對兩檔都沒有資料（TSE000、OTC000 皆為空或未定義）時，marketRows 回傳 []，不顯示大盤區塊
+  var hasAnyMarketDiag = Boolean(
+    (diagMarket.TSE000 && typeof diagMarket.TSE000 === "object") ||
+    (diagMarket.OTC000 && typeof diagMarket.OTC000 === "object")
+  );
+  var marketDefs = [
+    { code: "TSE000", name: "加權指數", mktKey: "twse" },
+    { code: "OTC000", name: "櫃買指數", mktKey: "tpex" }
+  ];
+  var marketRows = [];
+  if (hasAnyMarketDiag) {
+    marketDefs.forEach(function(mDef, mIdx) {
+      var dg = diagMarket[mDef.code] || null;
+      var mktRtObj = (d.market && d.market[mDef.mktKey] && typeof d.market[mDef.mktKey] === "object") ? d.market[mDef.mktKey] : null;
+      var rtPRaw = mktRtObj && mktRtObj.price !== undefined && mktRtObj.price !== null && mktRtObj.price !== "-" ? mktRtObj.price : null;
+      var rtPNum = parsePosNum(rtPRaw);
+      var closePRaw = dg && dg.close !== undefined && dg.close !== null && dg.close !== "-" ? dg.close : null;
+      var closePNum = parsePosNum(closePRaw);
+      var curP = rtPNum !== null ? rtPNum : closePNum;
+      var curPRaw = rtPNum !== null ? rtPRaw : closePRaw;
+      var priceSource = rtPNum !== null ? "指數" : "收盤";
+      var isClosePrice = rtPNum === null;
+
+      var rDate = String((dg && (dg.date || dg.dataDate)) || rawDataDate || "").trim();
+      var rDateMd = toShortMd(rDate);
+      var rowStale = false;
+      if (!dg || dg.barSource === "資料未更新" || dg.barSource === "資料過期" || (dg.updatedAt && String(dg.updatedAt).indexOf("資料過期") !== -1)) {
+        rowStale = true;
+      } else if (rDate && todayUtc !== null) {
+        var rUtc = parseDateUtcMs(rDate);
+        if (rUtc === null || Math.floor((todayUtc - rUtc) / 86400000) > 4) rowStale = true;
+      }
+
+      var nd = (!rowStale && dg && dg.nextDay && typeof dg.nextDay === "object") ? dg.nextDay : null;
+      var bm = (nd && nd.breakMa && nd.breakMa.available) ? nd.breakMa : null;
+      var sm = (nd && nd.standMa && nd.standMa.available) ? nd.standMa : null;
+      var bmPrice = bm ? parsePosNum(bm.triggerPrice !== undefined && bm.triggerPrice !== null ? bm.triggerPrice : bm.rawThreshold) : null;
+      var smPrice = sm ? parsePosNum(sm.triggerPrice !== undefined && sm.triggerPrice !== null ? sm.triggerPrice : sm.rawThreshold) : null;
+      var atrVal = (nd && nd.atrRange && nd.atrRange.atr14 !== undefined && nd.atrRange.atr14 !== null)
+        ? parsePosNum(nd.atrRange.atr14)
+        : parsePosNum(dg && dg.atr14);
+
+      var chosenKind = ""; // "breakMa" | "standMa"
+      var targetPrice = null;
+      var otherLineText = "";
+      if (!rowStale && curP !== null && (bmPrice !== null || smPrice !== null)) {
+        if (bmPrice !== null && smPrice !== null) {
+          var pickBreak = false;
+          if (curP > bmPrice && curP >= smPrice) {
+            pickBreak = true;
+          } else if (curP <= bmPrice && curP < smPrice) {
+            pickBreak = false;
+          } else {
+            pickBreak = Math.abs(curP - bmPrice) <= Math.abs(smPrice - curP);
+          }
+          if (pickBreak) {
+            chosenKind = "breakMa";
+            targetPrice = bmPrice;
+            otherLineText = "立線 ≥ " + fmtPrice(smPrice, smPrice);
+          } else {
+            chosenKind = "standMa";
+            targetPrice = smPrice;
+            otherLineText = "破線 ≤ " + fmtPrice(bmPrice, bmPrice);
+          }
+        } else if (bmPrice !== null) {
+          chosenKind = "breakMa";
+          targetPrice = bmPrice;
+        } else {
+          chosenKind = "standMa";
+          targetPrice = smPrice;
+        }
+      }
+
+      var available = Boolean(!rowStale && chosenKind && targetPrice !== null && curP !== null);
+      var isBreakSide = chosenKind === "breakMa";
+      var rawDiff = null;
+      var diffPct = null;
+      var atrMult = null;
+      var status = "unavailable";
+      var chipClass = "pl-far";
+      var statusBadge = "資料未更新";
+      var targetPrefix = isBreakSide ? "破線 ≤" : "立線 ≥";
+      var reasonText = "";
+      var rawText = "";
+
+      if (available) {
+        rawDiff = isBreakSide ? (curP - targetPrice) : (targetPrice - curP);
+        diffPct = (Math.abs(rawDiff) / curP) * 100;
+        atrMult = (atrVal !== null && atrVal > 0) ? (rawDiff / atrVal) : null;
+        if (rawDiff <= 1e-9) {
+          status = "reached";
+          chipClass = isBreakSide ? "pl-exit-reached" : "pl-entry-reached";
+          statusBadge = isBreakSide ? "⚠ 已破線" : "⚑ 已立線";
+        } else if (atrMult !== null && atrMult <= 0.5 + 1e-9) {
+          status = "near";
+          chipClass = "pl-near";
+          statusBadge = (isBreakSide ? "接近破線" : "接近立線") + "・距 " + diffPct.toFixed(1) + "%";
+        } else {
+          status = "far";
+          chipClass = "pl-far";
+          statusBadge = (isBreakSide ? "距破線 " : "距立線 ") + diffPct.toFixed(1) + "%" + (atrMult !== null ? ("（" + atrMult.toFixed(2) + " ATR）") : "");
+        }
+        if (isBreakSide) {
+          var bDays = (bm && typeof bm.belowMaDaysToday === "number") ? bm.belowMaDaysToday : 0;
+          reasonText = bDays >= 2
+            ? "明日收盤觸發即破線成立（第 3 日）"
+            : (bDays === 1 ? "今日已連 1 日收在 MA20 下" : "明日 MA20 門檻");
+        } else {
+          reasonText = "明日 MA20 上揚門檻";
+        }
+        if (otherLineText) {
+          reasonText = reasonText ? (reasonText + "｜" + otherLineText) : otherLineText;
+        }
+        rawText = targetPrefix + " " + fmtPrice(targetPrice, targetPrice) + (reasonText ? ("（" + reasonText + "）") : "");
+      } else if (rowStale) {
+        rawText = rDateMd ? ("大盤資料未更新（資料日 " + rDateMd + "）") : "大盤資料未更新";
+        reasonText = rawText;
+        statusBadge = "資料未更新";
+      } else {
+        rawText = "無觸發價";
+        reasonText = rawText;
+        statusBadge = "無觸發價";
+      }
+
+      var defensePriceText = (!rowStale && dg && dg.defensePriceText && dg.defensePriceText !== "-")
+        ? (String(dg.defensePriceText).trim() + (dg.defenseDistText && dg.defenseDistText !== "-" ? ("（距 " + String(dg.defenseDistText).trim() + "）") : ""))
+        : "";
+
+      marketRows.push({
+        code: mDef.code,
+        name: String((dg && dg.name) || mDef.name).trim(),
+        role: "MARKET",
+        roleLabel: "大盤",
+        side: isBreakSide ? "exit" : "entry",
+        price: curP,
+        priceText: curP !== null ? fmtPrice(curPRaw, curP) : "-",
+        priceSource: priceSource,
+        isClosePrice: isClosePrice,
+        targetPrice: targetPrice,
+        targetPriceText: targetPrice !== null ? fmtPrice(targetPrice, targetPrice) : "-",
+        targetPrefix: targetPrefix,
+        available: available,
+        allOutOfLimit: false,
+        rawDiff: rawDiff,
+        diffPct: diffPct,
+        atr14: atrVal,
+        atrMult: atrMult,
+        status: status,
+        chipClass: chipClass,
+        statusBadge: statusBadge,
+        isTriggeredOrNear: false,
+        reason: reasonText,
+        levelTransition: "",
+        text: rawText,
+        volNote: "",
+        defensePriceText: defensePriceText,
+        plannedEntryPrice: null,
+        plannedEntryDiffText: "",
+        stale: rowStale,
+        dataDate: rDate,
+        dataDateMd: rDateMd,
+        diagKey: "market_" + mDef.code,
+        seqIdx: mIdx
+      });
+    });
+  }
+
   if (rawDataDate && todayUtc !== null) {
     var dataUtc = parseDateUtcMs(rawDataDate);
     if (dataUtc !== null && Math.floor((todayUtc - dataUtc) / 86400000) > 4) {
@@ -8007,6 +8177,7 @@ function buildKeyPriceRows_(data, filter, nowMs) {
         dataDate: rawDataDate,
         dataDateMd: dataDateMd,
         message: "技術體檢資料未更新（資料日 " + (dataDateMd || rawDataDate) + "）",
+        marketRows: marketRows,
         triggeredRows: [],
         allRows: []
       };
@@ -8273,6 +8444,7 @@ function buildKeyPriceRows_(data, filter, nowMs) {
     dataDate: rawDataDate,
     dataDateMd: dataDateMd,
     message: "",
+    marketRows: marketRows,
     triggeredRows: triggeredRows,
     allRows: allRows
   };
@@ -8427,6 +8599,17 @@ ${pwaHeadHtml}  <style>
       display: flex; flex-wrap: wrap; column-gap: 3px; row-gap: 1px; font-variant-numeric: tabular-nums;
     }
     .market-change span { white-space: nowrap; display: block; }
+    .market-card.clickable { cursor: pointer; }
+    .market-card.clickable:active { background: #1a1f2e; }
+    .market-diag {
+      font-size: 12px; font-weight: 700; margin-top: 3px; line-height: 1.2;
+      display: flex; flex-wrap: wrap; align-items: center; column-gap: 4px; row-gap: 1px;
+    }
+    .m-diag-tag { white-space: nowrap; display: inline-block; font-size: 12px; font-weight: 700; }
+    .m-diag-stand { color: #f87171; }
+    .m-diag-break { color: #4ade80; }
+    .m-diag-none { color: #94a3b8; }
+    .m-diag-stale { color: #f59e0b; }
     .market-sparkline { width: 30px; height: 24px; flex-shrink: 0; }
     .market-sparkline svg { width: 100%; height: 100%; overflow: visible; display: block; }
 
@@ -9042,7 +9225,11 @@ ${pwaHeadHtml}  <style>
     body.theme-paper .d-intel-badge.pod { color: #5b3fa0; }
     body.theme-paper .d-intel-list, body.theme-paper .d-intel-extra-list, body.theme-paper .d-intel-pod-list, body.theme-paper .d-intel-jump { border-top-color: #e6dabd; }
     body.theme-paper .btn-refresh:active, body.theme-paper .btn-more:active { background: #efe6d1; }
-    body.theme-paper .dense-stock-card:active, body.theme-paper .key-row:active { background: #f6efdc; }
+    body.theme-paper .dense-stock-card:active, body.theme-paper .key-row:active, body.theme-paper .market-card.clickable:active { background: #f6efdc; }
+    body.theme-paper .m-diag-stand { color: #a1402f; }
+    body.theme-paper .m-diag-break { color: #3f6b4a; }
+    body.theme-paper .m-diag-none { color: #75684a; }
+    body.theme-paper .m-diag-stale { color: #9a5b13; }
     /* ★ s29：淺色主題補齊情報頁 U6 樣式與觀察股附註 ★ */
     body.theme-paper .u6-highlights-title { color: #8a4b00; }
     body.theme-paper .u6-hl-row, body.theme-paper .u6-metric-line,
@@ -10532,31 +10719,101 @@ ${pwaHeadHtml}  <style>
       card.style.display = "block";
     }
 
-    /* ★ 階段 2 & 2-7 & 階段 U (U1~U3) & s27：持股卡體檢摘要、明日關鍵價彈窗與觀察清單頁籤渲染 ★ */
+    /* ★ 階段 2 & 2-7 & 階段 U (U1~U3) & s27 & s35：持股卡/大盤卡體檢摘要、明日關鍵價彈窗與觀察清單頁籤渲染 ★ */
+    function extractShortStandBreakNum_(statusStr, prefixChar) {
+      var s = String(statusStr || "").trim();
+      if (!s || s === "無") return 0;
+      var idx = s.indexOf(prefixChar);
+      if (idx === -1) return 0;
+      var rest = s.slice(idx + prefixChar.length);
+      var m = rest.match(/([123])/);
+      return m ? parseInt(m[1], 10) : 0;
+    }
+
+    function isMarketDiagRowStale_(dg, data) {
+      if (!dg || typeof dg !== "object") return true;
+      if (dg.barSource === "資料未更新" || dg.barSource === "資料過期") return true;
+      if (dg.updatedAt && String(dg.updatedAt).indexOf("資料過期") !== -1) return true;
+      var dObj = data || (typeof currentData !== "undefined" ? currentData : null);
+      var rDate = String(dg.date || dg.dataDate || (dObj && dObj.diagnosis && dObj.diagnosis.dataDate) || "").replace(/^'/, "").trim();
+      if (rDate) {
+        var mR = rDate.match(/^(\\d{4})[\\/\\-](\\d{1,2})[\\/\\-](\\d{1,2})/);
+        if (!mR) return true;
+        var rUtc = Date.UTC(parseInt(mR[1], 10), parseInt(mR[2], 10) - 1, parseInt(mR[3], 10));
+        var todayStr = "";
+        if (dObj && dObj.today && String(dObj.today).trim()) {
+          todayStr = getTaipeiTodayDateKey_(dObj.today);
+        } else if (dObj && dObj.now) {
+          var parsedNow = typeof dObj.now === "number" ? dObj.now : Date.parse(String(dObj.now));
+          if (!isNaN(parsedNow)) {
+            var twNow = new Date(parsedNow + 8 * 3600000);
+            todayStr = twNow.getUTCFullYear() + "/" + ("0" + (twNow.getUTCMonth() + 1)).slice(-2) + "/" + ("0" + twNow.getUTCDate()).slice(-2);
+          }
+        }
+        if (!todayStr) todayStr = getTaipeiTodayDateKey_();
+        var mT = String(todayStr || "").match(/^(\\d{4})[\\/\\-](\\d{1,2})[\\/\\-](\\d{1,2})/);
+        if (mT) {
+          var tUtc = Date.UTC(parseInt(mT[1], 10), parseInt(mT[2], 10) - 1, parseInt(mT[3], 10));
+          if (Math.floor((tUtc - rUtc) / 86400000) > 4) return true;
+        }
+      }
+      return false;
+    }
+
+    function buildMarketCardDiagBadgeHtml_(dg, data) {
+      if (isMarketDiagRowStale_(dg, data)) {
+        return '<div class="market-diag"><span class="m-diag-tag m-diag-stale">⚠️ 未更新</span></div>';
+      }
+      var sNum = extractShortStandBreakNum_(dg.standStatus, "立");
+      var bNum = extractShortStandBreakNum_(dg.breakStatus, "破");
+      var tags = [];
+      if (sNum > 0) {
+        tags.push('<span class="m-diag-tag m-diag-stand">🔴 立' + sNum + '</span>');
+      } else if (dg.standStatus && dg.standStatus !== "無") {
+        tags.push('<span class="m-diag-tag m-diag-stand">🔴 ' + esc(String(dg.standStatus).split("（")[0].split("(")[0].split(" ").join("")) + '</span>');
+      }
+      if (bNum > 0) {
+        tags.push('<span class="m-diag-tag m-diag-break">🟢 破' + bNum + '</span>');
+      } else if (dg.breakStatus && dg.breakStatus !== "無") {
+        tags.push('<span class="m-diag-tag m-diag-break">🟢 ' + esc(String(dg.breakStatus).split("（")[0].split("(")[0].split(" ").join("")) + '</span>');
+      }
+      if (!tags.length) {
+        tags.push('<span class="m-diag-tag m-diag-none">⚪ 無訊號</span>');
+      }
+      return '<div class="market-diag">' + tags.join("") + '</div>';
+    }
+
     function buildHoldingDiagHtml_(dg, scopeKey, meta) {
       if (!dg) return "";
       var dKey = String(scopeKey || ("dg_" + (dg.scopeType || "hold") + "_" + (dg.code || "")));
       var mName = (meta && meta.name) || dg.name || dg.code || "";
       var mCode = (meta && meta.code) || dg.code || "";
       var mPocket = (meta && meta.pocketLabel) || "";
-      var modalTitle = (mName || mCode) + (mCode ? ("（" + mCode + "）") : "") + (mPocket ? ("・" + mPocket) : "");
+      var isIndexDiag = Boolean((meta && meta.isIndex) || dg.scopeType === "大盤" || mCode === "TSE000" || mCode === "OTC000");
+      var dDateStr = String(dg.date || dg.dataDate || "").replace(/^'/, "").trim();
+      var modalTitle = isIndexDiag
+        ? ((mName || mCode) + (mCode ? ("（" + mCode + (dDateStr ? ("・資料日 " + dDateStr) : "") + "）") : (dDateStr ? ("（資料日 " + dDateStr + "）") : "")))
+        : ((mName || mCode) + (mCode ? ("（" + mCode + "）") : "") + (mPocket ? ("・" + mPocket) : ""));
+
+      var isStaleRow = isIndexDiag
+        ? isMarketDiagRowStale_(dg, meta && meta.data)
+        : (dg.barSource === "資料未更新" || dg.barSource === "資料過期" || (dg.updatedAt && String(dg.updatedAt).indexOf("資料過期") !== -1));
 
       var badges = [];
       // U1：立（正向）用 🔴 紅、破（負向）用 🟢 綠；文字色維持紅立綠破
-      if (dg.standStatus && dg.standStatus !== "無") {
+      if (!(isIndexDiag && isStaleRow) && dg.standStatus && dg.standStatus !== "無") {
         badges.push('<span class="chip chip-off" style="color:#ef4444;border-color:rgba(239,68,68,0.4)">🔴 ' + esc(dg.standStatus) + '</span>');
       }
-      if (dg.breakStatus && dg.breakStatus !== "無") {
+      if (!(isIndexDiag && isStaleRow) && dg.breakStatus && dg.breakStatus !== "無") {
         badges.push('<span class="chip chip-verify" style="color:#22c55e;border-color:rgba(34,197,94,0.4)">🟢 ' + esc(dg.breakStatus) + '</span>');
       }
       if (!badges.length) {
         badges.push('<span class="chip">⚪ 無立破訊號</span>');
       }
       // U3：「★ 強於大盤」精簡標籤與立破燈號同一排；RS 5日/20日數字移到細項彈窗
-      if (dg.rsText && dg.rsText.indexOf("★") !== -1) {
+      if (!isIndexDiag && dg.rsText && dg.rsText.indexOf("★") !== -1) {
         badges.push('<span class="chip text-up" style="color:#ef4444;border-color:rgba(239,68,68,0.4)">★ 強於大盤</span>');
       }
-      var isStaleRow = dg.barSource === "資料未更新" || dg.barSource === "資料過期" || (dg.updatedAt && String(dg.updatedAt).indexOf("資料過期") !== -1);
       var divDetailLines = [];
       if (!isStaleRow && Array.isArray(dg.divergenceActive) && dg.divergenceActive.length > 0) {
         dg.divergenceActive.forEach(function(dv) {
@@ -10578,38 +10835,69 @@ ${pwaHeadHtml}  <style>
           if (!isFinite(pPriceN) || pPriceN <= 0 || !isFinite(ageN) || ageN < 0 || !isFinite(atrDistN) || atrDistN < 0) return;
           var isDbl = Boolean(dv.double) || (orderedR.indexOf("KD") !== -1 && orderedR.indexOf("OSC") !== -1);
           var divTypeLabel = dv.side + "背離 " + (isDbl ? "KD+OSC 雙重" : orderedR.join("+"));
-          badges.push('<span class="chip" style="color:#94a3b8;border-color:rgba(148,163,184,0.35)">' + esc("參考｜" + divTypeLabel) + '</span>');
+          var refChipHtml = '<span class="chip" style="color:#94a3b8;border-color:rgba(148,163,184,0.35)">' + esc("參考｜" + divTypeLabel) + '</span>';
+          badges.push(refChipHtml);
           var rawPDate = String(dv.pivotDate || "");
           var mPDate = rawPDate.match(/^\\d{4}[\\/\\-](\\d{2})[\\/\\-](\\d{2})$/);
           var shortPDate = mPDate ? (mPDate[1] + "/" + mPDate[2]) : rawPDate;
           var pivotLabel = dv.side === "底" ? "波段低" : "波段高";
           var detailStr = divTypeLabel + "｜" + pivotLabel + " " + shortPDate + " " + pPriceN.toFixed(2) + "｜確認後第 " + Math.round(ageN) + " 日｜距波段點 " + atrDistN.toFixed(2) + " ATR";
-          divDetailLines.push('<div>📐 背離（參考）：' + esc(detailStr) + '</div>');
+          divDetailLines.push('<div>📐 背離（參考）：' + esc(detailStr) + (isIndexDiag ? (' ' + refChipHtml) : '') + '</div>');
         });
         if (divDetailLines.length > 0) {
           divDetailLines.push('<div>回測期間看不出穩定預測力，不列入立破分級</div>');
         }
       }
-      if (dg.defensePriceText && dg.defensePriceText !== "-") {
+      if (!(isIndexDiag && isStaleRow) && dg.defensePriceText && dg.defensePriceText !== "-") {
         badges.push('<span class="d-sub-item">防守 <b>' + esc(dg.defensePriceText) + '</b>（距 <b>' + esc(dg.defenseDistText || "-") + '</b>）</span>');
       }
       // s28：卡片燈號列不再輸出「明日 出場／入場」（改由現價／收盤價旁標籤顯示，完整內容留在細項視窗）
-      var nd = dg.nextDay || null;
+      var nd = (!isStaleRow && dg.nextDay) ? dg.nextDay : null;
       if (dg.barSource === "盤中報價補值" && !isStaleRow) {
         badges.push('<span class="d-sub-item" style="color:#60a5fa">📌 盤中報價補值</span>');
       } else if (isStaleRow) {
         badges.push('<span class="d-sub-item" style="color:#f59e0b">⚠️ 資料未更新</span>');
       }
 
-      // s27：成立原因、RS 5日/20日完整數字、有效背離參考細項、明日關鍵價細項皆放進彈出視窗
-      var rsDetailTxt = (dg.rsText && dg.rsText !== "-") ? dg.rsText : "不可用";
+      // s27 & s35：成立原因、指標、有效背離參考細項、防守價、明日關鍵價細項皆放進彈出視窗
+      var rsDetailTxt = isIndexDiag ? "—" : ((dg.rsText && dg.rsText !== "-") ? dg.rsText : "不可用");
       var detailLines = [];
-      detailLines.push('<div>📌 成立原因：' + esc(dg.signalReasons || "無特殊訊號") + '</div>');
+      if (isIndexDiag) {
+        var stStandTxt = (!isStaleRow && dg.standStatus && dg.standStatus !== "無") ? ("🔴 " + dg.standStatus) : "無";
+        var stBreakTxt = (!isStaleRow && dg.breakStatus && dg.breakStatus !== "無") ? ("🟢 " + dg.breakStatus) : "無";
+        detailLines.push('<div>🚦 三立三破：' + esc(stStandTxt + " ／ " + stBreakTxt) + '</div>');
+      }
+      detailLines.push('<div>📌 成立原因：' + esc((isIndexDiag && isStaleRow) ? "資料未更新" : (dg.signalReasons || "無特殊訊號")) + '</div>');
+      if (isIndexDiag) {
+        var maAlignTxt = isStaleRow ? "-" : (dg.maAlignment || (dg.ma && dg.ma.alignment) || "-");
+        var maParts = [];
+        if (!isStaleRow) {
+          var fMa = function(v) { return (v !== null && v !== undefined && v !== "" && !isNaN(Number(v))) ? Number(Number(v).toFixed(2)) : null; };
+          var vMa5 = fMa(dg.ma5 !== undefined ? dg.ma5 : (dg.ma && dg.ma.ma5));
+          var vMa10 = fMa(dg.ma10 !== undefined ? dg.ma10 : (dg.ma && dg.ma.ma10));
+          var vMa20 = fMa(dg.ma20 !== undefined ? dg.ma20 : (dg.ma && dg.ma.ma20));
+          var vMa60 = fMa(dg.ma60 !== undefined ? dg.ma60 : (dg.ma && dg.ma.ma60));
+          if (vMa5 !== null) maParts.push("MA5 " + vMa5);
+          if (vMa10 !== null) maParts.push("MA10 " + vMa10);
+          if (vMa20 !== null) maParts.push("MA20 " + vMa20);
+          if (vMa60 !== null) maParts.push("MA60 " + vMa60);
+        }
+        detailLines.push('<div>📈 均線排列：' + esc(maAlignTxt + (maParts.length ? ("（" + maParts.join(" / ") + "）") : "")) + '</div>');
+        var kdValTxt = isStaleRow ? "-" : (dg.kd || dg.kdText || "-");
+        var macdValTxt = isStaleRow ? "-" : (dg.macd || dg.macdText || "-");
+        detailLines.push('<div>📉 技術指標：KD ' + esc(kdValTxt) + ' ｜ MACD ' + esc(macdValTxt) + '</div>');
+        var defValTxt = (!isStaleRow && dg.defensePriceText && dg.defensePriceText !== "-")
+          ? (dg.defensePriceText + (dg.defenseDistText && dg.defenseDistText !== "-" ? ("（距 " + dg.defenseDistText + "）") : ""))
+          : "無";
+        detailLines.push('<div>🛡️ 防守價：' + esc(defValTxt) + '</div>');
+      }
       detailLines.push('<div>📊 相對強弱 RS：' + esc(rsDetailTxt) + '</div>');
       if (divDetailLines.length > 0) {
         divDetailLines.forEach(function(dl) { detailLines.push(dl); });
       }
-      if (nd) {
+      if (isStaleRow && isIndexDiag) {
+        detailLines.push('<div style="color:#f59e0b;margin-top:4px">⚠️ 大盤資料未更新' + (dDateStr ? ('（資料日 ' + esc(dDateStr) + '）') : '') + '</div>');
+      } else if (nd) {
         detailLines.push('<div class="dd-sec-head">🎯 明日關鍵價（' + esc(nd.conditionNote || "條件價格，假設明日收盤之觸發條件，非預測") + '）</div>');
         if (nd.nearestExit && nd.nearestExit.text) {
           detailLines.push('<div>・最近出場價：' + esc(nd.nearestExit.text) + '</div>');
@@ -10646,6 +10934,47 @@ ${pwaHeadHtml}  <style>
       );
 
       return '<div class="d-diag-row">' + badges.join("") + '</div>';
+    }
+
+    function registerMarketDiagDetails_(data) {
+      var diagMkt = (data && data.diagnosis && data.diagnosis.market) || {};
+      var hasAnyMarketDiag = Boolean(
+        (diagMkt.TSE000 && typeof diagMkt.TSE000 === "object") ||
+        (diagMkt.OTC000 && typeof diagMkt.OTC000 === "object")
+      );
+      if (!hasAnyMarketDiag) {
+        delete diagDetailsMap_["market_TSE000"];
+        delete diagDetailsMap_["market_OTC000"];
+        return;
+      }
+      var fallbackDate = (data && data.diagnosis && data.diagnosis.dataDate) || "";
+      var defs = [
+        { code: "TSE000", name: "加權指數" },
+        { code: "OTC000", name: "櫃買指數" }
+      ];
+      defs.forEach(function(def) {
+        var dg = diagMkt[def.code] || {
+          code: def.code,
+          name: def.name,
+          scopeType: "大盤",
+          date: fallbackDate,
+          barSource: "資料未更新",
+          standStatus: "無",
+          breakStatus: "無",
+          signalReasons: "資料未更新",
+          defensePriceText: "-",
+          defenseDistText: "-",
+          rsText: "—",
+          nextDay: null,
+          divergenceActive: []
+        };
+        buildHoldingDiagHtml_(dg, "market_" + def.code, {
+          name: dg.name || def.name,
+          code: def.code,
+          isIndex: true,
+          data: data
+        });
+      });
     }
 
     function renderWatchlist(data) {
@@ -11929,7 +12258,7 @@ ${pwaHeadHtml}  <style>
       renderKeyPrices(currentData);
     }
     function renderKeyPriceRowHtml_(r) {
-      var roleCls = r.role === "HOLD" ? "u6-role-hold" : "u6-role-watch";
+      var roleCls = r.role === "HOLD" ? "u6-role-hold" : (r.role === "WATCH" ? "u6-role-watch" : "u6-role-other");
       var chipCls = r.chipClass || "pl-far";
       if (!r.chipClass) {
         if (r.status === "reached") {
@@ -11988,7 +12317,9 @@ ${pwaHeadHtml}  <style>
 
       var res = typeof buildKeyPriceRows_ === "function"
         ? buildKeyPriceRows_(data, selectedKeyFilter)
-        : { stale: false, dataDateMd: "", triggeredRows: [], allRows: [] };
+        : { stale: false, dataDateMd: "", marketRows: [], triggeredRows: [], allRows: [] };
+
+      registerMarketDiagDetails_(data);
 
       // B9：以每一列自己的 r.diagKey 註冊細項，且每次都用目前資料覆寫，不沿用舊的細項
       var diagHold = (data && data.diagnosis && data.diagnosis.holdings) || {};
@@ -12022,8 +12353,16 @@ ${pwaHeadHtml}  <style>
         headEl.innerHTML = '<div class="key-page-title">明日關鍵價</div><div class="key-page-sub">' + dateNote + '</div>';
       }
 
+      var mRows = Array.isArray(res.marketRows) ? res.marketRows : [];
+      var marketHtml = mRows.length
+        ? ('<div class="key-sec">' +
+            '<div class="key-sec-title"><span>📊 大盤</span><span style="font-size:12px;font-weight:600;color:#94a3b8">' + mRows.length + ' 項</span></div>' +
+            mRows.map(renderKeyPriceRowHtml_).join("") +
+          '</div>')
+        : "";
+
       if (res.stale) {
-        listEl.innerHTML = '<div class="empty-box">' + esc(res.message || ("技術體檢資料未更新（資料日 " + (res.dataDateMd || "") + "）")) + '</div>';
+        listEl.innerHTML = marketHtml + '<div class="empty-box">' + esc(res.message || ("技術體檢資料未更新（資料日 " + (res.dataDateMd || "") + "）")) + '</div>';
         return;
       }
 
@@ -12041,7 +12380,7 @@ ${pwaHeadHtml}  <style>
           : '<div class="empty-box">目前篩選條件下尚無關鍵價資料</div>') +
       '</div>';
 
-      listEl.innerHTML = trigHtml + allHtml;
+      listEl.innerHTML = marketHtml + trigHtml + allHtml;
     }
 
     function updateFreshnessLabel_(nowMsOpt) {
@@ -12382,17 +12721,33 @@ ${pwaHeadHtml}  <style>
 
       renderTodayPnlChart(data);
 
+      registerMarketDiagDetails_(data);
+      var diagMarketMap = (data && data.diagnosis && data.diagnosis.market) || {};
+      var hasAnyMarketDiag = Boolean(
+        (diagMarketMap.TSE000 && typeof diagMarketMap.TSE000 === "object") ||
+        (diagMarketMap.OTC000 && typeof diagMarketMap.OTC000 === "object")
+      );
       var mb = document.getElementById("market-banner");
       var mHtml = "";
       if (data.market && data.market.twse) {
         var m1 = data.market.twse;
         var c1 = m1.isUp ? "text-up" : (m1.isDown ? "text-down" : "text-flat");
-        mHtml += '<div class="market-card"><div class="market-info"><div class="market-title">加權指數</div><div class="market-value ' + c1 + '">' + esc(m1.price) + '</div><div class="market-change ' + c1 + '"><span>' + esc(m1.highLow) + '</span><span>(' + esc(m1.rate) + ')</span></div></div><div class="market-sparkline">' + renderSparkline(m1.trend, m1.refPrice, m1.isUp, m1.isDown) + '</div></div>';
+        var dgTse = diagMarketMap["TSE000"] || null;
+        var b1Html = hasAnyMarketDiag ? buildMarketCardDiagBadgeHtml_(dgTse, data) : "";
+        var tseAttr = hasAnyMarketDiag
+          ? ' class="market-card clickable" data-code="TSE000" data-diag-key="market_TSE000" role="button" tabindex="0" onclick="showDiagDetail(&quot;market_TSE000&quot;)"'
+          : ' class="market-card"';
+        mHtml += '<div' + tseAttr + '><div class="market-info"><div class="market-title">加權指數</div><div class="market-value ' + c1 + '">' + esc(m1.price) + '</div><div class="market-change ' + c1 + '"><span>' + esc(m1.highLow) + '</span><span>(' + esc(m1.rate) + ')</span></div>' + b1Html + '</div><div class="market-sparkline">' + renderSparkline(m1.trend, m1.refPrice, m1.isUp, m1.isDown) + '</div></div>';
       }
       if (data.market && data.market.tpex) {
         var m2 = data.market.tpex;
         var c2 = m2.isUp ? "text-up" : (m2.isDown ? "text-down" : "text-flat");
-        mHtml += '<div class="market-card"><div class="market-info"><div class="market-title">櫃買指數</div><div class="market-value ' + c2 + '">' + esc(m2.price) + '</div><div class="market-change ' + c2 + '"><span>' + esc(m2.highLow) + '</span><span>(' + esc(m2.rate) + ')</span></div></div><div class="market-sparkline">' + renderSparkline(m2.trend, m2.refPrice, m2.isUp, m2.isDown) + '</div></div>';
+        var dgOtc = diagMarketMap["OTC000"] || null;
+        var b2Html = hasAnyMarketDiag ? buildMarketCardDiagBadgeHtml_(dgOtc, data) : "";
+        var otcAttr = hasAnyMarketDiag
+          ? ' class="market-card clickable" data-code="OTC000" data-diag-key="market_OTC000" role="button" tabindex="0" onclick="showDiagDetail(&quot;market_OTC000&quot;)"'
+          : ' class="market-card"';
+        mHtml += '<div' + otcAttr + '><div class="market-info"><div class="market-title">櫃買指數</div><div class="market-value ' + c2 + '">' + esc(m2.price) + '</div><div class="market-change ' + c2 + '"><span>' + esc(m2.highLow) + '</span><span>(' + esc(m2.rate) + ')</span></div>' + b2Html + '</div><div class="market-sparkline">' + renderSparkline(m2.trend, m2.refPrice, m2.isUp, m2.isDown) + '</div></div>';
       }
       if (data.market && data.market.vix) {
         var m3 = data.market.vix;
@@ -16143,10 +16498,55 @@ function fmtTickPrice_(p) {
 }
 
 /**
- * 2-7 純函式：明日關鍵價（條件價格，非預測）
+ * s35b §1 (C1) 純函式：大盤指數固定 0.01 格點換算（整數分 cent 運算，無漲跌停限制）
+ * - dir = "down" / "<" / "exit"：取嚴格小於 X 的最大 0.01 倍數（例如 100.54789 -> 100.54、100.55 -> 100.54）
+ * - dir = "up"   / ">" / "entry"：取嚴格大於 X 的最小 0.01 倍數（例如 100.54123 -> 100.55、100.55 -> 100.56）
+ */
+function roundToIndexGrid_(x, dir) {
+  if (x === null || x === undefined || x === "" || typeof x === "boolean") return null;
+  var val = typeof x === "number" ? x : parseFloat(String(x).replace(/,/g, ""));
+  if (typeof val !== "number" || !isFinite(val) || val <= 0) return null;
+  var mode = String(dir || "down").toLowerCase();
+  var isStrictUp = (mode === "up" || mode === ">" || mode === "entry" || mode === "above" || mode === "strict_up");
+  var rawCents = val * 100;
+  var nearInt = Math.round(rawCents);
+  var isExactCent = Math.abs(rawCents - nearInt) < 1e-7;
+  if (!isStrictUp) {
+    var maxCent = isExactCent ? (nearInt - 1) : Math.floor(rawCents);
+    if (maxCent < 1) return null;
+    return Number((maxCent / 100).toFixed(2));
+  } else {
+    var minCent = isExactCent ? (nearInt + 1) : Math.ceil(rawCents);
+    if (minCent < 1) minCent = 1;
+    return Number((minCent / 100).toFixed(2));
+  }
+}
+
+/**
+ * s35b §3 (C3) & §5 (H2) 純函式：將大盤指數原始成交值（百萬元）轉為「億元」顯示字串
+ * - 數值 = 百萬元 ÷ 100，加千分位、取到小數 1 位（例如 384260 -> "3,842.6"）
+ * - isCeilToTenth === true（立勢需要的量門檻）：無條件進位到 0.1 億（Math.ceil(rawYi * 10 - 1e-9) / 10）
+ */
+function formatIndexVolYi_(valInMillion, isCeilToTenth) {
+  if (valInMillion === null || valInMillion === undefined || valInMillion === "" || typeof valInMillion === "boolean") return "-";
+  var v = typeof valInMillion === "number" ? valInMillion : parseFloat(String(valInMillion).replace(/,/g, ""));
+  if (typeof v !== "number" || !isFinite(v) || v < 0) return "-";
+  var yi = v / 100;
+  var roundedYi = isCeilToTenth
+    ? (v === 0 ? 0 : (Math.ceil(yi * 10 - 1e-9) / 10))
+    : (Math.round(yi * 10) / 10);
+  var fixed = roundedYi.toFixed(1);
+  var parts = fixed.split(".");
+  parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return parts.join(".");
+}
+
+/**
+ * 2-7 & s35 / s35b 純函式：明日關鍵價（條件價格，非預測）
+ * - s35 §1 & s35b §1 (C1) / §5 (H2)：當 opts.isIndex === true（或代號為 TSE000 / OTC000）時，視為固定 0.01 格點（roundToIndexGrid_ 嚴格小於／嚴格大於，顯示為 ≤ X 或 ≥ X），分級變化直接代入 bestExitPrice，且不套用 ±10% 漲跌停檢查（outOfLimit 一律為 false）；量的顯示文字使用「億元」（百萬元 ÷ 100，加千分位、取小數 1 位，立勢需要量無條件進位到 0.1 億；內部數值與比值維持百萬元不變）
  * @param {Array<Array>} bars - 截至今日之 OHLCV 陣列 [[date, open, high, low, close, vol], ...]
  * @param {Object} [diag] - 選填之已計算指標物件 { code, ma, vol, pivots, atr, signal }
- * @param {Object} [opts] - 選填 { code, isEtf, entryPrice, signalCfg }
+ * @param {Object} [opts] - 選填 { code, isEtf, isIndex, volUnit, entryPrice, signalCfg }
  */
 function computeNextDayLevels_(bars, diag, opts) {
   opts = opts || {};
@@ -16170,21 +16570,41 @@ function computeNextDayLevels_(bars, diag, opts) {
   }, CONFIG.SIGNAL || {}, opts.signalCfg || {});
 
   var code = String(opts.code !== undefined ? opts.code : (diag.code || "")).trim();
-  var isEtf = typeof opts.isEtf === "boolean" ? opts.isEtf : /^00/.test(code);
+  var upperCode = code.toUpperCase();
+  var isIndex = typeof opts.isIndex === "boolean"
+    ? opts.isIndex
+    : (upperCode === "TSE000" || upperCode === "OTC000");
+  var isEtf = !isIndex && (typeof opts.isEtf === "boolean" ? opts.isEtf : /^00/.test(code));
+  var volUnit = typeof opts.volUnit === "string" && opts.volUnit.trim()
+    ? opts.volUnit.trim()
+    : (isIndex ? "億元" : "張");
+  if (isIndex && volUnit === "百萬元") volUnit = "億元";
+  var fmtVolDisp = function(rawVal, isCeilReq) {
+    if (isIndex && volUnit === "億元") return formatIndexVolYi_(rawVal, isCeilReq);
+    return String(rawVal);
+  };
 
   var maInfo = diag.ma || computeMAIndicators_(bars);
   var pivots = diag.pivots || findPivots_(bars, cfg.PIVOT_BARS, cfg.PIVOT_BARS);
   var atrInfo = diag.atr || computeATR_(bars, 14);
   var sig = diag.signal || computeThreeBreakStand_(bars, cfg, { ma: maInfo, pivots: pivots, atr: atrInfo });
 
-  // 漲跌停（今日收盤 ±10% 原始邊界與合法價位換算）
-  var rawLimitUp = Number((close * 1.10).toFixed(6));
-  var rawLimitDown = Number((close * 0.90).toFixed(6));
-  var limitUpPrice = roundToTick_(rawLimitUp, "lte", isEtf);
-  var limitDownPrice = roundToTick_(rawLimitDown, "gte", isEtf);
+  var roundTriggerPrice = function(rawVal, dir) {
+    if (rawVal === null || rawVal === undefined || typeof rawVal !== "number" || !isFinite(rawVal) || rawVal <= 0) return null;
+    if (isIndex) return roundToIndexGrid_(rawVal, dir);
+    return roundToTick_(rawVal, dir, isEtf);
+  };
+  var downOp = "≤";
+  var upOp = "≥";
+
+  // 漲跌停（今日收盤 ±10% 原始邊界與合法價位換算；大盤指數無漲跌停）
+  var rawLimitUp = isIndex ? null : Number((close * 1.10).toFixed(6));
+  var rawLimitDown = isIndex ? null : Number((close * 0.90).toFixed(6));
+  var limitUpPrice = isIndex ? null : roundToTick_(rawLimitUp, "lte", isEtf);
+  var limitDownPrice = isIndex ? null : roundToTick_(rawLimitDown, "gte", isEtf);
 
   var checkLimit = function(trigPrice) {
-    if (trigPrice === null || trigPrice === undefined || !isFinite(trigPrice)) {
+    if (isIndex || trigPrice === null || trigPrice === undefined || !isFinite(trigPrice)) {
       return { outOfLimit: false, limitNote: "" };
     }
     var belowDown = (trigPrice < rawLimitDown - 1e-9) || (limitDownPrice !== null && trigPrice < limitDownPrice - 1e-9);
@@ -16241,7 +16661,7 @@ function computeNextDayLevels_(bars, diag, opts) {
     var nextBelowDays = belowToday + 1;
     var willConfirm = nextBelowDays >= cfg.BREAK_MA_DAYS;
 
-    var trigBreakMa = roundToTick_(s19Avg, "down", isEtf);
+    var trigBreakMa = roundTriggerPrice(s19Avg, "down");
     var limBMa = checkLimit(trigBreakMa, "down");
     var bMaDayNote = "";
     if (belowToday === 2) {
@@ -16252,7 +16672,7 @@ function computeNextDayLevels_(bars, diag, opts) {
       bMaDayNote = "今日已連 " + belowToday + " 日收在 MA20 之下，明日觸發為第 " + nextBelowDays + " 日（未滿 3 日）";
     }
     var bMaTxt = trigBreakMa !== null
-      ? ("≤ " + fmtTickPrice_(trigBreakMa) + "（門檻 < " + s19Avg.toFixed(2) + "；" + bMaDayNote + (limBMa.outOfLimit ? "；" + limBMa.limitNote : "") + "）")
+      ? (downOp + " " + fmtTickPrice_(trigBreakMa) + "（門檻 < " + s19Avg.toFixed(2) + "；" + bMaDayNote + (limBMa.outOfLimit ? "；" + limBMa.limitNote : "") + "）")
       : "不可用";
 
     breakMa = {
@@ -16270,10 +16690,10 @@ function computeNextDayLevels_(bars, diag, opts) {
     };
 
     var rawStandMa = Math.max(s19Avg, deduct20);
-    var trigStandMa = roundToTick_(rawStandMa, "up", isEtf);
+    var trigStandMa = roundTriggerPrice(rawStandMa, "up");
     var limSMa = checkLimit(trigStandMa, "up");
     var sMaTxt = trigStandMa !== null
-      ? ("≥ " + fmtTickPrice_(trigStandMa) + "（門檻 > " + rawStandMa.toFixed(2) + "，由明日MA20均價 " + s19Avg.toFixed(2) + " 與扣抵價 c[t-19]=" + deduct20.toFixed(2) + " 取大" + (limSMa.outOfLimit ? "；" + limSMa.limitNote : "") + "）")
+      ? (upOp + " " + fmtTickPrice_(trigStandMa) + "（門檻 > " + rawStandMa.toFixed(2) + "，由明日MA20均價 " + s19Avg.toFixed(2) + " 與扣抵價 c[t-19]=" + deduct20.toFixed(2) + " 取大" + (limSMa.outOfLimit ? "；" + limSMa.limitNote : "") + "）")
       : "不可用";
 
     standMa = {
@@ -16322,8 +16742,9 @@ function computeNextDayLevels_(bars, diag, opts) {
   };
   if (nextMaxVolBar) {
     var rawBVol = nextMaxVolBar.low;
-    var trigBVol = roundToTick_(rawBVol, "down", isEtf);
+    var trigBVol = roundTriggerPrice(rawBVol, "down");
     var limBVol = checkLimit(trigBVol, "down");
+    var maxVolDisp = fmtVolDisp(nextMaxVolBar.volume, false);
     breakVolLow = {
       available: trigBVol !== null,
       rawThreshold: rawBVol,
@@ -16332,12 +16753,12 @@ function computeNextDayLevels_(bars, diag, opts) {
       outOfLimit: limBVol.outOfLimit,
       limitNote: limBVol.limitNote,
       text: trigBVol !== null
-        ? ("≤ " + fmtTickPrice_(trigBVol) + "（門檻 < " + rawBVol.toFixed(2) + "，" + nextMaxVolBar.date + " 最大量 " + nextMaxVolBar.volume + " 張低點" + (limBVol.outOfLimit ? "；" + limBVol.limitNote : "") + "）")
+        ? (downOp + " " + fmtTickPrice_(trigBVol) + "（門檻 < " + rawBVol.toFixed(2) + "，" + nextMaxVolBar.date + " 最大量 " + maxVolDisp + " " + volUnit + "低點" + (limBVol.outOfLimit ? "；" + limBVol.limitNote : "") + "）")
         : "不可用"
     };
   }
 
-  // 4. 立勢需要的量：V >= 1.3 * (最近 4 日量加總 + V) / 5 => V >= 0.26 * 最近 4 日量加總 / 0.74（張，無條件進位）
+  // 4. 立勢需要的量：V >= 1.3 * (最近 4 日量加總 + V) / 5 => V >= 0.26 * 最近 4 日量加總 / 0.74（無條件進位）
   // s13b #3：null、空字串、非數字皆視為「量資料不可用」（絕不以 Number() 轉成 0）
   var parseBarVol_ = function(rawV) {
     if (rawV === null || rawV === undefined || rawV === "" || typeof rawV === "boolean") return null;
@@ -16388,8 +16809,12 @@ function computeNextDayLevels_(bars, diag, opts) {
       }
     }
   }
+  var standVolReqDisp = standVolRequired !== null
+    ? ((isIndex && volUnit === "億元") ? formatIndexVolYi_(rawStandVol !== null ? rawStandVol : standVolRequired, true) : String(standVolRequired))
+    : "-";
+  var sum4VolDisp = sum4Vol !== null ? fmtVolDisp(sum4Vol, false) : "-";
   var standVolText = standVolRequired !== null
-    ? (standVolRequired + " 張（近 4 日量合計 " + sum4Vol + " 張）")
+    ? (standVolReqDisp + " " + volUnit + "（近 4 日量合計 " + sum4VolDisp + " " + volUnit + "）")
     : (n < 4 ? "不可用（量資料不足，未滿 4 根）" : "不可用（量資料不足）");
 
   // 5. 破前低價 / 立勢價（截至今天已確認的最近波段低點、波段高點；並註明明天可能會確認新的波段點）
@@ -16409,7 +16834,7 @@ function computeNextDayLevels_(bars, diag, opts) {
   };
   if (lastPivotLow && isFinite(Number(lastPivotLow.low)) && Number(lastPivotLow.low) > 0) {
     var rawBPiv = Number(lastPivotLow.low);
-    var trigBPiv = roundToTick_(rawBPiv, "down", isEtf);
+    var trigBPiv = roundTriggerPrice(rawBPiv, "down");
     var limBPiv = checkLimit(trigBPiv, "down");
     breakPivotLow = {
       available: trigBPiv !== null,
@@ -16420,7 +16845,7 @@ function computeNextDayLevels_(bars, diag, opts) {
       outOfLimit: limBPiv.outOfLimit,
       limitNote: limBPiv.limitNote,
       text: trigBPiv !== null
-        ? ("≤ " + fmtTickPrice_(trigBPiv) + "（門檻 < " + rawBPiv.toFixed(2) + "，" + lastPivotLow.date + " 波段低點；" + pivotDynamicNote + (limBPiv.outOfLimit ? "；" + limBPiv.limitNote : "") + "）")
+        ? (downOp + " " + fmtTickPrice_(trigBPiv) + "（門檻 < " + rawBPiv.toFixed(2) + "，" + lastPivotLow.date + " 波段低點；" + pivotDynamicNote + (limBPiv.outOfLimit ? "；" + limBPiv.limitNote : "") + "）")
         : "不可用"
     };
   }
@@ -16438,10 +16863,10 @@ function computeNextDayLevels_(bars, diag, opts) {
   };
   if (lastPivotHigh && isFinite(Number(lastPivotHigh.high)) && Number(lastPivotHigh.high) > 0) {
     var rawSMom = Number(lastPivotHigh.high);
-    var trigSMom = roundToTick_(rawSMom, "up", isEtf);
+    var trigSMom = roundTriggerPrice(rawSMom, "up");
     var limSMom = checkLimit(trigSMom, "up");
     var hasMomVol = standVolRequired !== null;
-    var momVolNote = hasMomVol ? ("且量 ≥ " + standVolRequired + " 張") : "量資料不足";
+    var momVolNote = hasMomVol ? ("且量 ≥ " + standVolReqDisp + " " + volUnit) : "量資料不足";
     standMomentum = {
       available: trigSMom !== null && hasMomVol,
       rawThreshold: rawSMom,
@@ -16453,8 +16878,8 @@ function computeNextDayLevels_(bars, diag, opts) {
       limitNote: limSMom.limitNote,
       text: trigSMom !== null
         ? (hasMomVol
-            ? ("≥ " + fmtTickPrice_(trigSMom) + "（門檻 > " + rawSMom.toFixed(2) + "，" + lastPivotHigh.date + " 波段高點，" + momVolNote + "；" + pivotDynamicNote + (limSMom.outOfLimit ? "；" + limSMom.limitNote : "") + "）")
-            : ("不可用（價位 ≥ " + fmtTickPrice_(trigSMom) + "，門檻 > " + rawSMom.toFixed(2) + "，" + lastPivotHigh.date + " 波段高點；量資料不足；" + pivotDynamicNote + (limSMom.outOfLimit ? "；" + limSMom.limitNote : "") + "）"))
+            ? (upOp + " " + fmtTickPrice_(trigSMom) + "（門檻 > " + rawSMom.toFixed(2) + "，" + lastPivotHigh.date + " 波段高點，" + momVolNote + "；" + pivotDynamicNote + (limSMom.outOfLimit ? "；" + limSMom.limitNote : "") + "）")
+            : ("不可用（價位 " + upOp + " " + fmtTickPrice_(trigSMom) + "，門檻 > " + rawSMom.toFixed(2) + "，" + lastPivotHigh.date + " 波段高點；量資料不足；" + pivotDynamicNote + (limSMom.outOfLimit ? "；" + limSMom.limitNote : "") + "）"))
         : "不可用（量資料不足）"
     };
   }
@@ -16538,7 +16963,7 @@ function computeNextDayLevels_(bars, diag, opts) {
       toBreakCount: toBreakCnt,
       levelTransition: transTxt,
       allOutOfLimit: false,
-      text: "≤ " + fmtTickPrice_(bestExitPrice) + "（" + mergedExitReason + "，" + transTxt + "）"
+      text: downOp + " " + fmtTickPrice_(bestExitPrice) + "（" + mergedExitReason + "，" + transTxt + "）"
     };
   } else if (nearestExit.allOutOfLimit) {
     nearestExit.text = "超出漲跌停，明日不會觸發";
@@ -16584,11 +17009,11 @@ function computeNextDayLevels_(bars, diag, opts) {
     var onlyMomVol = matchedEntries.every(function(c) { return c.requiresVol; });
     var entryVolNote = "";
     if (onlyMomVol) {
-      entryVolNote = standVolRequired !== null ? ("需量 ≥ " + standVolRequired + " 張") : "量門檻不可用";
+      entryVolNote = standVolRequired !== null ? ("需量 ≥ " + standVolReqDisp + " " + volUnit) : "量門檻不可用";
     } else if (reqMomVol) {
-      entryVolNote = standVolRequired !== null ? ("立線無量門檻；立勢需量 ≥ " + standVolRequired + " 張") : "立線無量門檻";
+      entryVolNote = standVolRequired !== null ? ("立線無量門檻；立勢需量 ≥ " + standVolReqDisp + " " + volUnit) : "立線無量門檻";
     } else {
-      entryVolNote = standVolRequired !== null ? ("立線無量門檻；若達立勢需量 ≥ " + standVolRequired + " 張") : "立線無量門檻";
+      entryVolNote = standVolRequired !== null ? ("立線無量門檻；若達立勢需量 ≥ " + standVolReqDisp + " " + volUnit) : "立線無量門檻";
     }
     nearestEntry = {
       available: true,
@@ -16599,7 +17024,7 @@ function computeNextDayLevels_(bars, diag, opts) {
       volRequired: standVolRequired,
       volNote: entryVolNote,
       allOutOfLimit: false,
-      text: "≥ " + fmtTickPrice_(bestEntryPrice) + "（" + mergedEntryReason + "；" + entryVolNote + "）"
+      text: upOp + " " + fmtTickPrice_(bestEntryPrice) + "（" + mergedEntryReason + "；" + entryVolNote + "）"
     };
   } else if (nearestEntry.allOutOfLimit) {
     nearestEntry.text = "超出漲跌停，明日不會觸發";
@@ -16631,23 +17056,23 @@ function computeNextDayLevels_(bars, diag, opts) {
   // 主要那一行顯示：「明日 出場 ≤ X／入場 ≥ Y（量 ≥ N 張）」
   // s12b #8：沒有入場價時（nearestEntry.available 為 false）不要顯示「（量 ≥ N 張）」；量的門檻只附在立勢那一個入場價後面
   var exitMainTxt = nearestExit.available
-    ? ("出場 ≤ " + fmtTickPrice_(nearestExit.price))
+    ? ("出場 " + downOp + " " + fmtTickPrice_(nearestExit.price))
     : (nearestExit.allOutOfLimit ? "出場 超跌停" : "出場 -");
-      var entryMainTxt = nearestEntry.available
-    ? ("入場 ≥ " + fmtTickPrice_(nearestEntry.price))
+  var entryMainTxt = nearestEntry.available
+    ? ("入場 " + upOp + " " + fmtTickPrice_(nearestEntry.price))
     : (nearestEntry.allOutOfLimit ? "入場 超漲停" : "入場 -");
   var volMainTxt = "";
   if (nearestEntry.available && nearestEntry.requiresMomentumVol && standVolRequired !== null) {
     volMainTxt = nearestEntry.onlyMomentumVol
-      ? ("（量 ≥ " + standVolRequired + " 張）")
-      : ("（立線無量門檻；立勢需量 ≥ " + standVolRequired + " 張）");
+      ? ("（量 ≥ " + standVolReqDisp + " " + volUnit + "）")
+      : ("（立線無量門檻；立勢需量 ≥ " + standVolReqDisp + " " + volUnit + "）");
   }
   var summaryText = "明日 " + exitMainTxt + "／" + entryMainTxt + volMainTxt;
 
   var defPrice = sig && sig.defensePrice !== null ? sig.defensePrice : null;
   var defSource = sig && sig.defenseSource ? sig.defenseSource : null;
 
-  return {
+  var outNextDay = {
     isConditional: true,
     conditionNote: "條件價格（假設明日收盤之觸發條件，非預測）",
     code: code,
@@ -16673,10 +17098,17 @@ function computeNextDayLevels_(bars, diag, opts) {
     entryPriceDiff: entryPriceDiff,
     summaryText: summaryText
   };
+  if (isIndex) {
+    outNextDay.isIndex = true;
+    // s35c R2：volUnit 為顯示單位（"億元"），volValueUnit 為數值欄位（如 standVolRequired、volRequired）的單位（"百萬元"）
+    outNextDay.volUnit = volUnit;
+    outNextDay.volValueUnit = "百萬元";
+  }
+  return outNextDay;
 }
 
 /**
- * 2-3 ~ 2-5 純函式：綜合計算單檔個股完整技術體檢物件與資料列
+ * 2-3 ~ 2-5 & s35 / s35b 純函式：綜合計算單檔個股或大盤指數（TSE000、OTC000）完整技術體檢物件與資料列
  */
 function computeStockDiagnosis_(code, meta, bars, benchBars, signalCfg) {
   meta = meta || {};
@@ -16688,6 +17120,13 @@ function computeStockDiagnosis_(code, meta, bars, benchBars, signalCfg) {
   var prevClose = Number(prevBar[4]) || close;
   var chgPct = prevClose > 0 ? ((close - prevClose) / prevClose * 100) : 0;
 
+  var normCode = String(code || "").trim().toUpperCase();
+  var isIndex = Boolean(meta.isIndex === true || meta.scopeType === "大盤" || normCode === "TSE000" || normCode === "OTC000");
+  var volUnit = typeof meta.volUnit === "string" && meta.volUnit.trim()
+    ? meta.volUnit.trim()
+    : (isIndex ? "億元" : "張");
+  if (isIndex && volUnit === "百萬元") volUnit = "億元";
+
   var ma = computeMAIndicators_(bars);
   var vol = computeVolumeIndicators_(bars, ma, signalCfg && signalCfg.MAX_VOL_LOOKBACK);
   var kd = computeKD_(bars, 9);
@@ -16696,10 +17135,14 @@ function computeStockDiagnosis_(code, meta, bars, benchBars, signalCfg) {
   var pivots = findPivots_(bars, signalCfg && signalCfg.PIVOT_BARS, signalCfg && signalCfg.PIVOT_BARS);
   var div = computeDivergence_(bars, pivots, kd, macd);
   var divStatus = computeDivergenceStatus_(bars, pivots, div, atr, signalCfg);
-  var rs = computeRS_(bars, benchBars);
+  var rs = isIndex
+    ? { rs5d: null, rs20d: null, strongerThanMarket: false, label: "—" }
+    : computeRS_(bars, benchBars);
   var sig = computeThreeBreakStand_(bars, signalCfg, { ma: ma, vol: vol, pivots: pivots, atr: atr });
   var nextDay = computeNextDayLevels_(bars, { code: code, ma: ma, vol: vol, pivots: pivots, atr: atr, signal: sig }, {
     code: code,
+    isIndex: isIndex,
+    volUnit: volUnit,
     entryPrice: meta.entryPrice !== undefined ? meta.entryPrice : null,
     signalCfg: signalCfg
   });
@@ -16889,6 +17332,13 @@ function serializeNextDayForSheet_(nd, maxLen, quoteSource) {
     },
     summaryText: String(nd.summaryText || "明日 出場 -／入場 -")
   };
+  if (nd.isIndex) {
+    payload.isIndex = true;
+    // s35c R2：volUnit 為顯示單位（"億元"），volValueUnit 為數值欄位的單位（"百萬元"）
+    var rawUnit = String(nd.volUnit || "億元").trim();
+    payload.volUnit = (rawUnit === "百萬元" ? "億元" : rawUnit).slice(0, 12);
+    payload.volValueUnit = String(nd.volValueUnit || "百萬元").trim().slice(0, 12) || "百萬元";
+  }
   if (qSrcVal) payload.quoteSource = qSrcVal;
 
   var jsonStr = JSON.stringify(payload);
@@ -16920,17 +17370,23 @@ function serializeNextDayForSheet_(nd, maxLen, quoteSource) {
   if (jsonStr.length > limit) {
     payload.nearestExit.reason = String(payload.nearestExit.reason || "").slice(0, 60);
     payload.nearestEntry.reason = String(payload.nearestEntry.reason || "").slice(0, 60);
+    var pDownOp = "≤";
+    var pUpOp = "≥";
+    var pVUnit = payload.volUnit || (payload.isIndex ? "億元" : "張");
     var exTxt = payload.nearestExit.available && payload.nearestExit.price !== null
-      ? ("出場 ≤ " + fmtTickPrice_(payload.nearestExit.price))
+      ? ("出場 " + pDownOp + " " + fmtTickPrice_(payload.nearestExit.price))
       : (payload.nearestExit.allOutOfLimit ? "出場 超跌停" : "出場 -");
     var enTxt = payload.nearestEntry.available && payload.nearestEntry.price !== null
-      ? ("入場 ≥ " + fmtTickPrice_(payload.nearestEntry.price))
+      ? ("入場 " + pUpOp + " " + fmtTickPrice_(payload.nearestEntry.price))
       : (payload.nearestEntry.allOutOfLimit ? "入場 超漲停" : "入場 -");
     var vTxt = "";
     if (payload.nearestEntry.available && payload.nearestEntry.requiresMomentumVol && payload.standVolRequired !== null) {
+      var pVolDisp = (payload.isIndex && pVUnit === "億元")
+        ? formatIndexVolYi_(payload.standVolRequired, true)
+        : String(payload.standVolRequired);
       vTxt = payload.nearestEntry.onlyMomentumVol
-        ? ("（量 ≥ " + payload.standVolRequired + " 張）")
-        : ("（立線無量門檻；立勢需量 ≥ " + payload.standVolRequired + " 張）");
+        ? ("（量 ≥ " + pVolDisp + " " + pVUnit + "）")
+        : ("（立線無量門檻；立勢需量 ≥ " + pVolDisp + " " + pVUnit + "）");
     }
     payload.summaryText = "明日 " + exTxt + "／" + enTxt + vTxt;
     jsonStr = JSON.stringify(payload);
@@ -17181,7 +17637,7 @@ function writeDiagnosisLastRunStatus_(statusObj) {
 }
 
 /**
- * 2-5 讀取「技術體檢」工作表，並依持股與觀察清單拆分為 { updatedAt, dataDate, lastRunOk, lastRunReason, lastRunFailedAt, holdings, watchlist }
+ * 2-5 & s35 讀取「技術體檢」工作表，並依持股、觀察清單與大盤拆分為 { updatedAt, dataDate, lastRunOk, lastRunReason, lastRunFailedAt, holdings, watchlist, market }
  */
 function readDiagnosisForApi_(ss, holdingsStocks, watchlistItems) {
   ss = ss || SpreadsheetApp.getActiveSpreadsheet();
@@ -17193,7 +17649,8 @@ function readDiagnosisForApi_(ss, holdingsStocks, watchlistItems) {
     lastRunReason: runSt.lastRunReason,
     lastRunFailedAt: runSt.lastRunFailedAt,
     holdings: {},
-    watchlist: {}
+    watchlist: {},
+    market: {}
   };
   if (!ss) return empty;
   var sh = ss.getSheetByName(DIAGNOSIS_SHEET_NAME);
@@ -17203,22 +17660,35 @@ function readDiagnosisForApi_(ss, holdingsStocks, watchlistItems) {
   var unq = function(s) { s = String(s === undefined || s === null ? "" : s); return s.charAt(0) === "'" ? s.substring(1) : s; };
 
   var byCode = {};
+  var marketByCode = {};
   var latestStamp = "";
   var latestDataDate = "";
   vals.forEach(function(r) {
     var c = normalizeCode_(unq(r[0]));
     if (!c) return;
+    var rowScope = unq(r[2]).trim();
+    var isIndexRow = Boolean(rowScope === "大盤" || c === "TSE000" || c === "OTC000");
+    var downOp = "≤";
+    var upOp = "≥";
     var stamp = normalizeDiagnosisStampCell_(r[34]);
     var dStr = normalizeDiagnosisDateCell_(r[4]);
     var bSrc = unq(r[35]) || "旺得富日K";
-    if (stamp > latestStamp) latestStamp = stamp;
-    if (/^\d{4}\/\d{2}\/\d{2}$/.test(dStr) && dStr > latestDataDate) latestDataDate = dStr;
+    if (!isIndexRow) {
+      if (stamp > latestStamp) latestStamp = stamp;
+      if (/^\d{4}\/\d{2}\/\d{2}$/.test(dStr) && dStr > latestDataDate) latestDataDate = dStr;
+    }
     var parsedNextDay = null;
     var rawNdJson = unq(r[44]);
     if (rawNdJson) {
       try { parsedNextDay = JSON.parse(rawNdJson); } catch (eNdP) { parsedNextDay = null; }
     }
     if (parsedNextDay && typeof parsedNextDay === "object") {
+      if (isIndexRow) {
+        parsedNextDay.isIndex = true;
+        // s35c R2：volUnit 為顯示單位（"億元"），volValueUnit 為數值欄位的單位（"百萬元"）
+        if (!parsedNextDay.volUnit || parsedNextDay.volUnit === "百萬元") parsedNextDay.volUnit = "億元";
+        if (!parsedNextDay.volValueUnit) parsedNextDay.volValueUnit = "百萬元";
+      }
       if (!parsedNextDay.conditionNote) parsedNextDay.conditionNote = "條件價格（假設明日收盤之觸發條件，非預測）";
       if (!parsedNextDay.breakMa) parsedNextDay.breakMa = {};
       if (!parsedNextDay.breakMa.text) parsedNextDay.breakMa.text = unq(r[36]) || "不可用";
@@ -17236,14 +17706,16 @@ function readDiagnosisForApi_(ss, holdingsStocks, watchlistItems) {
       if (!parsedNextDay.summaryText) parsedNextDay.summaryText = unq(r[43]) || "明日 出場 -／入場 -";
       if (parsedNextDay.nearestExit && !parsedNextDay.nearestExit.text) {
         parsedNextDay.nearestExit.text = parsedNextDay.nearestExit.available && parsedNextDay.nearestExit.price !== null
-          ? ("≤ " + fmtTickPrice_(parsedNextDay.nearestExit.price) + (parsedNextDay.nearestExit.reason ? "（" + parsedNextDay.nearestExit.reason + "）" : ""))
+          ? (downOp + " " + fmtTickPrice_(parsedNextDay.nearestExit.price) + (parsedNextDay.nearestExit.reason ? "（" + parsedNextDay.nearestExit.reason + "）" : ""))
           : (parsedNextDay.nearestExit.allOutOfLimit ? "超出漲跌停，明日不會觸發" : "無");
       }
       if (parsedNextDay.nearestEntry && !parsedNextDay.nearestEntry.text) {
         parsedNextDay.nearestEntry.text = parsedNextDay.nearestEntry.available && parsedNextDay.nearestEntry.price !== null
-          ? ("≥ " + fmtTickPrice_(parsedNextDay.nearestEntry.price) + (parsedNextDay.nearestEntry.reason ? "（" + parsedNextDay.nearestEntry.reason + "）" : ""))
+          ? (upOp + " " + fmtTickPrice_(parsedNextDay.nearestEntry.price) + (parsedNextDay.nearestEntry.reason ? "（" + parsedNextDay.nearestEntry.reason + "）" : ""))
           : (parsedNextDay.nearestEntry.allOutOfLimit ? "超出漲跌停，明日不會觸發" : "無");
       }
+    } else if (isIndexRow && (bSrc === "資料未更新" || bSrc === "資料過期")) {
+      parsedNextDay = null;
     } else {
       parsedNextDay = {
         isConditional: true,
@@ -17273,10 +17745,10 @@ function readDiagnosisForApi_(ss, holdingsStocks, watchlistItems) {
     }
     var isStaleApiRow = bSrc === "資料未更新" || bSrc === "資料過期" || (stamp && String(stamp).indexOf("資料過期") !== -1);
     var divActive = isStaleApiRow ? [] : parseDivergenceActiveFromSheet_(unq(r[45]));
-    byCode[c] = {
+    var rowItem = {
       code: c,
       name: unq(r[1]),
-      scopeType: unq(r[2]),
+      scopeType: rowScope,
       market: unq(r[3]),
       date: dStr,
       close: r[5],
@@ -17314,7 +17786,23 @@ function readDiagnosisForApi_(ss, holdingsStocks, watchlistItems) {
       quoteSource: qSrc,
       nextDay: parsedNextDay
     };
+    if (isIndexRow) {
+      if (c === "TSE000" || c === "OTC000") {
+        marketByCode[c] = rowItem;
+      }
+      return;
+    }
+    byCode[c] = rowItem;
   });
+
+  if (!latestStamp || !latestDataDate) {
+    Object.keys(marketByCode).forEach(function(mc) {
+      var mItem = marketByCode[mc];
+      if (!mItem) return;
+      if (!latestStamp && mItem.updatedAt > latestStamp) latestStamp = mItem.updatedAt;
+      if (!latestDataDate && /^\d{4}\/\d{2}\/\d{2}$/.test(mItem.date) && mItem.date > latestDataDate) latestDataDate = mItem.date;
+    });
+  }
 
   var hMap = {}, wMap = {};
   (holdingsStocks || []).forEach(function(s) {
@@ -17331,7 +17819,8 @@ function readDiagnosisForApi_(ss, holdingsStocks, watchlistItems) {
     lastRunReason: runSt.lastRunReason,
     lastRunFailedAt: runSt.lastRunFailedAt,
     holdings: hMap,
-    watchlist: wMap
+    watchlist: wMap,
+    market: marketByCode
   };
 }
 
@@ -17558,12 +18047,18 @@ function dispatchTelegramDiagnosisSummary_(diagItems, todayKey, opts) {
  * - 觸發器建立成功之後才增加計數
  * - 檢查 writeIntelPart_ 回傳是否 ok === true，失敗就不標記為已通知
  */
-function handleDiagnosisRetryAndNotify_(unupdatedCodes, todayKey, isManual, isRetryRun, eventTriggerUid) {
+function handleDiagnosisRetryAndNotify_(unupdatedCodes, todayKey, isManual, isRetryRun, eventTriggerUid, unupdatedMarketCodes) {
+  var stockUnupdated = Array.isArray(unupdatedCodes) ? unupdatedCodes.slice() : [];
+  var marketUnupdated = Array.isArray(unupdatedMarketCodes) ? unupdatedMarketCodes.slice() : [];
+  var hasAnyUnupdated = stockUnupdated.length > 0 || marketUnupdated.length > 0;
   var out = {
     scheduled: false,
     count: 0,
     executedRetryNo: 0,
     priorUnupdatedCodes: [],
+    priorUnupdatedMarketCodes: [],
+    unupdatedMarketCodes: marketUnupdated.slice(),
+    marketRetryExhausted: false,
     generation: 0,
     notified: false,
     triggerId: "",
@@ -17587,7 +18082,8 @@ function handleDiagnosisRetryAndNotify_(unupdatedCodes, todayKey, isManual, isRe
     notified: false,
     resolved: false,
     triggerIds: [],
-    unupdatedCodes: []
+    unupdatedCodes: [],
+    unupdatedMarketCodes: []
   };
 
   try {
@@ -17605,9 +18101,11 @@ function handleDiagnosisRetryAndNotify_(unupdatedCodes, todayKey, isManual, isRe
               notified: Boolean(parsed.notified),
               resolved: Boolean(parsed.resolved),
               triggerIds: Array.isArray(parsed.triggerIds) ? parsed.triggerIds.slice() : [],
-              unupdatedCodes: Array.isArray(parsed.unupdatedCodes) ? parsed.unupdatedCodes.slice() : []
+              unupdatedCodes: Array.isArray(parsed.unupdatedCodes) ? parsed.unupdatedCodes.slice() : [],
+              unupdatedMarketCodes: Array.isArray(parsed.unupdatedMarketCodes) ? parsed.unupdatedMarketCodes.slice() : []
             });
             out.priorUnupdatedCodes = state.unupdatedCodes.slice();
+            out.priorUnupdatedMarketCodes = state.unupdatedMarketCodes.slice();
             if (isRetryRun === true) {
               out.executedRetryNo = Math.max(1, state.count);
             }
@@ -17629,8 +18127,8 @@ function handleDiagnosisRetryAndNotify_(unupdatedCodes, todayKey, isManual, isRe
       state.triggerIds = [];
     }
 
-    // 若全部皆已取得今日資料且無計算異常，清理自己記錄的重試觸發器 ID 並標記完成
-    if (!Array.isArray(unupdatedCodes) || unupdatedCodes.length === 0) {
+    // 若全部（個股與大盤）皆已取得今日資料且無計算異常，清理自己記錄的重試觸發器 ID 並標記完成
+    if (!hasAnyUnupdated) {
       if (state.triggerIds.length) {
         deleteDiagnosisRetryTriggersByIds_(state.triggerIds);
         state.triggerIds = [];
@@ -17644,6 +18142,7 @@ function handleDiagnosisRetryAndNotify_(unupdatedCodes, todayKey, isManual, isRe
             notified: state.notified,
             triggerIds: [],
             unupdatedCodes: [],
+            unupdatedMarketCodes: [],
             resolved: true
           });
           props.setProperty("DIAG_RETRY_STATE", JSON.stringify(resolvedStateObj));
@@ -17709,7 +18208,8 @@ function handleDiagnosisRetryAndNotify_(unupdatedCodes, todayKey, isManual, isRe
             notified: state.notified,
             resolved: false,
             triggerIds: nextTriggerIds,
-            unupdatedCodes: unupdatedCodes.slice()
+            unupdatedCodes: stockUnupdated.slice(),
+            unupdatedMarketCodes: marketUnupdated.slice()
           });
           props.setProperty("DIAG_RETRY_STATE", JSON.stringify(nextStateObj));
           persistOk = true;
@@ -17745,19 +18245,24 @@ function handleDiagnosisRetryAndNotify_(unupdatedCodes, todayKey, isManual, isRe
       return out;
     }
 
-    // 已重跑滿 2 次仍未更新或計算失敗：不再建立觸發器，準備寫入【通知】至每日情報
+    // 已重跑滿 2 次仍未更新或計算失敗：不再建立觸發器；
+    // s35 §1：大盤指數重跑滿 2 次仍缺時，只在報告與日誌記錄，不寫【通知】（避免與觀察股的通知重複）；個股未更新照舊寫入【通知】
     out.count = state.count;
     out.generation = state.generation;
     expectedGeneration = Number(state.generation) || 0;
-    if (!state.notified && !state.resolved) {
+    if (marketUnupdated.length > 0) {
+      out.marketRetryExhausted = true;
+      Logger.log("⚠️ 技術體檢大盤指數經 2 次重試仍未取得當日 K 棒: " + marketUnupdated.join("、"));
+    }
+    if (!state.notified && !state.resolved && stockUnupdated.length > 0) {
       needSendNotify = true;
       notifyItem = {
         cat: "待查證",
         code: "",
         name: "",
         title: "【通知】技術體檢部分個股資料未更新（已重試 2 次）",
-        summary: "今日（" + todayKey + "）技術體檢經 2 次延後 30 分鐘重試後，仍有以下代號尚未取得當日 K 棒或計算異常：" + unupdatedCodes.join("、") + "。系統已標示為「資料未更新」。",
-        value: "未更新 " + unupdatedCodes.length + " 檔",
+        summary: "今日（" + todayKey + "）技術體檢經 2 次延後 30 分鐘重試後，仍有以下代號尚未取得當日 K 棒或計算異常：" + stockUnupdated.join("、") + "。系統已標示為「資料未更新」。",
+        value: "未更新 " + stockUnupdated.length + " 檔",
         url: "",
         src: "系統排程監控",
         level: "官方",
@@ -17774,11 +18279,26 @@ function handleDiagnosisRetryAndNotify_(unupdatedCodes, todayKey, isManual, isRe
             notified: false,
             resolved: false,
             triggerIds: state.triggerIds.slice(),
-            unupdatedCodes: unupdatedCodes.slice()
+            unupdatedCodes: stockUnupdated.slice(),
+            unupdatedMarketCodes: marketUnupdated.slice()
           });
           props.setProperty("DIAG_RETRY_STATE", JSON.stringify(preNotifyStateObj));
         } catch (ePre) {}
       }
+    } else if (props && marketUnupdated.length > 0) {
+      try {
+        var marketExhaustedStateObj = Object.assign({}, state, {
+          date: todayKey,
+          generation: expectedGeneration,
+          count: state.count,
+          notified: state.notified,
+          resolved: false,
+          triggerIds: state.triggerIds.slice(),
+          unupdatedCodes: stockUnupdated.slice(),
+          unupdatedMarketCodes: marketUnupdated.slice()
+        });
+        props.setProperty("DIAG_RETRY_STATE", JSON.stringify(marketExhaustedStateObj));
+      } catch (eMEx) {}
     }
   } finally {
     if (retryLock && typeof retryLock.releaseLock === "function") {
@@ -18065,11 +18585,16 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
   var computeFailed = [];
   var synthesizedCodes = [];
   var unupdatedCodes = [];
+  var unupdatedMarketCodes = [];
   var diagnosedItems = [];
+  var marketDiagnosedByCode = { TSE000: null, OTC000: null };
+  var todayMarketDiagItems = [];
+  var marketRowsOut = [];
   var pendingUnupdatedRows = [];
   var combinedFailed = [];
   var allFetchOrComputeFailed = false;
   var lastRunReasonText = "";
+  var marketSheetWriteErr = "";
   var existingRowByCode = {};
   var newlyUpdatedStocks = [];
 
@@ -18206,6 +18731,107 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
         staleComputedCodes.push(t.code);
       }
     });
+
+    // s35 §1 & §2 & s35b §2 (C2) / §4 (H1) / §5 (H2)：對加權（TSE000）、櫃買（OTC000）呼叫與個股相同的 computeStockDiagnosis_，寫入「技術體檢」兩列（scopeType = "大盤"）
+    // - 不做盤中補值（D-a）
+    // - H1：與個股共用同一個 isAfterClose（交易日 >= 13:30）判斷：
+    //   * !isAfterClose（非交易日，或交易日 13:30 前）：只要 mBars.length > 0，直接以最後一根 K 棒呼叫 computeStockDiagnosis_ 並寫入完整體檢列（d.date 為最後一根 K 棒日期，barSource: "旺得富日K"），不標資料未更新、不加入 unupdatedMarketCodes、不加入 todayMarketDiagItems（Telegram 仍只送 date === todayKey 的當日資料）
+    //   * isAfterClose（交易日 13:30 後）：mLastDate !== todayKey 時標示「資料未更新」，不輸出今天的分級與關鍵價，並納入重跑條件（最多 2 次，重跑後仍缺時不寫【通知】）
+    var marketTargets = [
+      { code: "TSE000", name: "加權指數", scopeType: "大盤", market: "上市", isIndex: true, volUnit: "億元", rawBars: rawTseBars },
+      { code: "OTC000", name: "櫃買指數", scopeType: "大盤", market: "上櫃", isIndex: true, volUnit: "億元", rawBars: rawOtcBars }
+    ];
+    marketTargets.forEach(function(mt) {
+      var mBars = Array.isArray(mt.rawBars) ? mt.rawBars : [];
+      var mLastDate = mBars.length ? String((mBars[mBars.length - 1] && mBars[mBars.length - 1][0]) || "").trim() : "";
+      var isMarketFreshToday = Boolean(mBars.length && mLastDate === todayKey);
+      var canComputeMarket = isAfterClose ? isMarketFreshToday : Boolean(mBars.length > 0);
+      var md = null;
+      var mRow = null;
+
+      if (canComputeMarket) {
+        try {
+          md = computeStockDiagnosis_(
+            mt.code,
+            {
+              name: mt.name,
+              scopeType: "大盤",
+              market: mt.market,
+              barSource: "旺得富日K",
+              quoteSource: "",
+              isIndex: true,
+              volUnit: mt.volUnit
+            },
+            mBars,
+            [],
+            CONFIG.SIGNAL
+          );
+          if (md) {
+            mRow = diagnosisToSheetRow_(md, stamp);
+          }
+        } catch (eMDiag) {
+          md = null;
+          mRow = null;
+        }
+      }
+
+      if (md && mRow && canComputeMarket) {
+        marketRowsOut.push(mRow);
+        marketDiagnosedByCode[mt.code] = md;
+        // s35d D2 (H1)：非 isAfterClose 的大盤結果一律不進 todayMarketDiagItems（即使來源在盤中已有當天日期的 K 棒，也不交給 Telegram）
+        if (isAfterClose && isMarketFreshToday) {
+          todayMarketDiagItems.push(md);
+        }
+      } else {
+        if (isAfterClose && unupdatedMarketCodes.indexOf(mt.code) === -1) {
+          unupdatedMarketCodes.push(mt.code);
+        }
+        var fallbackDate = /^\d{4}\/\d{2}\/\d{2}$/.test(mLastDate)
+          ? mLastDate
+          : (existingRowByCode[mt.code] ? normalizeDiagnosisDateCell_(existingRowByCode[mt.code][4]) : "");
+        var mStaleStamp = /^\d{4}\/\d{2}\/\d{2}$/.test(fallbackDate)
+          ? ("資料過期（原資料日 " + fallbackDate + "）")
+          : "資料過期（尚無歷史日K）";
+        var unupdatedMRow = new Array(DIAGNOSIS_HEADERS.length).fill("-");
+        unupdatedMRow[0] = intelStr_(mt.code, 20);
+        unupdatedMRow[1] = intelStr_(mt.name, 40);
+        unupdatedMRow[2] = "大盤";
+        unupdatedMRow[3] = intelStr_(mt.market, 10);
+        unupdatedMRow[4] = /^\d{4}\/\d{2}\/\d{2}$/.test(fallbackDate) ? ("'" + fallbackDate) : "資料未更新";
+        unupdatedMRow[5] = "";
+        unupdatedMRow[7] = "";
+        unupdatedMRow[28] = "—";
+        unupdatedMRow[29] = "無";
+        unupdatedMRow[30] = "無";
+        unupdatedMRow[31] = "資料未更新";
+        unupdatedMRow[32] = "-";
+        unupdatedMRow[33] = "-";
+        unupdatedMRow[34] = intelStr_(mStaleStamp, 40);
+        unupdatedMRow[35] = "資料未更新";
+        for (var mci = 36; mci <= 42; mci++) unupdatedMRow[mci] = "不可用";
+        unupdatedMRow[43] = "-";
+        unupdatedMRow[44] = "";
+        unupdatedMRow[45] = "";
+        marketRowsOut.push(unupdatedMRow);
+        marketDiagnosedByCode[mt.code] = {
+          code: mt.code,
+          name: mt.name,
+          scopeType: "大盤",
+          market: mt.market,
+          date: fallbackDate || "資料未更新",
+          barSource: "資料未更新",
+          updatedAt: mStaleStamp,
+          standStatus: "無",
+          breakStatus: "無",
+          signalReasons: "資料未更新",
+          defensePriceText: "-",
+          defenseDistText: "-",
+          rsText: "—",
+          nextDay: null,
+          divergenceActive: []
+        };
+      }
+    });
     timings.computeIndicatorsMs = Date.now() - tComp0;
 
     combinedFailed = (ohlcvRes.failed || []).concat(computeFailed);
@@ -18213,20 +18839,70 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
     var tWrite0 = Date.now();
     var stWriteRes = null;
     if (freshCount === 0 && staleComputedCodes.length === 0) {
-      // 全部目標皆抓取失敗或計算異常：保留原工作表不覆寫，記錄 DIAG_LAST_RUN_STATUS，並於釋放鎖後繼續安排重跑與通知
+      // 全部個股目標皆抓取失敗或計算異常：保留個股列不清空、不覆寫；
+      // s35b §2 (C2) & s35d D3 & s35e E1/E2：仍在同一個鎖內只更新或覆寫「技術體檢」的 TSE000、OTC000 兩列（已有則覆寫，無則附加在最後；
+      // 寫入拋錯時保護個股列不損壞，將實際未寫成功的指數在 isAfterClose 時納入 unupdatedMarketCodes 重跑，且錯誤只記固定代碼 market_row_write_error:<代號清單>）
       allFetchOrComputeFailed = true;
+      var expectedMarketCodes = [];
+      marketRowsOut.forEach(function(mr) {
+        var mc = normalizeCode_(String(mr[0] === undefined || mr[0] === null ? "" : mr[0]).replace(/^'/, "").trim());
+        if (mc && expectedMarketCodes.indexOf(mc) === -1) expectedMarketCodes.push(mc);
+      });
+      var writtenMarketSet = {};
+      if (marketRowsOut.length > 0 && ss) {
+        try {
+          var shMktOnly = alertGetSheet_(ss, DIAGNOSIS_SHEET_NAME, DIAGNOSIS_HEADERS);
+          shMktOnly.getRange("A:A").setNumberFormat("@");
+          shMktOnly.getRange("E:E").setNumberFormat("@");
+          var curSheetRowNumByCode = {};
+          if (shMktOnly.getLastRow() >= 2) {
+            var colAVals = shMktOnly.getRange(2, 1, shMktOnly.getLastRow() - 1, 1).getValues();
+            colAVals.forEach(function(r0, idx0) {
+              var c0 = normalizeCode_(String(r0[0] === undefined || r0[0] === null ? "" : r0[0]).replace(/^'/, "").trim());
+              if (c0) curSheetRowNumByCode[c0] = idx0 + 2;
+            });
+          }
+          marketRowsOut.forEach(function(mr) {
+            var mc = normalizeCode_(String(mr[0] === undefined || mr[0] === null ? "" : mr[0]).replace(/^'/, "").trim());
+            if (!mc) return;
+            var targetRow = curSheetRowNumByCode[mc] || Math.max(2, shMktOnly.getLastRow() + 1);
+            shMktOnly.getRange(targetRow, 1, 1, DIAGNOSIS_HEADERS.length).setValues([mr]);
+            curSheetRowNumByCode[mc] = targetRow;
+            writtenMarketSet[mc] = true;
+          });
+        } catch (_eMktWrite) {
+          var unwrittenMarketCodes = expectedMarketCodes.filter(function(mc) {
+            return !writtenMarketSet[mc];
+          });
+          if (!unwrittenMarketCodes.length) unwrittenMarketCodes = ["TSE000", "OTC000"];
+          if (isAfterClose) {
+            unwrittenMarketCodes.forEach(function(mc) {
+              if (unupdatedMarketCodes.indexOf(mc) === -1) {
+                unupdatedMarketCodes.push(mc);
+              }
+            });
+          }
+          marketSheetWriteErr = "market_row_write_error:" + unwrittenMarketCodes.join(",");
+          Logger.log("⚠️ 技術體檢大盤列寫入失敗: " + marketSheetWriteErr);
+        }
+      }
       var hasFetchFail = Array.isArray(ohlcvRes.failed) && ohlcvRes.failed.length > 0;
       var hasCompFail = computeFailed.length > 0;
       lastRunReasonText = (hasCompFail && !hasFetchFail)
         ? "全部目標計算異常"
         : (hasFetchFail && !hasCompFail ? "全部目標日K抓取失敗" : "全部目標日K抓取或計算失敗");
-      stWriteRes = writeDiagnosisLastRunStatus_({
+      if (marketSheetWriteErr) {
+        lastRunReasonText += "（" + marketSheetWriteErr + "）";
+      }
+      var failStatusPayload = {
         ok: false,
         error: "all_targets_failed",
         reason: lastRunReasonText,
         failedAt: stamp,
         date: todayKey
-      });
+      };
+      if (marketSheetWriteErr) failStatusPayload.marketWriteError = marketSheetWriteErr;
+      stWriteRes = writeDiagnosisLastRunStatus_(failStatusPayload);
       if (!stWriteRes || !stWriteRes.ok) {
         Logger.log("⚠️ 寫入 DIAG_LAST_RUN_STATUS 失敗: " + ((stWriteRes && stWriteRes.error) || "status_write_failed"));
       }
@@ -18235,6 +18911,9 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
     } else {
       if (pendingUnupdatedRows.length) {
         pendingUnupdatedRows.forEach(function(pr) { rowsOut.push(pr); });
+      }
+      if (marketRowsOut.length) {
+        marketRowsOut.forEach(function(mr) { rowsOut.push(mr); });
       }
       // C8 & s16 #6：先把要寫入的全部資料 rowsOut 準備好，再一次清除並寫入（不先清再算）；將 A 欄與 E 欄(資料日)設為純文字格式
       var sh = alertGetSheet_(ss, DIAGNOSIS_SHEET_NAME, DIAGNOSIS_HEADERS);
@@ -18276,11 +18955,11 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
     lock.releaseLock();
   }
 
-  // F-DIAG #4 & s12b #1 & s13d #1~#2：鎖釋放後，無論是否全部失敗，仍依未更新/計算失敗清單安排一次性重試觸發器或寫入【通知】
+  // F-DIAG #4 & s12b #1 & s13d #1~#2 & s35 §1：鎖釋放後，依未更新/計算失敗清單（含大盤缺當天 K 棒）安排一次性重試觸發器或寫入【通知】
   var tRetry0 = Date.now();
-  var retryInfo = { scheduled: false, count: 0, notified: false, notificationItem: null };
+  var retryInfo = { scheduled: false, count: 0, notified: false, notificationItem: null, marketRetryExhausted: false, unupdatedMarketCodes: unupdatedMarketCodes.slice() };
   if (isAfterClose) {
-    retryInfo = handleDiagnosisRetryAndNotify_(unupdatedCodes, todayKey, isManual, isRetryRun, eventTriggerUid);
+    retryInfo = handleDiagnosisRetryAndNotify_(unupdatedCodes, todayKey, isManual, isRetryRun, eventTriggerUid, unupdatedMarketCodes);
   }
   timings.retryStateMs = Date.now() - tRetry0;
 
@@ -18313,6 +18992,8 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
           at: runAtHm,
           newlyUpdatedStocks: retryUpdatedList
         },
+        marketDiag: isAfterClose ? marketDiagnosedByCode : null,
+        todayMarketItems: todayMarketDiagItems,
         prevSheetRowsByCode: existingRowByCode,
         ss: ss,
         now: now
@@ -18343,6 +19024,9 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
     noDataCodes: noDataCodes,
     synthesizedCodes: synthesizedCodes,
     unupdatedCodes: unupdatedCodes,
+    unupdatedMarketCodes: unupdatedMarketCodes,
+    todayMarketItems: todayMarketDiagItems.slice(),
+    marketRetryExhausted: Boolean(retryInfo.marketRetryExhausted),
     retryScheduled: retryInfo.scheduled,
     retryCount: retryInfo.count,
     retryNotified: retryInfo.notified,
@@ -18358,6 +19042,7 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
   };
   if (errCode) resObj.error = errCode;
   if (statusWriteErr) resObj.statusWriteError = statusWriteErr;
+  if (marketSheetWriteErr) resObj.marketWriteError = marketSheetWriteErr;
   return resObj;
 }
 
@@ -18407,12 +19092,18 @@ function backtestTradeLots_(lots, ohlcvByCode, baseSignalCfg) {
     { key: "B_MA10", label: "定義B(K棒三日)+MA10", mode: "B", KEY_MA: 10 }
   ];
 
+  var isIndexKey = function(rawC) {
+    var k = String(rawC || "").trim().toUpperCase();
+    return k === "TSE000" || k === "OTC000";
+  };
+
   var closedLots = (Array.isArray(lots) ? lots : []).filter(function(l) {
-    return l && normDate(l.buy) && normDate(l.sell) && (Number(l.shares) || 0) > 0;
+    return l && !isIndexKey(l.code) && normDate(l.buy) && normDate(l.sell) && (Number(l.shares) || 0) > 0;
   });
 
   var minDate = "", maxDate = "";
   Object.keys(ohlcvByCode || {}).forEach(function(c) {
+    if (isIndexKey(c)) return;
     var b = ohlcvByCode[c];
     if (!Array.isArray(b) || !b.length) return;
     var firstD = String(b[0][0] || "");
@@ -18592,7 +19283,10 @@ function backtestTradeLots_(lots, ohlcvByCode, baseSignalCfg) {
 function evaluateSignalFollowup_(ohlcvByCode, signalCfg) {
   var cfg = Object.assign({}, CONFIG.SIGNAL || {}, signalCfg || {});
   var events = [];
-  var codes = Object.keys(ohlcvByCode || {}).sort();
+  var codes = Object.keys(ohlcvByCode || {}).filter(function(c) {
+    var k = String(c || "").trim().toUpperCase();
+    return k !== "TSE000" && k !== "OTC000";
+  }).sort();
 
   codes.forEach(function(code) {
     var bars = ohlcvByCode[code] || [];
@@ -23953,7 +24647,7 @@ function writeDiagSnapshotLastStatus_(statusObj) {
  * - s20c §2 安全寫入：不先 clearContent；先把完整新表一次 setValues 寫到第 2 列起的範圍直接覆蓋，成功後若新表比舊表短才用一次 clearContent 清掉多出來的尾端列
  * - s20e §3：每次結束時（成功、失敗或略過）寫入獨立屬性 DIAG_SNAPSHOT_LAST
  */
-function saveTelegramDiagSnapshotForDay_(todayKey, todayItems, ssOpt, nowStampOpt, extraDayBatchesOpt) {
+function saveTelegramDiagSnapshotForDay_(todayKey, todayItems, ssOpt, nowStampOpt, extraDayBatchesOpt, todayMarketItemsOpt) {
   var normToday = equityDateKey_(todayKey);
   var stampStr = nowStampOpt
     ? String(nowStampOpt).trim()
@@ -23969,7 +24663,9 @@ function saveTelegramDiagSnapshotForDay_(todayKey, todayItems, ssOpt, nowStampOp
     });
     return false;
   }
-  if (!normToday || !Array.isArray(todayItems) || !todayItems.length) {
+  var rawStockItems = Array.isArray(todayItems) ? todayItems : [];
+  var rawMarketItems = Array.isArray(todayMarketItemsOpt) ? todayMarketItemsOpt : [];
+  if (!normToday || (!rawStockItems.length && !rawMarketItems.length)) {
     writeDiagSnapshotLastStatus_({
       date: normToday || String(todayKey || ""),
       at: stampStr,
@@ -23980,7 +24676,13 @@ function saveTelegramDiagSnapshotForDay_(todayKey, todayItems, ssOpt, nowStampOp
     return false;
   }
 
-  var attemptedRows = Array.isArray(todayItems) ? todayItems.length : 0;
+  var isIndexSnapItem = function(it) {
+    if (!it || !it.code) return false;
+    var c = normalizeCode_(it.code);
+    return String(it.scopeType || "").trim() === "大盤" || c === "TSE000" || c === "OTC000";
+  };
+  var nonIndexInputs = rawStockItems.filter(function(it) { return it && it.code && !isIndexSnapItem(it); });
+  var attemptedRows = nonIndexInputs.length > 0 ? nonIndexInputs.length : rawStockItems.length;
   var prevMigratedCount = 0;
   try {
     var ss = ssOpt || SpreadsheetApp.getActiveSpreadsheet();
@@ -24043,17 +24745,21 @@ function saveTelegramDiagSnapshotForDay_(todayKey, todayItems, ssOpt, nowStampOp
 
     var upsertBatchForDate = function(targetDateKey, batchItems) {
       var normDate = equityDateKey_(targetDateKey);
-      if (!isValidSnapshotTradingDate_(normDate) || !Array.isArray(batchItems) || !batchItems.length) return 0;
+      if (!isValidSnapshotTradingDate_(normDate) || !Array.isArray(batchItems) || !batchItems.length) {
+        return { total: 0, stockCount: 0 };
+      }
       if (!byDateRows[normDate]) {
         byDateRows[normDate] = {};
         codeOrderByDate[normDate] = [];
       }
       var count = 0;
+      var stockCount = 0;
       var upsertedCodes = [];
       batchItems.forEach(function(it) {
         if (!it || !it.code) return;
         var c = normalizeCode_(it.code);
         if (!c) return;
+        var isIdx = isIndexSnapItem(it);
         var sCnt = (it.signal && typeof it.signal.standCount === "number")
           ? it.signal.standCount
           : (typeof it.standCount === "number" ? it.standCount : parseStandBreakLevelNum_(it.standStatus, "立"));
@@ -24068,6 +24774,7 @@ function saveTelegramDiagSnapshotForDay_(todayKey, todayItems, ssOpt, nowStampOp
         var reasonsStr = it.signalReasons !== undefined ? String(it.signalReasons || "") : String(it.reasons || "");
         var dateCell = "'" + normDate;
         var codeCell = /^\d+$/.test(c) ? ("'" + c) : intelStr_(c, 20);
+        var scopeVal = isIdx ? "大盤" : (it.scopeType || "持股");
 
         if (upsertedCodes.indexOf(c) === -1) {
           upsertedCodes.push(c);
@@ -24076,7 +24783,7 @@ function saveTelegramDiagSnapshotForDay_(todayKey, todayItems, ssOpt, nowStampOp
           dateCell,
           codeCell,
           intelStr_(it.name || "", 40),
-          intelStr_(it.scopeType || "持股", 20),
+          intelStr_(scopeVal, 20),
           sCnt,
           intelStr_(it.standStatus || "無", 20),
           bCnt,
@@ -24087,25 +24794,28 @@ function saveTelegramDiagSnapshotForDay_(todayKey, todayItems, ssOpt, nowStampOp
           intelStr_(stampStr, 30)
         ];
         count++;
+        if (!isIdx) stockCount++;
       });
       // 將本次 upsert 的代號排在該日期最前面，確保清尾失敗時新寫入的列永遠先出現
       var untouchedCodes = (codeOrderByDate[normDate] || []).filter(function(c) {
         return upsertedCodes.indexOf(c) === -1;
       });
       codeOrderByDate[normDate] = upsertedCodes.concat(untouchedCodes);
-      return count;
+      return { total: count, stockCount: stockCount };
     };
 
     if (Array.isArray(extraDayBatchesOpt)) {
       extraDayBatchesOpt.forEach(function(b) {
         if (b && b.dateKey && Array.isArray(b.items)) {
-          prevMigratedCount += upsertBatchForDate(b.dateKey, b.items);
+          var migRes = upsertBatchForDate(b.dateKey, b.items);
+          prevMigratedCount += migRes.stockCount;
         }
       });
     }
 
-    var upsertedTodayCount = upsertBatchForDate(normToday, todayItems);
-    if (upsertedTodayCount === 0) {
+    var combinedTodayItems = rawStockItems.concat(rawMarketItems);
+    var upsertedTodayRes = upsertBatchForDate(normToday, combinedTodayItems);
+    if (upsertedTodayRes.total === 0) {
       writeDiagSnapshotLastStatus_({
         date: normToday,
         at: stampStr,
@@ -24130,7 +24840,9 @@ function saveTelegramDiagSnapshotForDay_(todayKey, todayItems, ssOpt, nowStampOp
         if (byDateRows[d][c]) outRows.push(byDateRows[d][c]);
       });
     });
-    attemptedRows = upsertedTodayCount;
+    // s35 §1：大盤不納入體檢快照的個股統計（DIAG_SNAPSHOT_LAST.rows 維持個股列數）
+    var reportedStockRows = upsertedTodayRes.stockCount > 0 ? upsertedTodayRes.stockCount : upsertedTodayRes.total;
+    attemptedRows = reportedStockRows;
     if (outRows.length === 0) {
       writeDiagSnapshotLastStatus_({
         date: normToday,
@@ -24166,7 +24878,7 @@ function saveTelegramDiagSnapshotForDay_(todayKey, todayItems, ssOpt, nowStampOp
       date: normToday,
       at: stampStr,
       result: finalResultCode,
-      rows: upsertedTodayCount,
+      rows: reportedStockRows,
       prevRowsMigrated: prevMigratedCount
     });
     return true;
@@ -24628,22 +25340,25 @@ function readTelegramDiagSentStore_(ymd, propsOpt) {
   try {
     var props = propsOpt || PropertiesService.getScriptProperties();
     if (!props) {
-      return { ok: false, empty: false, degraded: true, reason: "properties_unavailable", sections: {}, hashes: {}, names: {}, overviewSent: false };
+      return { ok: false, empty: false, degraded: true, reason: "properties_unavailable", sections: {}, hashes: {}, names: {}, market: {}, overviewSent: false };
     }
     var raw = props.getProperty(propKey);
     if (raw === null || raw === undefined || String(raw).trim() === "") {
-      return { ok: true, empty: true, degraded: false, reason: "", sections: {}, hashes: {}, names: {}, overviewSent: false };
+      return { ok: true, empty: true, degraded: false, reason: "", sections: {}, hashes: {}, names: {}, market: {}, overviewSent: false };
     }
     var rawStr = String(raw);
     if (utf8ByteLength_(rawStr) > TG_DIAG_SENT_MAX_BYTES) {
-      return { ok: false, empty: false, degraded: true, reason: "exceeds_8kb", sections: {}, hashes: {}, names: {}, overviewSent: true };
+      return { ok: false, empty: false, degraded: true, reason: "exceeds_8kb", sections: {}, hashes: {}, names: {}, market: {}, overviewSent: true };
     }
     var parsed = JSON.parse(rawStr);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { ok: false, empty: false, degraded: true, reason: "invalid_json", sections: {}, hashes: {}, names: {}, overviewSent: true };
+      return { ok: false, empty: false, degraded: true, reason: "invalid_json", sections: {}, hashes: {}, names: {}, market: {}, overviewSent: true };
     }
+    var market = (parsed._market && typeof parsed._market === "object" && !Array.isArray(parsed._market))
+      ? Object.assign({}, parsed._market)
+      : ((parsed.market && typeof parsed.market === "object" && !Array.isArray(parsed.market)) ? Object.assign({}, parsed.market) : {});
     if (parsed._overflow === true) {
-      return { ok: false, empty: false, degraded: true, reason: "overflow_flag", sections: {}, hashes: {}, names: {}, overviewSent: Boolean(parsed._overviewSent !== false) };
+      return { ok: false, empty: false, degraded: true, reason: "overflow_flag", sections: {}, hashes: {}, names: {}, market: market, overviewSent: Boolean(parsed._overviewSent !== false) };
     }
     var sections = {};
     var hashes = (parsed._hashes && typeof parsed._hashes === "object" && !Array.isArray(parsed._hashes))
@@ -24677,10 +25392,11 @@ function readTelegramDiagSentStore_(ymd, propsOpt) {
       sections: sections,
       hashes: hashes,
       names: names,
+      market: market,
       overviewSent: ovSent
     };
   } catch (eR) {
-    return { ok: false, empty: false, degraded: true, reason: "read_error", sections: {}, hashes: {}, names: {}, overviewSent: true };
+    return { ok: false, empty: false, degraded: true, reason: "read_error", sections: {}, hashes: {}, names: {}, market: {}, overviewSent: true };
   }
 }
 
@@ -24712,7 +25428,7 @@ function saveTelegramDiagSentStore_(ymd, storeData, propsOpt) {
       } catch (eClean) {}
     }
 
-    // s20b §2 & s20c §3：合併既有當日記錄（未被覆寫的段落、段落 eventHash 與代號名稱一律保留上一版記錄）
+    // s20b §2 & s20c §3 & s35b §6 (H3)：合併既有當日記錄（未被覆寫的段落、段落 eventHash、大盤總覽狀態與代號名稱一律保留上一版記錄）
     var existingStore = readTelegramDiagSentStore_(cleanYmd, props);
     var mergedSections = (!existingStore.degraded && existingStore.sections)
       ? Object.assign({}, existingStore.sections)
@@ -24735,6 +25451,12 @@ function saveTelegramDiagSentStore_(ymd, storeData, propsOpt) {
     if (storeData && storeData.names && typeof storeData.names === "object") {
       Object.assign(mergedNames, storeData.names);
     }
+    var mergedMarket = (existingStore.market && typeof existingStore.market === "object")
+      ? Object.assign({}, existingStore.market)
+      : {};
+    if (storeData && storeData.market && typeof storeData.market === "object" && !Array.isArray(storeData.market)) {
+      Object.assign(mergedMarket, storeData.market);
+    }
     var mergedOverviewSent = Boolean(
       (!existingStore.degraded && existingStore.overviewSent) ||
       (storeData && storeData.overviewSent)
@@ -24752,6 +25474,9 @@ function saveTelegramDiagSentStore_(ymd, storeData, propsOpt) {
     if (mergedOverviewSent) {
       payload._overviewSent = true;
     }
+    if (Object.keys(mergedMarket).length > 0) {
+      payload._market = mergedMarket;
+    }
     if (Object.keys(mergedNames).length > 0) {
       payload._names = mergedNames;
     }
@@ -24767,7 +25492,9 @@ function saveTelegramDiagSentStore_(ymd, storeData, propsOpt) {
     if (byteLen > TG_DIAG_SENT_MAX_BYTES) {
       Logger.log("⚠️ saveTelegramDiagSentStore_ 寫入降級: error_type=exceeds_8kb bytes=" + byteLen);
       try {
-        props.setProperty(propKey, JSON.stringify({ _overflow: true, _overviewSent: mergedOverviewSent }));
+        var ovPayload = { _overflow: true, _overviewSent: mergedOverviewSent };
+        if (Object.keys(mergedMarket).length > 0) ovPayload._market = mergedMarket;
+        props.setProperty(propKey, JSON.stringify(ovPayload));
       } catch (eOv) {
         Logger.log("⚠️ saveTelegramDiagSentStore_ 寫入失敗: error_type=overflow_marker_write_error bytes=" + byteLen);
       }
@@ -25004,11 +25731,66 @@ function buildDiagnosisSectionDiff_(sectionItems, prevSectionHashes, nameMap, is
  * s20 §2 ~ §6 純函式：將技術體檢結果拆為 7 則依序獨立事件（diag_overview、diag_defense、diag_keylevels、diag_upgrade、diag_downgrade、diag_stand2、diag_break2）
  */
 function buildTelegramDiagnosisMessages_(todayItems, prevSnapshotMap, pocketLines, prevDateKey, expectedPrevDateKey, opts) {
-  var items = Array.isArray(todayItems) ? todayItems : [];
+  var rawInputItems = Array.isArray(todayItems) ? todayItems : [];
   var options = (opts && typeof opts === "object") ? opts : {};
   var runInfoLine = formatDiagnosisRunInfoLine_(options.runInfo, options.now);
   var stand2Scopes = Array.isArray(options.stand2Scopes) ? options.stand2Scopes : TG_DIAG_STAND2_SCOPES;
   var break2Scopes = Array.isArray(options.break2Scopes) ? options.break2Scopes : TG_DIAG_BREAK2_SCOPES;
+
+  var isIndexDiagItem = function(it) {
+    if (!it || !it.code) return false;
+    var c = normalizeCode_(it.code);
+    return String(it.scopeType || "").trim() === "大盤" || c === "TSE000" || c === "OTC000";
+  };
+
+  // s35 §1 & §4：將輸入中的大盤列與個股列嚴格分離，大盤絕不進入個股統計或個股段落
+  var items = [];
+  var marketByCode = { TSE000: null, OTC000: null };
+  var hasExplicitMarketInput = false;
+
+  rawInputItems.forEach(function(it) {
+    if (!it || !it.code) return;
+    if (isIndexDiagItem(it)) {
+      var mc = normalizeCode_(it.code);
+      if (mc === "TSE000" || mc === "OTC000") {
+        marketByCode[mc] = it;
+        hasExplicitMarketInput = true;
+      }
+      return;
+    }
+    items.push(it);
+  });
+
+  if (Array.isArray(options.todayMarketItems) && options.todayMarketItems.length > 0) {
+    hasExplicitMarketInput = true;
+    options.todayMarketItems.forEach(function(mit) {
+      if (!mit || !mit.code) return;
+      var mc = normalizeCode_(mit.code);
+      if (mc === "TSE000" || mc === "OTC000") {
+        marketByCode[mc] = mit;
+      }
+    });
+  }
+  if (options.marketDiag && typeof options.marketDiag === "object") {
+    if (Array.isArray(options.marketDiag)) {
+      if (options.marketDiag.length > 0) hasExplicitMarketInput = true;
+      options.marketDiag.forEach(function(mit) {
+        if (!mit || !mit.code) return;
+        var mc = normalizeCode_(mit.code);
+        if (mc === "TSE000" || mc === "OTC000") marketByCode[mc] = mit;
+      });
+    } else {
+      ["TSE000", "OTC000"].forEach(function(mc) {
+        if (options.marketDiag[mc] && typeof options.marketDiag[mc] === "object") {
+          marketByCode[mc] = options.marketDiag[mc];
+          hasExplicitMarketInput = true;
+        }
+      });
+    }
+  }
+  if (options.includeMarketOverview === true) {
+    hasExplicitMarketInput = true;
+  }
 
   var isExactPrevDay = Boolean(
     expectedPrevDateKey &&
@@ -25170,13 +25952,190 @@ function buildTelegramDiagnosisMessages_(todayItems, prevSnapshotMap, pocketLine
     }
   });
 
+  var stockUpgradeCount = upgradeRecords.length;
+  var stockDowngradeCount = downgradeRecords.length;
+
+  // s35 §4 & s35b §6 (H3)：產生第一則「帳戶總覽」末尾的「大盤」段落；
+  // 重跑時（isRerunForMarket），只有在以下兩種情況才把某檔大盤併入 diag_upgrade／diag_downgrade：
+  // 1. 第一次送總覽時該檔為 "unupdated"（尚未有今日資料），重跑時補上今日資料，且今日分級與前一交易日不同
+  // 2. 重跑時的分級與第一次送總覽時的分級不同（以第一次送總覽時的分級作為比對基準，並註明「（與今日稍早相比）」）
+  var isRerunForMarket = Boolean(
+    options.isRerun === true ||
+    (options.runInfo && String(options.runInfo.kind || "").trim() === "retry") ||
+    options.overviewAlreadySent === true
+  );
+  var overviewMarketState = (options.overviewMarketState && typeof options.overviewMarketState === "object" && !Array.isArray(options.overviewMarketState))
+    ? options.overviewMarketState
+    : null;
+  var overviewMarketSnapshot = {};
+  var parseOvLabelCounts = function(lbl) {
+    var sStr = String(lbl || "").trim();
+    var sM = sStr.match(/立\s*([123])/);
+    var bM = sStr.match(/破\s*([123])/);
+    return {
+      stand: sM ? parseInt(sM[1], 10) : 0,
+      breakNum: bM ? parseInt(bM[1], 10) : 0
+    };
+  };
+  var marketOverviewLines = [];
+  var marketDefsForTg = [
+    { code: "TSE000", defaultName: "加權指數" },
+    { code: "OTC000", defaultName: "櫃買指數" }
+  ];
+  var normTodayOpt = options.todayKey ? equityDateKey_(options.todayKey) : "";
+
+  marketDefsForTg.forEach(function(mDef, mIdx) {
+    var mIt = marketByCode[mDef.code] || null;
+    var mName = (mIt && mIt.name) ? String(mIt.name).trim() : mDef.defaultName;
+    nameMap[mDef.code] = mName;
+
+    var mDateNorm = mIt && (mIt.date || mIt.dataDate) ? normalizeDiagnosisDateCell_(mIt.date || mIt.dataDate) : "";
+    var isMarketStale = Boolean(
+      !mIt ||
+      mIt.barSource === "資料未更新" ||
+      mIt.barSource === "資料過期" ||
+      (mIt.updatedAt && String(mIt.updatedAt).indexOf("資料過期") !== -1) ||
+      (normTodayOpt && mDateNorm && mDateNorm !== normTodayOpt)
+    );
+
+    if (isMarketStale) {
+      overviewMarketSnapshot[mDef.code] = "unupdated";
+      marketOverviewLines.push("・<b>" + tgEscapeHtml_(mName) + "</b>：大盤資料未更新");
+      return;
+    }
+
+    var mCurStand = (mIt.signal && typeof mIt.signal.standCount === "number")
+      ? mIt.signal.standCount
+      : parseStandBreakLevelNum_(mIt.standStatus, "立");
+    var mCurBreak = (mIt.signal && typeof mIt.signal.breakCount === "number")
+      ? mIt.signal.breakCount
+      : parseStandBreakLevelNum_(mIt.breakStatus, "破");
+    var mCurScore = mCurStand - mCurBreak;
+    var mCurLabel = formatCompactStandBreakLabel_(mCurStand, mCurBreak);
+    overviewMarketSnapshot[mDef.code] = mCurLabel;
+    var mDefFieldHtml = formatDiagDefenseFieldHtml_(mIt);
+    var pvM = (isExactPrevDay && prevSnapshotMap && prevSnapshotMap[mDef.code]) ? prevSnapshotMap[mDef.code] : null;
+
+    var mChgText = "前一交易日無快照";
+    var mScoreDiff = 0;
+    var mPrevLabel = "";
+    var mMixedSame = false;
+    if (pvM) {
+      var mPrevStand = typeof pvM.standCount === "number" ? pvM.standCount : parseStandBreakLevelNum_(pvM.standStatus, "立");
+      var mPrevBreak = typeof pvM.breakCount === "number" ? pvM.breakCount : parseStandBreakLevelNum_(pvM.breakStatus, "破");
+      var mPrevScore = mPrevStand - mPrevBreak;
+      mScoreDiff = mCurScore - mPrevScore;
+      mPrevLabel = formatCompactStandBreakLabel_(mPrevStand, mPrevBreak);
+      mMixedSame = (mScoreDiff === 0 && (mCurStand !== mPrevStand || mCurBreak !== mPrevBreak));
+
+      if (mScoreDiff > 0) {
+        mChgText = "升級：" + mPrevLabel + " → " + mCurLabel;
+      } else if (mScoreDiff < 0) {
+        mChgText = "降級：" + mPrevLabel + " → " + mCurLabel;
+      } else if (mMixedSame) {
+        mChgText = "降級：" + mPrevLabel + " → " + mCurLabel + "（立破互見）";
+      } else {
+        mChgText = "不變";
+      }
+    }
+
+    if (isRerunForMarket) {
+      var prevOvLabel = (overviewMarketState && typeof overviewMarketState[mDef.code] === "string")
+        ? overviewMarketState[mDef.code].trim()
+        : "";
+      // s35d D1 (H3)：整個 _market 不存在、_market 缺少該代號、store 讀取失敗或降級後沒有 _market，一律與 "unupdated" 同樣視為「未記錄」處理
+      var isUnrecordedOrUnupdated = (!prevOvLabel || prevOvLabel === "unupdated");
+      if (isUnrecordedOrUnupdated && pvM && (mScoreDiff !== 0 || mMixedSame)) {
+        // 情況 1：第一次送總覽時該檔為 "unupdated" 或未記錄，重跑時有今日資料且與前一交易日分級不同 -> 依前一交易日比較併入升級／降級段落
+        var mHeaderHtml1 = "・<b>" + tgEscapeHtml_(mDef.code + (mName ? " " + mName : "")) + "</b>（大盤）";
+        var mTransHtml1 = "<b>" + tgEscapeHtml_(mPrevLabel + " → " + mCurLabel) + "</b>" +
+          (mMixedSame ? "（立破互見）" : "");
+        var mChgQuote1 = formatDiagExpandableQuoteHtml_(mIt, {
+          includePrevReason: true,
+          prevReasons: pvM.reasons,
+          prevDateMmDd: prevDateMmDd
+        });
+        var mChgBlock1 = mHeaderHtml1 + mTransHtml1 + "｜" + mDefFieldHtml + "\n" + mChgQuote1;
+        var mRec1 = {
+          code: mDef.code,
+          name: mName,
+          scopeRank: 2,
+          absDiff: Math.abs(mScoreDiff),
+          isMixedSameScore: mMixedSame,
+          origIdx: 1000 + mIdx,
+          stableBlock: mChgBlock1,
+          shortHash: computeTelegramHash_(mChgBlock1).slice(0, 12)
+        };
+        if (mScoreDiff > 0) {
+          upgradeRecords.push(mRec1);
+        } else {
+          downgradeRecords.push(mRec1);
+        }
+      } else if (prevOvLabel && prevOvLabel !== "unupdated" && prevOvLabel !== mCurLabel) {
+        // 情況 2：重跑時的分級與第一次送總覽時的分級不同（以第一次送總覽時的分級作為比對基準，並註明「（與今日稍早相比）」）
+        var ovCounts = parseOvLabelCounts(prevOvLabel);
+        var ovScore = ovCounts.stand - ovCounts.breakNum;
+        var ovScoreDiff = mCurScore - ovScore;
+        var ovMixedSame = (ovScoreDiff === 0 && (mCurStand !== ovCounts.stand || mCurBreak !== ovCounts.breakNum));
+        if (ovScoreDiff !== 0 || ovMixedSame) {
+          var mHeaderHtml2 = "・<b>" + tgEscapeHtml_(mDef.code + (mName ? " " + mName : "")) + "</b>（大盤）";
+          var mTransHtml2 = "<b>" + tgEscapeHtml_(prevOvLabel + " → " + mCurLabel) + "</b>" +
+            (ovMixedSame ? "（立破互見）" : "") + "（與今日稍早相比）";
+          var mChgQuote2 = formatDiagExpandableQuoteHtml_(mIt, {
+            includePrevReason: Boolean(pvM && pvM.reasons),
+            prevReasons: pvM ? pvM.reasons : "",
+            prevDateMmDd: prevDateMmDd
+          });
+          var mChgBlock2 = mHeaderHtml2 + mTransHtml2 + "｜" + mDefFieldHtml + "\n" + mChgQuote2;
+          var mRec2 = {
+            code: mDef.code,
+            name: mName,
+            scopeRank: 2,
+            absDiff: Math.abs(ovScoreDiff),
+            isMixedSameScore: ovMixedSame,
+            comparedToOverview: true,
+            origIdx: 1000 + mIdx,
+            stableBlock: mChgBlock2,
+            shortHash: computeTelegramHash_(mChgBlock2).slice(0, 12)
+          };
+          if (ovScoreDiff > 0) {
+            upgradeRecords.push(mRec2);
+          } else {
+            downgradeRecords.push(mRec2);
+          }
+        }
+      }
+    }
+
+    var mNd = mIt.nextDay || null;
+    var mBm = (mNd && mNd.breakMa && mNd.breakMa.available && mNd.breakMa.triggerPrice !== null && mNd.breakMa.triggerPrice !== undefined)
+      ? mNd.breakMa
+      : null;
+    var mSm = (mNd && mNd.standMa && mNd.standMa.available && mNd.standMa.triggerPrice !== null && mNd.standMa.triggerPrice !== undefined)
+      ? mNd.standMa
+      : null;
+    var mKlParts = [];
+    if (mBm) {
+      mKlParts.push("破線 ≤ <b>" + tgEscapeHtml_(fmtTickPrice_(mBm.triggerPrice)) + "</b>");
+    }
+    if (mSm) {
+      mKlParts.push("立線 ≥ <b>" + tgEscapeHtml_(fmtTickPrice_(mSm.triggerPrice)) + "</b>");
+    }
+    var mKlHtml = mKlParts.length ? ("明日 " + mKlParts.join("／")) : "明日關鍵價 不可用";
+
+    marketOverviewLines.push(
+      "・<b>" + tgEscapeHtml_(mName) + "</b>：<b>" + tgEscapeHtml_(mCurLabel) + "</b>（" + tgEscapeHtml_(mChgText) + "）｜" +
+      mDefFieldHtml + "｜" + mKlHtml
+    );
+  });
+
   // 排序：
   // - 明日關鍵價：持股在前、觀察股在後，組內依原順序或代號
   keylevelRecords.sort(function(a, b) {
     if (a.scopeRank !== b.scopeRank) return a.scopeRank - b.scopeRank;
     return a.origIdx - b.origIdx;
   });
-  // - 升級 / 降級：持股在前、觀察股在後；組內依分數變化幅度大到小，再依代號
+  // - 升級 / 降級：持股在前、觀察股在後、大盤在最後；組內依分數變化幅度大到小，再依代號
   var sortScoreChange = function(a, b) {
     if (a.scopeRank !== b.scopeRank) return a.scopeRank - b.scopeRank;
     if (b.absDiff !== a.absDiff) return b.absDiff - a.absDiff;
@@ -25194,11 +26153,11 @@ function buildTelegramDiagnosisMessages_(todayItems, prevSnapshotMap, pocketLine
   stand2Records.sort(sortByLevelDesc);
   break2Records.sort(sortByLevelDesc);
 
-  // (1) diag_overview：錢袋 1、錢袋 2、合計 + 一行索引
+  // (1) diag_overview：錢袋 1、錢袋 2、合計 + 一行索引 + 大盤段落
   var indexLine = isExactPrevDay
     ? ("本次：跌破防守 " + defenseRecords.length +
-       "｜升級 " + upgradeRecords.length +
-       "｜降級 " + downgradeRecords.length +
+       "｜升級 " + stockUpgradeCount +
+       "｜降級 " + stockDowngradeCount +
        "｜立2以上 " + stand2Records.length +
        "｜破2以上 " + break2Records.length)
     : ("本次：跌破防守 " + defenseRecords.length +
@@ -25211,6 +26170,12 @@ function buildTelegramDiagnosisMessages_(todayItems, prevSnapshotMap, pocketLine
     overviewBlocks.push(pocketLines.join("\n"));
   }
   overviewBlocks.push(tgEscapeHtml_(indexLine));
+  if (hasExplicitMarketInput && marketOverviewLines.length > 0) {
+    overviewBlocks.push("📊 <b>大盤</b>\n" + marketOverviewLines.join("\n"));
+  }
+
+  var hasOvComparedUpg = upgradeRecords.some(function(r) { return r && r.comparedToOverview === true; });
+  var hasOvComparedDwn = downgradeRecords.some(function(r) { return r && r.comparedToOverview === true; });
 
   var overviewTitle = "💰 帳戶總覽";
   var orderedSpecs = [
@@ -25249,7 +26214,7 @@ function buildTelegramDiagnosisMessages_(todayItems, prevSnapshotMap, pocketLine
       order: 4,
       eventKey: "diag_upgrade",
       headerTitle: "⬆️ 分級升級（" + upgradeRecords.length + " 檔）",
-      shouldSend: isExactPrevDay && upgradeRecords.length > 0,
+      shouldSend: (isExactPrevDay || hasOvComparedUpg) && upgradeRecords.length > 0,
       skipOnRerun: false,
       count: upgradeRecords.length,
       records: upgradeRecords
@@ -25258,7 +26223,7 @@ function buildTelegramDiagnosisMessages_(todayItems, prevSnapshotMap, pocketLine
       order: 5,
       eventKey: "diag_downgrade",
       headerTitle: "⬇️ 分級降級（" + downgradeRecords.length + " 檔）",
-      shouldSend: isExactPrevDay && downgradeRecords.length > 0,
+      shouldSend: (isExactPrevDay || hasOvComparedDwn) && downgradeRecords.length > 0,
       skipOnRerun: false,
       count: downgradeRecords.length,
       records: downgradeRecords
@@ -25301,11 +26266,12 @@ function buildTelegramDiagnosisMessages_(todayItems, prevSnapshotMap, pocketLine
     runInfoLine: runInfoLine,
     indexLine: indexLine,
     nameMap: nameMap,
+    overviewMarketSnapshot: overviewMarketSnapshot,
     counts: {
       defense: defenseRecords.length,
       keylevels: keylevelRecords.length,
-      upgrade: upgradeRecords.length,
-      downgrade: downgradeRecords.length,
+      upgrade: stockUpgradeCount,
+      downgrade: stockDowngradeCount,
       stand2: stand2Records.length,
       break2: break2Records.length
     },
@@ -25324,16 +26290,39 @@ function sendTelegramDiagnosisSummary_(todayDiagItems, todayKey, opts) {
   var snapStamp = options.now instanceof Date
     ? Utilities.formatDate(options.now, "Asia/Taipei", "yyyy/MM/dd HH:mm:ss")
     : undefined;
-  var validTodayItems = filterTodayDiagnosisItems_(todayDiagItems, todayKey);
+  var allValidToday = filterTodayDiagnosisItems_(todayDiagItems, todayKey);
+  var isIdxItem = function(it) {
+    if (!it || !it.code) return false;
+    var c = normalizeCode_(it.code);
+    return String(it.scopeType || "").trim() === "大盤" || c === "TSE000" || c === "OTC000";
+  };
+  var validTodayItems = allValidToday.filter(function(it) { return !isIdxItem(it); });
+  var inlineMarketItems = allValidToday.filter(isIdxItem);
+  var explicitMarketItems = Array.isArray(options.todayMarketItems)
+    ? filterTodayDiagnosisItems_(options.todayMarketItems, todayKey)
+    : [];
+  if (options.marketDiag && typeof options.marketDiag === "object" && !Array.isArray(options.marketDiag)) {
+    ["TSE000", "OTC000"].forEach(function(mc) {
+      var mObj = options.marketDiag[mc];
+      if (mObj && typeof mObj === "object") {
+        var fArr = filterTodayDiagnosisItems_([mObj], todayKey);
+        if (fArr.length > 0 && !explicitMarketItems.some(function(x) { return normalizeCode_(x.code) === mc; })) {
+          explicitMarketItems.push(fArr[0]);
+        }
+      }
+    });
+  }
+  var validMarketItems = explicitMarketItems.length > 0 ? explicitMarketItems : inlineMarketItems;
+
   if (!validTodayItems.length) {
-    saveTelegramDiagSnapshotForDay_(todayKey, [], options.ss || null, snapStamp);
+    saveTelegramDiagSnapshotForDay_(todayKey, [], options.ss || null, snapStamp, null, validMarketItems);
     return { ok: false, skipped: true, reason: "no_today_items" };
   }
 
   var normToday = equityDateKey_(todayKey);
   var cfg = getTelegramConfig_();
   if (!cfg.enabled) {
-    saveTelegramDiagSnapshotForDay_(normToday, validTodayItems, options.ss || null, snapStamp);
+    saveTelegramDiagSnapshotForDay_(normToday, validTodayItems, options.ss || null, snapStamp, null, validMarketItems);
     Logger.log("Telegram 未啟用或未設定 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID，靜默略過。");
     return { ok: false, skipped: true, reason: cfg.reason || "telegram_not_configured" };
   }
@@ -25350,20 +26339,39 @@ function sendTelegramDiagnosisSummary_(todayDiagItems, todayKey, opts) {
     ? options.pocketLines
     : readPocketAmountsForTelegram_();
 
+  var ymd = normToday.replace(/\//g, "");
+  var sentStore = readTelegramDiagSentStore_(ymd);
+
+  var buildOpts = Object.assign({}, options, {
+    todayKey: normToday,
+    overviewAlreadySent: Boolean(sentStore.overviewSent),
+    overviewMarketState: (options.overviewMarketState && typeof options.overviewMarketState === "object")
+      ? options.overviewMarketState
+      : ((sentStore.market && Object.keys(sentStore.market).length > 0) ? sentStore.market : null),
+    includeMarketOverview: Boolean(
+      options.includeMarketOverview === true ||
+      (options.marketDiag && typeof options.marketDiag === "object" && Object.keys(options.marketDiag).length > 0) ||
+      (Array.isArray(options.todayMarketItems) && options.todayMarketItems.length > 0) ||
+      inlineMarketItems.length > 0
+    )
+  });
+  if (inlineMarketItems.length > 0 && !buildOpts.todayMarketItems) {
+    buildOpts.todayMarketItems = inlineMarketItems;
+  }
+
   var built = buildTelegramDiagnosisMessages_(
     validTodayItems,
     prevSnapMap,
     pocketLines,
     prevDateKey,
     expectedPrevTradingDay,
-    options
+    buildOpts
   );
 
-  var ymd = normToday.replace(/\//g, "");
-  var sentStore = readTelegramDiagSentStore_(ymd);
   var nextSectionsStore = Object.assign({}, sentStore.sections || {});
   var nextHashesStore = Object.assign({}, sentStore.hashes || {});
   var nextNamesStore = Object.assign({}, sentStore.names || {}, built.nameMap || {});
+  var nextMarketStore = Object.assign({}, sentStore.market || {});
   var nextOverviewSent = Boolean(sentStore.overviewSent);
 
   var enqueuedEvents = [];
@@ -25480,6 +26488,9 @@ function sendTelegramDiagnosisSummary_(todayDiagItems, todayKey, opts) {
         anyEnqueued = true;
         enqueuedEvents.push(evKey);
         if (evKey === "diag_overview") {
+          if (!nextOverviewSent && built.overviewMarketSnapshot && typeof built.overviewMarketSnapshot === "object") {
+            nextMarketStore = Object.assign({}, built.overviewMarketSnapshot);
+          }
           nextOverviewSent = true;
         } else {
           nextSectionsStore[evKey] = msgSpec.itemHashes;
@@ -25496,7 +26507,8 @@ function sendTelegramDiagnosisSummary_(todayDiagItems, todayKey, opts) {
       overviewSent: nextOverviewSent,
       sections: nextSectionsStore,
       hashes: nextHashesStore,
-      names: nextNamesStore
+      names: nextNamesStore,
+      market: nextMarketStore
     });
   }
 
@@ -25506,7 +26518,7 @@ function sendTelegramDiagnosisSummary_(todayDiagItems, todayKey, opts) {
   var extraPrevBatches = (prevSnapInfo.usedFallback && prevSnapInfo.dateKey && Array.isArray(prevSnapInfo.mergedPrevItems) && prevSnapInfo.mergedPrevItems.length > 0)
     ? [{ dateKey: prevSnapInfo.dateKey, items: prevSnapInfo.mergedPrevItems }]
     : null;
-  var snapSaved = saveTelegramDiagSnapshotForDay_(normToday, validTodayItems, options.ss || null, snapStamp, extraPrevBatches);
+  var snapSaved = saveTelegramDiagSnapshotForDay_(normToday, validTodayItems, options.ss || null, snapStamp, extraPrevBatches, validMarketItems);
 
   return {
     ok: anyOk,

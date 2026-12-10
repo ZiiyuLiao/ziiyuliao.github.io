@@ -162,9 +162,32 @@ function loadBackend(overrides = {}) {
   let uuidSeq = 1;
   const menus = [];
 
+  const fixedNowMs = overrides.now instanceof Date
+    ? overrides.now.getTime()
+    : (typeof overrides.now === "number" && isFinite(overrides.now) ? overrides.now : null);
+  let SandboxDate = Date;
+  if (fixedNowMs !== null) {
+    const RealDate = Date;
+    function MockDate(...args) {
+      if (!(this instanceof MockDate)) {
+        return new RealDate(fixedNowMs).toString();
+      }
+      if (args.length === 0) {
+        return new RealDate(fixedNowMs);
+      }
+      return new RealDate(...args);
+    }
+    Object.setPrototypeOf(MockDate, RealDate);
+    MockDate.prototype = RealDate.prototype;
+    MockDate.now = () => fixedNowMs;
+    MockDate.parse = RealDate.parse.bind(RealDate);
+    MockDate.UTC = RealDate.UTC.bind(RealDate);
+    SandboxDate = MockDate;
+  }
+
   const sandbox = {
     console,
-    Date,
+    Date: SandboxDate,
     Math,
     JSON,
     String,

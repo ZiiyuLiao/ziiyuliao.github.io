@@ -745,6 +745,7 @@ test("階段 T-4 (D-T3 / D-T5)：單次時間預算 (20秒) 與單次上限 (10�
 test("階段 T-6 (s16 A1/A2 & s16b D-T9/D-T10)：佇列禁止 clear-and-rewrite、TG_QUEUE_PENDING 自癒、D-T9 新舊兩版同時 pending 只送新版、D-T10 佇列第 12 欄『已通知』（unknown 後中斷、通知寫入失敗重試、並發時其他列不受影響）", () => {
   const apiCalls = [];
   const { ctx, propsStore, sheetMap } = loadBackend({
+    now: new Date("2026-12-02T15:00:00+08:00"),
     properties: {
       TELEGRAM_ENABLED: "Y",
       TELEGRAM_BOT_TOKEN: FAKE_BOT_TOKEN,
@@ -1144,6 +1145,7 @@ test("階段 T-5 (D-T7)：技術體檢前一交易日比對（跨週末/休市�
   // 2026/12/02 是週三，前一交易日應為 2026/12/01（週二）。
   // 先測試 D-T7 測試項目 11-(a)：若快照只有 2026/11/27（缺少前一交易日 2026/12/01 的快照），不得拿更舊的 2026/11/27 來比，必須輸出「前一交易日無快照，無法比較」
   const { ctx, propsStore } = loadBackend({
+    now: new Date("2026-12-02T14:45:00+08:00"),
     properties: {
       TELEGRAM_ENABLED: "Y",
       WEBAPP_TOKEN: VALID_WEBAPP,
@@ -1423,6 +1425,7 @@ test("階段 T (#12 / s17 追加)：每日 50 則通知上限已滿與跨批中�
     }
 
     const { ctx, sheetMap } = loadBackend({
+      now: new Date("2026-12-02T15:05:00+08:00"),
       properties: {
         TELEGRAM_ENABLED: "Y",
         TELEGRAM_BOT_TOKEN: FAKE_BOT_TOKEN,
@@ -1509,6 +1512,7 @@ test("階段 T (#12 / s17 追加)：每日 50 則通知上限已滿與跨批中�
     }
 
     const { ctx, sheetMap } = loadBackend({
+      now: new Date("2026-12-02T16:05:00+08:00"),
       properties: {
         TELEGRAM_ENABLED: "Y",
         TELEGRAM_BOT_TOKEN: FAKE_BOT_TOKEN,
@@ -1571,6 +1575,7 @@ test("階段 T (#12 / s17 追加)：每日 50 則通知上限已滿與跨批中�
     }
 
     const { ctx: ctxRev, sheetMap: smRev } = loadBackend({
+      now: new Date("2026-12-02T15:05:00+08:00"),
       properties: {
         TELEGRAM_ENABLED: "Y",
         TELEGRAM_BOT_TOKEN: FAKE_BOT_TOKEN,
@@ -3488,7 +3493,7 @@ test("s20d (#1, #2, #3)：舊 store 缺少 _hashes 時非空與變空段落皆�
         rows: 1,
         prevRowsMigrated: 2,
       });
-      assert.equal(sheetMap["體檢快照"].getLastRow(), 4, "表頭 1 列 + 前日遷移 2 列 + 今日 1 列 = 4 列");
+      assert.equal(sheetMap["體檢快照"].getLastRow(), 6, "表頭 1 列 + 前日遷移 2 列 + 今日個股 1 列 + 今日大盤 2 列 = 6 列");
     }
 
     // 案例 B：result === "write_error"（setValues 拋錯；日誌只寫錯誤類型與列數，不含內容）
@@ -3571,7 +3576,7 @@ test("s20d (#1, #2, #3)：舊 store 缺少 _hashes 時非空與變空段落皆�
       logs.length = 0;
       const resPropThrow = ctx.runDailyTechnicalDiagnosis(false, runTime);
       assert.equal(resPropThrow.ok, true, "寫 DIAG_SNAPSHOT_LAST 拋錯時體檢不得失敗");
-      assert.equal(sheetMap["體檢快照"].getLastRow(), 2, "體檢快照工作表仍正常寫入成功");
+      assert.equal(sheetMap["體檢快照"].getLastRow(), 4, "體檢快照工作表仍正常寫入成功（表頭 1 列 + 今日個股 1 列 + 今日大盤 2 列 = 4 列）");
       assert.ok(logs.some((l) => l.includes("DIAG_SNAPSHOT_LAST") && l.includes("error_type=status_prop_write_error")));
     }
   }
@@ -3582,6 +3587,7 @@ test("s31 §1 AI 摘要：送過的不送、過期的不送、pending/superseded
   let msgSeq = 700;
 
   const { ctx, sheetMap } = loadBackend({
+    now: new Date("2026-12-07T07:35:00+08:00"),
     properties: {
       TELEGRAM_ENABLED: "Y",
       TELEGRAM_BOT_TOKEN: FAKE_BOT_TOKEN,

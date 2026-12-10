@@ -156,6 +156,7 @@ test("3-2 & R1-3/R1-5/R2(#1,#2,#3) 消息原始擷取：單次實體解碼、DTD
 
   const recordedOpts = [];
   const { ctx, sheetMap } = loadBackend({
+    now: new Date("2026-12-02T07:05:00+08:00"),
     sheets: {
       持股: [
         ["表頭1"],
@@ -250,6 +251,7 @@ test("3-2 & R1-3/R1-5/R2(#1,#2,#3) 消息原始擷取：單次實體解碼、DTD
 
   // R1-5：當全部來源均回傳 307 / 擋頁時，保留舊表不清空並記錄 status = "failed"
   const { ctx: ctxFail, sheetMap: smFail } = loadBackend({
+    now: new Date("2026-12-02T20:05:00+08:00"),
     sheets: {
       持股: sheetMap["持股"]._data,
       題材對照: sheetMap["題材對照"]._data,
@@ -352,6 +354,7 @@ test("D1, D2, R1-4 & R1-7 (s4 #1,#2,#3) 完整權限矩陣、doGet Fail-Closed�
 
   const makeEnv = (propsOverride = {}) =>
     loadBackend({
+      now: new Date("2026-12-02T08:00:00+08:00"),
       properties: Object.assign(
         {
           WEBAPP_TOKEN: VALID_WEBAPP,
@@ -590,6 +593,7 @@ test("D1, D2, R1-4 & R1-7 (s4 #1,#2,#3) 完整權限矩陣、doGet Fail-Closed�
   // 3g. F2：後端驗證不可 fail-open（當「消息原始」為空時拒絕消息摘要/題材消息 raw_news_unavailable；當「題材對照」無已確認題材時拒絕題材消息 no_confirmed_themes）
   {
     const { ctx: ctxEmptyRaw } = loadBackend({
+      now: new Date("2026-12-02T08:00:00+08:00"),
       properties: { WEBAPP_TOKEN: VALID_WEBAPP, INTEL_TOKEN: VALID_INTEL, AI_SUMMARY_TOKEN: VALID_AI },
       sheets: {
         題材對照: [
@@ -608,6 +612,7 @@ test("D1, D2, R1-4 & R1-7 (s4 #1,#2,#3) 完整權限矩陣、doGet Fail-Closed�
     assert.equal(rNoRawTheme.error, "raw_news_unavailable", "消息原始為空時寫入題材消息必須 fail-closed (raw_news_unavailable)");
 
     const { ctx: ctxNoConfirmed } = loadBackend({
+      now: new Date("2026-12-02T08:00:00+08:00"),
       properties: { WEBAPP_TOKEN: VALID_WEBAPP, INTEL_TOKEN: VALID_INTEL, AI_SUMMARY_TOKEN: VALID_AI },
       sheets: {
         消息原始: [
@@ -2130,6 +2135,7 @@ test("3-4 靜態安全掃描：驗證 tools/schedule/ 與 realstock.html 無明�
 test("s17 U6 情報頁改版：origTitle 與 24 字結論驗證、今日焦點、個股卡排序與分組、篩選、兩行摘要、通知補跑已解決判斷與 HTML 跳脫", () => {
   const vm = require("node:vm");
   const { ctx, sheetMap } = loadBackend({
+    now: new Date("2026-12-02T08:00:00+08:00"),
     sheets: {
       持股: [
         ["表頭1"],
@@ -3724,6 +3730,7 @@ test("s24 Google 新聞 RSS 放慢請求、限流等待 60 秒重試一次、時
     const sleepCalls = [];
     const allReqHeaders = [];
     const { ctx } = loadBackend({
+      now: new Date("2026-12-03T19:05:00+08:00"),
       sheets: JSON.parse(JSON.stringify(baseSheets)),
       fetch: (url, opt) => {
         allReqHeaders.push({ url, headers: (opt && opt.headers) || {} });
@@ -3786,6 +3793,7 @@ test("s24 Google 新聞 RSS 放慢請求、限流等待 60 秒重試一次、時
     const sleepCalls = [];
     let blocked2360Once = false;
     const { ctx, sheetMap } = loadBackend({
+      now: new Date("2026-12-03T19:05:00+08:00"),
       sheets: JSON.parse(JSON.stringify(baseSheets)),
       fetch: (url) => {
         if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
@@ -3862,6 +3870,7 @@ test("s24 Google 新聞 RSS 放慢請求、限流等待 60 秒重試一次、時
     const rssFetchBatches = [];
     const sleepCalls = [];
     const { ctx, sheetMap } = loadBackend({
+      now: new Date("2026-12-03T19:05:00+08:00"),
       sheets: JSON.parse(JSON.stringify(baseSheets)),
       fetch: (url) => {
         if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
@@ -3916,6 +3925,7 @@ test("s24 Google 新聞 RSS 放慢請求、限流等待 60 秒重試一次、時
     let blockedOnce = false;
     const sleepCalls = [];
     const { ctx } = loadBackend({
+      now: new Date("2026-12-03T19:05:00+08:00"),
       sheets: JSON.parse(JSON.stringify(baseSheets)),
       fetch: (url) => {
         if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
@@ -3945,6 +3955,7 @@ test("s24 Google 新聞 RSS 放慢請求、限流等待 60 秒重試一次、時
     let fakeNowMs = 1700000000000;
     const sleepCalls = [];
     const { ctx } = loadBackend({
+      now: new Date("2026-12-03T19:05:00+08:00"),
       sheets: JSON.parse(JSON.stringify(baseSheets)),
       fetch: (url) => {
         if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
@@ -3979,6 +3990,7 @@ test("s24 Google 新聞 RSS 放慢請求、限流等待 60 秒重試一次、時
     let fakeNowMs = 1700000000000;
     let blockedOnce = false;
     const { ctx, sheetMap } = loadBackend({
+      now: new Date("2026-12-03T19:05:00+08:00"),
       sheets: JSON.parse(JSON.stringify(baseSheets)),
       fetch: (url) => {
         if (url.includes("t187ap04_L") || url.includes("mopsfin_t187ap04_O")) {
@@ -4142,8 +4154,8 @@ test("s24b 修正驗證：三階段短鎖與擷取租約、冷卻期間鎖競爭
       if (ms === 60000 && !inCompetitor) {
         inCompetitor = true;
         try {
-          // 在 60 秒冷卻期間，同步執行 collectAttentionDisposition 與 enqueueTelegramEvent_（必須能取得鎖並完成）
-          attentionResDuringCooldown = ctx.collectAttentionDisposition(true);
+          // 在 60 秒冷卻期間，同步執行 collectAttentionDisposition 與 enqueueTelegramEvent_（必須能取得鎖並完成；注入固定時間避免依賴真實時鐘）
+          attentionResDuringCooldown = ctx.collectAttentionDisposition(new Date("2026-12-03T19:05:00+08:00"));
           tgEnqueueResDuringCooldown = ctx.enqueueTelegramEvent_(
             "cooldown_test_ev",
             "🔔 冷卻期間並行入列測試",
