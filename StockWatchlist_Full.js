@@ -1,8 +1,8 @@
 // ==========================================
 // 全域設定區
 // ==========================================
-var APP_VERSION = "2026.12.09-14";
-var APP_FRONTEND_HASH = "3eec7aa73593d041";
+var APP_VERSION = "2026.12.10-6";
+var APP_FRONTEND_HASH = "d38430692455a104";
 
 var CONFIG = {
   LIST_SHEET_NAME: "list",          // 自選股清單分頁名稱
@@ -58,7 +58,17 @@ var CONFIG = {
     PIVOT_BARS: 3,           // 波段高低點：左右各 3 根確認（最新 3 根內不判定）
     STAND_VOL_MULT: 1.3,     // 立勢量能門檻：當日量 >= 1.3 * MAV5
     DIV_MAX_AGE_DAYS: 5,     // s22 有效背離確認後時效上限（交易日）
-    DIV_MAX_ATR_DIST: 2      // s22 有效背離距波段點上限（ATR 倍數）
+    DIV_MAX_ATR_DIST: 2,     // s22 有效背離距波段點上限（ATR 倍數）
+    // s36：下降趨勢線（參考）參數（集中管理、可調整）
+    TREND: {
+      WIN: 60,               // 回溯視窗（K 棒數）
+      PIV: 3,                // 波段高點左右確認根數
+      NEAR_HIGH: 10,         // A 落在最近 NEAR_HIGH 根內視為「接近高點」
+      TOP_ZONE: 0.95,        // 主要線頭部區門檻（>= TOP_ZONE * H[A]）
+      SHORT_WIN: 30,         // 短期線起點回溯視窗（K 棒數）
+      MIN_GAP: 5,            // 起訖點最小間隔（K 棒數）
+      TOUCH_ATR: 0.5         // 碰線判定容差（ATR14 倍數）
+    }
   }
 };
 
@@ -2485,6 +2495,12 @@ function doGet(e) {
           e.parameter.withFollowup === "1",
           e.parameter.statusOnly === "1"
         ))
+      : jsonOut_({ ok: false, error: "unauthorized" });
+  }
+  // s36 §2：唯讀趨勢圖 K 線介面 api=diag_chart&code=<代號>（token 驗證與 api=json 相同，只讀「技術體檢」）
+  if (e && e.parameter && e.parameter.api === "diag_chart") {
+    return checkWebappToken_(givenToken)
+      ? jsonOut_(getDiagChartData(e.parameter.code))
       : jsonOut_({ ok: false, error: "unauthorized" });
   }
   var isMcpSheet = Boolean(e && e.parameter && (e.parameter.format === "json" || e.parameter.sheet));
@@ -5538,12 +5554,32 @@ var MOBILE_CACHE_KEY = "MOBILE_DASHBOARD_DATA_V10"; // 升級 Cache Key 確保�
  * 任何會影響資料的寫入動作 (補資料、重建、匯入…) 都呼叫這個，
  * 不用自己猜是哪個錢袋、哪個 scope，一律全部清乾淨，簡單且不會漏清。
  */
+var DIAG_CHART_CACHE_INDEX_KEY = "DIAG_CHART_KEYS_V1";
+
 function clearMobileCache_() {
-  var keys = [];
+  var keys = [DIAG_CHART_CACHE_INDEX_KEY];
   Object.keys(POCKETS).concat(["combined"]).forEach(function (pk) {
-    keys.push(MOBILE_CACHE_KEY + "_" + pk, MOBILE_CACHE_KEY + "_" + pk + "_H");
+    var kFull = MOBILE_CACHE_KEY + "_" + pk;
+    var kHold = MOBILE_CACHE_KEY + "_" + pk + "_H";
+    keys.push(kFull, kHold);
   });
-  try { CacheService.getScriptCache().removeAll(keys); } catch (e) {}
+  try {
+    var cache = CacheService.getScriptCache();
+    if (cache) {
+      var rawChartKeys = cache.get(DIAG_CHART_CACHE_INDEX_KEY);
+      if (rawChartKeys) {
+        try {
+          var parsedKeys = JSON.parse(rawChartKeys);
+          if (Array.isArray(parsedKeys)) {
+            parsedKeys.forEach(function(ck) {
+              if (ck && keys.indexOf(ck) === -1) keys.push(String(ck));
+            });
+          }
+        } catch (eCk) {}
+      }
+      cache.removeAll(keys);
+    }
+  } catch (e) {}
 }
 
 /**
@@ -5570,7 +5606,7 @@ function getMobileWatchlistData(forceRefresh, scope, pocketKey, sharedTargetsOpt
   }
 
   if (!forceRefresh) {
-    var cached = cache.get(CACHE_KEY);
+    var cached = cacheGetChunked_(cache, CACHE_KEY);
     if (cached) {
       try { return JSON.parse(cached); } catch (e) {}
     }
@@ -6116,7 +6152,7 @@ function getMobileWatchlistData(forceRefresh, scope, pocketKey, sharedTargetsOpt
     }
   }
 
-  try { cache.put(CACHE_KEY, JSON.stringify(result), 90); } catch (e) {}
+  try { cachePutChunked_(cache, CACHE_KEY, JSON.stringify(result), 90); } catch (e) {}
   return result;
 }
 
@@ -8439,6 +8475,22 @@ function buildKeyPriceRows_(data, filter, nowMs) {
     return compareAvailableRows(a, b);
   });
 
+  // s36 §3：关键價頁「下降趨勢線」區塊（持股與觀察股依 group 1→2→3→4 排序，group 5 收合為「其他 N 檔」；無任何 trend 資料時不顯示區塊）
+  var trendSection = buildKeyPriceTrendSection_(d, fMode, holdOrder, holdStockByCode, watchOrder, watchByCode, diagHold, diagWatch, rawDataDate, todayUtc, fmtPrice, toShortMd);
+  if (Array.isArray(marketRows) && marketRows.length > 0) {
+    marketRows.forEach(function(mr) {
+      var mdg = diagMarket[mr.code] || null;
+      if (!mr.stale && mdg && mdg.trend && typeof mdg.trend === "object") {
+        var mtInfo = summarizeTrendRowForKeyPrices_(mdg.trend, fmtPrice, toShortMd);
+        mr.trendGroup = mtInfo.group;
+        mr.trendSummaryText = mtInfo.summaryText;
+      } else {
+        mr.trendGroup = null;
+        mr.trendSummaryText = "";
+      }
+    });
+  }
+
   return {
     stale: false,
     dataDate: rawDataDate,
@@ -8446,8 +8498,531 @@ function buildKeyPriceRows_(data, filter, nowMs) {
     message: "",
     marketRows: marketRows,
     triggeredRows: triggeredRows,
-    allRows: allRows
+    allRows: allRows,
+    trendSection: trendSection
   };
+}
+
+/**
+ * s36 §3 純函式：判斷體檢列是否可顯示下降趨勢線（排除未更新／過期／資料日早於今天超過 4 個日曆日）
+ */
+function isTrendRowFresh_(dg, dataOrToday) {
+  if (!dg || typeof dg !== "object" || !dg.trend || typeof dg.trend !== "object") return false;
+  if (dg.barSource === "資料未更新" || dg.barSource === "資料過期") return false;
+  if (dg.updatedAt && String(dg.updatedAt).indexOf("資料過期") !== -1) return false;
+  var dObj = (dataOrToday && typeof dataOrToday === "object") ? dataOrToday : null;
+  var rDate = String(dg.date || dg.dataDate || (dObj && dObj.diagnosis && dObj.diagnosis.dataDate) || "").replace(/^'/, "").trim();
+  if (rDate) {
+    var mR = rDate.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
+    if (!mR) return false;
+    var rUtc = Date.UTC(parseInt(mR[1], 10), parseInt(mR[2], 10) - 1, parseInt(mR[3], 10));
+    var todayStr = "";
+    if (typeof dataOrToday === "string" && dataOrToday.trim()) {
+      todayStr = getTaipeiTodayDateKey_(dataOrToday);
+    } else if (dObj && dObj.today && String(dObj.today).trim()) {
+      todayStr = getTaipeiTodayDateKey_(dObj.today);
+    } else if (dObj && dObj.now) {
+      var parsedNow = typeof dObj.now === "number" ? dObj.now : Date.parse(String(dObj.now));
+      if (!isNaN(parsedNow)) {
+        var twNow = new Date(parsedNow + 8 * 3600000);
+        todayStr = twNow.getUTCFullYear() + "/" + ("0" + (twNow.getUTCMonth() + 1)).slice(-2) + "/" + ("0" + twNow.getUTCDate()).slice(-2);
+      }
+    }
+    if (!todayStr && typeof getTaipeiTodayDateKey_ === "function") {
+      todayStr = getTaipeiTodayDateKey_();
+    }
+    var mT = String(todayStr || "").match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
+    if (mT) {
+      var tUtc = Date.UTC(parseInt(mT[1], 10), parseInt(mT[2], 10) - 1, parseInt(mT[3], 10));
+      if (Math.floor((tUtc - rUtc) / 86400000) > 4) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * s36 §3 純函式：產生卡片上的下降趨勢線突破標籤文字（大盤卡不含「參考｜」前綴；持股／觀察卡外層再加「參考｜」）
+ * - group 1（現有線全突破）：「↗ 突破下降線」，若最晚突破距今 1~3 日加「 第 N 天」
+ * - group 2（突破一條）：「↗ 突破主要線」或「↗ 突破短期線」
+ * - group 3、4、5 或無 trend／過期：回傳空字串 ""
+ */
+function buildTrendCardBadgeText_(dg, dataOrToday) {
+  if (!isTrendRowFresh_(dg, dataOrToday)) return "";
+  var tr = dg.trend;
+  var grp = Number(tr.group);
+  var main = (tr.main && typeof tr.main === "object") ? tr.main : null;
+  var sh = (tr.short && typeof tr.short === "object") ? tr.short : null;
+  var isAbove = function(ln) {
+    return Boolean(ln && (ln.state === "above" || ln.state === "above_after_retest"));
+  };
+  if (grp === 1) {
+    var activeDays = [];
+    if (isAbove(main) && typeof main.daysSince === "number" && main.daysSince >= 1) activeDays.push(main.daysSince);
+    if (isAbove(sh) && typeof sh.daysSince === "number" && sh.daysSince >= 1) activeDays.push(sh.daysSince);
+    var minDays = activeDays.length ? Math.min.apply(null, activeDays) : null;
+    if (minDays !== null && minDays >= 1 && minDays <= 3) {
+      return "↗ 突破下降線 第 " + minDays + " 天";
+    }
+    return "↗ 突破下降線";
+  }
+  if (grp === 2) {
+    if (isAbove(main)) return "↗ 突破主要線";
+    if (isAbove(sh)) return "↗ 突破短期線";
+    return "";
+  }
+  return "";
+}
+
+/**
+ * s36 §3 純函式：格式化 U2 細項視窗中單條下降趨勢線文字（含色塊、S→B、斜率、狀態與假突破重畫附註）
+ */
+function formatTrendLineInfoHtml_(ln, label, cls) {
+  if (!ln || typeof ln !== "object") return "";
+  var escHtml = function(v) {
+    if (v === undefined || v === null) return "";
+    return String(v)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  };
+  var md = function(dStr) {
+    var s = String(dStr || "").replace(/^'/, "").trim();
+    return s.length >= 10 ? s.slice(5) : s;
+  };
+  var fmtP = function(v) {
+    if (v === null || v === undefined || v === "" || isNaN(Number(v))) return "—";
+    var n = Number(v);
+    if (n >= 1000) return n.toFixed(0);
+    if (n >= 100) return n.toFixed(1);
+    return n.toFixed(2);
+  };
+  var slopeStr = (ln.slopePctPerDay !== null && ln.slopePctPerDay !== undefined && isFinite(Number(ln.slopePctPerDay)))
+    ? Number(ln.slopePctPerDay).toFixed(2)
+    : "0.00";
+  var head = '<span class="tl-key ' + escHtml(cls || "main") + '"></span>' +
+    '<b>' + escHtml(label) + '</b> ' +
+    '<span class="tl-from">' + escHtml(md(ln.sDate)) + ' ' + escHtml(fmtP(ln.sPrice)) + ' → ' + escHtml(md(ln.bDate)) + ' ' + escHtml(fmtP(ln.bPrice)) + '，每日 ' + escHtml(slopeStr) + '%</span>';
+  var body = "";
+  var distAbs = Math.abs(Number(ln.distPct) || 0).toFixed(1);
+  var brkP = (ln.breakPriceTomorrow !== null && ln.breakPriceTomorrow !== undefined) ? fmtP(ln.breakPriceTomorrow) : "—";
+  var volTxt = ln.brkOnePrice
+    ? "一字漲停"
+    : ("量 " + (ln.brkVolRatio !== null && ln.brkVolRatio !== undefined && isFinite(Number(ln.brkVolRatio)) ? Number(ln.brkVolRatio).toFixed(2) : "0.00") + " 倍 5 日均量");
+  if (ln.state === "below") {
+    body = '<b class="text-down">線下 ' + escHtml(distAbs) + '%</b>，明日收盤 ≥ <b>' + escHtml(brkP) + '</b> 才算突破';
+  } else if (ln.state === "fell_back") {
+    body = escHtml(md(ln.brkDate)) + ' 突破（第 ' + escHtml(ln.daysSince) + ' 天，' + escHtml(volTxt) + '），' +
+      '<b class="text-down">已跌回線下 ' + escHtml(distAbs) + '%</b>，收盤 ≥ <b>' + escHtml(brkP) + '</b> 才重新站上';
+  } else {
+    var when = escHtml(md(ln.brkDate)) + ' 突破（第 ' + escHtml(ln.daysSince) + ' 天，' + escHtml(volTxt) + '）';
+    var distNum = Number(ln.distPct) || 0;
+    var dist = distNum <= 30
+      ? ('<b class="text-up">在線上 ' + escHtml(distNum.toFixed(1)) + '%</b>')
+      : '<b class="text-up">已遠離趨勢線</b>';
+    var since = (Number(ln.daysSince) > 1 && ln.sinceBreakPct !== null && ln.sinceBreakPct !== undefined && isFinite(Number(ln.sinceBreakPct)))
+      ? ('，突破後 ' + (Number(ln.sinceBreakPct) >= 0 ? '+' : '') + escHtml(Number(ln.sinceBreakPct).toFixed(1)) + '%')
+      : '';
+    var fb = (Number(ln.fellBackDays) > 0)
+      ? ('，期間曾跌回 ' + escHtml(ln.fellBackDays) + ' 天')
+      : '';
+    body = when + '，' + dist + since + fb;
+  }
+  var failedNote = (Number(ln.failedBreaks) > 0)
+    ? (' <span class="tl-note">（之前有 ' + escHtml(ln.failedBreaks) + ' 次假突破，已重畫）</span>')
+    : '';
+  return '<div class="tl-line">' + head + '<div class="tl-detail">' + body + failedNote + '</div></div>';
+}
+
+/**
+ * s36 §3 純函式：整理單一 trend 物件供關鍵價頁列摘要顯示
+ */
+function summarizeTrendRowForKeyPrices_(tr, fmtPriceFn, toShortMdFn) {
+  var fmtP = typeof fmtPriceFn === "function" ? fmtPriceFn : function(r, n) {
+    if (n === null || n === undefined || !isFinite(Number(n))) return "-";
+    var v = Number(n);
+    return v >= 1000 ? v.toFixed(0) : (v >= 100 ? v.toFixed(1) : v.toFixed(2));
+  };
+  var md = typeof toShortMdFn === "function" ? toShortMdFn : function(s) {
+    var str = String(s || "").trim();
+    return str.length >= 10 ? str.slice(5) : str;
+  };
+  if (!tr || typeof tr !== "object") {
+    return {
+      group: 5,
+      groupBadge: "無下降線",
+      chipClass: "pl-far",
+      summaryText: "高點附近",
+      rightText: "",
+      sortDays: 9999,
+      sortDistPct: -9999
+    };
+  }
+  var grp = Number(tr.group) || 5;
+  var main = (tr.main && typeof tr.main === "object") ? tr.main : null;
+  var sh = (tr.short && typeof tr.short === "object") ? tr.short : null;
+  var isAbove = function(ln) {
+    return Boolean(ln && (ln.state === "above" || ln.state === "above_after_retest"));
+  };
+  var describeLineShort = function(ln, prefix) {
+    if (!ln) return "";
+    if (isAbove(ln)) {
+      var d = Number(ln.daysSince) || 1;
+      var sPct = (d > 1 && ln.sinceBreakPct !== null && ln.sinceBreakPct !== undefined && isFinite(Number(ln.sinceBreakPct)))
+        ? ("（突破後 " + (Number(ln.sinceBreakPct) >= 0 ? "+" : "") + Number(ln.sinceBreakPct).toFixed(1) + "%）")
+        : "";
+      return prefix + " " + md(ln.brkDate) + " 突破・第 " + d + " 天" + sPct;
+    }
+    var bp = (ln.breakPriceTomorrow !== null && ln.breakPriceTomorrow !== undefined) ? fmtP(ln.breakPriceTomorrow, Number(ln.breakPriceTomorrow)) : "-";
+    var dAbs = Math.abs(Number(ln.distPct) || 0).toFixed(1);
+    if (ln.state === "fell_back") {
+      return prefix + "跌回線下 " + dAbs + "%（明日 ≥ " + bp + "）";
+    }
+    return prefix + "線下 " + dAbs + "%（明日 ≥ " + bp + "）";
+  };
+
+  var groupBadge = "";
+  var chipClass = "pl-far";
+  var summaryParts = [];
+  var rightText = "";
+  var sortDays = 9999;
+  var sortDistPct = (main && isFinite(Number(main.distPct))) ? Number(main.distPct) : -9999;
+
+  if (grp === 1) {
+    var activeDays = [];
+    if (isAbove(main) && Number(main.daysSince) > 0) activeDays.push(Number(main.daysSince));
+    if (isAbove(sh) && Number(sh.daysSince) > 0) activeDays.push(Number(sh.daysSince));
+    sortDays = activeDays.length ? Math.min.apply(null, activeDays) : 9999;
+    groupBadge = (sortDays >= 1 && sortDays <= 3) ? ("↗ 已突破 第 " + sortDays + " 天") : "↗ 已突破";
+    chipClass = "pl-entry-reached";
+    var latestLn = (isAbove(sh) && isAbove(main))
+      ? (Number(sh.daysSince) <= Number(main.daysSince) ? sh : main)
+      : (isAbove(main) ? main : sh);
+    if (latestLn && latestLn.brkDate) {
+      rightText = "突破日 " + md(latestLn.brkDate);
+    }
+    if (main) summaryParts.push(describeLineShort(main, "主要線"));
+    if (sh) summaryParts.push(describeLineShort(sh, "短期線"));
+  } else if (grp === 2) {
+    var upLn = isAbove(main) ? main : sh;
+    var downLn = isAbove(main) ? sh : main;
+    sortDays = (upLn && Number(upLn.daysSince) > 0) ? Number(upLn.daysSince) : 9999;
+    groupBadge = isAbove(main) ? "↗ 突破主要線" : "↗ 突破短期線";
+    chipClass = "pl-near";
+    if (downLn && downLn.breakPriceTomorrow !== null && downLn.breakPriceTomorrow !== undefined) {
+      rightText = "另一條 ≥ " + fmtP(downLn.breakPriceTomorrow, Number(downLn.breakPriceTomorrow));
+    } else if (upLn && upLn.brkDate) {
+      rightText = "突破日 " + md(upLn.brkDate);
+    }
+    if (main) summaryParts.push(describeLineShort(main, "主要線"));
+    if (sh) summaryParts.push(describeLineShort(sh, "短期線"));
+  } else if (grp === 3) {
+    var hasFb3 = (main && main.state === "fell_back") || (sh && sh.state === "fell_back");
+    groupBadge = hasFb3 ? "跌回線下" : "接近突破";
+    chipClass = "pl-near";
+    var nearLn = (sh && sh.state === "fell_back") ? sh : (main || sh);
+    if (nearLn && nearLn.breakPriceTomorrow !== null && nearLn.breakPriceTomorrow !== undefined) {
+      rightText = "明日 ≥ " + fmtP(nearLn.breakPriceTomorrow, Number(nearLn.breakPriceTomorrow));
+    }
+    if (main) summaryParts.push(describeLineShort(main, "主要線"));
+    if (sh) summaryParts.push(describeLineShort(sh, "短期線"));
+  } else if (grp === 4) {
+    var hasFellBack = (main && main.state === "fell_back") || (sh && sh.state === "fell_back");
+    groupBadge = hasFellBack ? "跌回線下" : "線下";
+    chipClass = "pl-far";
+    var refLn = sh || main;
+    if (refLn && refLn.breakPriceTomorrow !== null && refLn.breakPriceTomorrow !== undefined) {
+      rightText = "明日 ≥ " + fmtP(refLn.breakPriceTomorrow, Number(refLn.breakPriceTomorrow));
+    }
+    if (main) summaryParts.push(describeLineShort(main, "主要線"));
+    if (sh) summaryParts.push(describeLineShort(sh, "短期線"));
+  } else {
+    var isNearH = tr.state === "near_high" || tr.reason === "near_high";
+    groupBadge = isNearH ? "高點附近" : "無下降線";
+    chipClass = "pl-far";
+    summaryParts.push(isNearH ? "近 10 日創 60 日高或距高點 < 5%，無明顯下降段" : "無可構成下降趨勢線的波段高點");
+  }
+
+  return {
+    group: grp,
+    groupBadge: groupBadge,
+    chipClass: chipClass,
+    summaryText: summaryParts.join(" ｜ "),
+    rightText: rightText,
+    sortDays: sortDays,
+    sortDistPct: sortDistPct
+  };
+}
+
+/**
+ * s36 §3 純函式：建立關鍵價頁「下降趨勢線」區塊資料（group 1→2→3→4 列入 activeRows，group 5 收合進 otherRows）
+ */
+function buildKeyPriceTrendSection_(d, fMode, holdOrder, holdStockByCode, watchOrder, watchByCode, diagHold, diagWatch, rawDataDate, todayUtc, fmtPrice, toShortMd) {
+  var activeRows = [];
+  var otherRows = [];
+  var hasAnyTrend = false;
+  var seq = 0;
+
+  var parseDateUtc = function(val) {
+    var s = String(val || "").replace(/^'/, "").trim();
+    var m = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
+    if (!m) return null;
+    return Date.UTC(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10));
+  };
+
+  var addStockTrendRow = function(role, code, metaObj, dg) {
+    if (!dg || typeof dg !== "object" || !dg.trend || typeof dg.trend !== "object") return;
+    if (dg.barSource === "資料未更新" || dg.barSource === "資料過期") return;
+    if (dg.updatedAt && String(dg.updatedAt).indexOf("資料過期") !== -1) return;
+    var rDate = String((dg && (dg.date || dg.dataDate)) || rawDataDate || "").trim();
+    if (rDate && todayUtc !== null) {
+      var rUtc = parseDateUtc(rDate);
+      if (rUtc === null || Math.floor((todayUtc - rUtc) / 86400000) > 4) return;
+    }
+    hasAnyTrend = true;
+    var isHold = role === "HOLD";
+    var roleLabel = isHold ? "持股" : "觀察";
+    var diagKey = isHold
+      ? ("hold_" + ((metaObj && metaObj.pocket) || (d && d.pocket) || "1") + "_" + code)
+      : ("watch_" + code);
+    var tInfo = summarizeTrendRowForKeyPrices_(dg.trend, fmtPrice, toShortMd);
+    var rowObj = {
+      code: code,
+      name: String((metaObj && metaObj.name) || dg.name || code).trim(),
+      role: role,
+      roleLabel: roleLabel,
+      group: tInfo.group,
+      groupBadge: tInfo.groupBadge,
+      chipClass: tInfo.chipClass,
+      summaryText: tInfo.summaryText,
+      rightText: tInfo.rightText,
+      sortDays: tInfo.sortDays,
+      sortDistPct: tInfo.sortDistPct,
+      diagKey: diagKey,
+      seqIdx: seq++
+    };
+    if (rowObj.group >= 1 && rowObj.group <= 4) {
+      activeRows.push(rowObj);
+    } else {
+      otherRows.push(rowObj);
+    }
+  };
+
+  if (fMode === "ALL" || fMode === "HOLD") {
+    holdOrder.forEach(function(code) {
+      addStockTrendRow("HOLD", code, holdStockByCode[code], diagHold[code] || diagHold[String(code)] || null);
+    });
+  }
+  if (fMode === "ALL" || fMode === "WATCH") {
+    watchOrder.forEach(function(code) {
+      addStockTrendRow("WATCH", code, watchByCode[code], diagWatch[code] || diagWatch[String(code)] || null);
+    });
+  }
+
+  activeRows.sort(function(a, b) {
+    if (a.group !== b.group) return a.group - b.group;
+    if ((a.group === 1 || a.group === 2) && a.sortDays !== b.sortDays) return a.sortDays - b.sortDays;
+    if (Math.abs(b.sortDistPct - a.sortDistPct) > 1e-9) return b.sortDistPct - a.sortDistPct;
+    return a.seqIdx - b.seqIdx;
+  });
+
+  return {
+    available: hasAnyTrend,
+    activeRows: activeRows,
+    otherRows: otherRows
+  };
+}
+
+/**
+ * s36 §3 純函式：繪製下降趨勢線 SVG K 線圖（紅漲綠跌、主要線琥珀實線、短期線藍虛線、S/B 錨點圓圈、突破日 ▲、最右側明日虛線）
+ * - K 線繪圖區一律以 clipPath 裁切，避免趨勢線延伸超出繪圖區或遮擋下方成交量
+ * - 支援傳入 50~80 根 chartBars 切片或完整 bars（依日期對應 S、B、brk 索引，找不到時退回相對位置）
+ */
+function renderTrendChartSvg_(code, name, bars, trend) {
+  if (!Array.isArray(bars) || bars.length < 2) return "";
+  var escSvg = function(v) {
+    if (v === undefined || v === null) return "";
+    return String(v)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  };
+  var fmtP = function(v) {
+    if (v === null || v === undefined || !isFinite(Number(v))) return "—";
+    var n = Number(v);
+    if (n >= 1000) return n.toFixed(0);
+    if (n >= 100) return n.toFixed(1);
+    return n.toFixed(2);
+  };
+  var md = function(s) {
+    var str = String(s || "").replace(/^'/, "").trim();
+    return str.length >= 10 ? str.slice(5) : str;
+  };
+  var tr = (trend && typeof trend === "object") ? trend : {};
+  var main = (tr.main && typeof tr.main === "object") ? tr.main : null;
+  var sh = (tr.short && typeof tr.short === "object") ? tr.short : null;
+
+  var dateIdxMap = {};
+  for (var bi = 0; bi < bars.length; bi++) {
+    var bd = bars[bi] && bars[bi][0] ? String(bars[bi][0]).replace(/^'/, "").trim() : "";
+    if (bd) dateIdxMap[bd] = bi;
+  }
+
+  // 若傳入超過 85 根完整 K 線，跟原型一樣裁切顯示區間；若已是後端裁好的 chartBars 則直接使用
+  var s0 = 0;
+  var showBars = bars;
+  if (bars.length > 85) {
+    var anchors = [bars.length - 65];
+    if (main && typeof main.S === "number") anchors.push(main.S - 2);
+    if (sh && typeof sh.S === "number") anchors.push(sh.S - 2);
+    s0 = Math.max(0, Math.min.apply(null, anchors));
+    showBars = bars.slice(s0);
+    dateIdxMap = {};
+    for (var si = 0; si < showBars.length; si++) {
+      var sd = showBars[si] && showBars[si][0] ? String(showBars[si][0]).replace(/^'/, "").trim() : "";
+      if (sd) dateIdxMap[sd] = si;
+    }
+  }
+
+  var resolveIdx = function(rawIdx, rawDate) {
+    var dKey = String(rawDate || "").replace(/^'/, "").trim();
+    if (dKey && Object.prototype.hasOwnProperty.call(dateIdxMap, dKey)) {
+      return dateIdxMap[dKey];
+    }
+    if (typeof rawIdx === "number" && isFinite(rawIdx)) {
+      var shifted = rawIdx - s0;
+      if (shifted >= 0 && shifted < showBars.length) return shifted;
+    }
+    return null;
+  };
+
+  var n = showBars.length;
+  var W = 640, H = 260, VH = 46;
+  var padL = 6, padR = 54, padT = 14, padB = 4, vPadB = 18;
+  var plotW = W - padL - padR;
+  var plotH = H - padT - padB;
+  var step = plotW / (n + 1.5);
+  var xOf = function(idx) { return padL + (idx + 0.6) * step; };
+
+  var pMin = Infinity, pMax = -Infinity, vMax = 1;
+  for (var i = 0; i < n; i++) {
+    var b = showBars[i];
+    if (!Array.isArray(b) || b.length < 5) continue;
+    var oVal = Number(b[1]), hVal = Number(b[2]), lVal = Number(b[3]), cVal = Number(b[4]), vVal = Number(b[5]) || 0;
+    if (!isFinite(oVal) || !isFinite(hVal) || !isFinite(lVal) || !isFinite(cVal)) continue;
+    if (lVal < pMin) pMin = lVal;
+    if (hVal > pMax) pMax = hVal;
+    if (isFinite(vVal) && vVal > vMax) vMax = vVal;
+  }
+
+  var mappedLines = [];
+  [[main, "#f59e0b", "", "main"], [sh, "#38bdf8", "5,3", "short"]].forEach(function(pair) {
+    var ln = pair[0];
+    if (!ln) return;
+    var iS = resolveIdx(ln.S, ln.sDate);
+    var iB = resolveIdx(ln.B, ln.bDate);
+    var iBrk = (ln.brk !== null && ln.brk !== undefined) ? resolveIdx(ln.brk, ln.brkDate) : null;
+    if (iS === null || iB === null || iB <= iS) return;
+    var sP = Number(ln.sPrice);
+    var bP = Number(ln.bPrice);
+    if (!isFinite(sP) || !isFinite(bP)) return;
+    var slope = (bP - sP) / (iB - iS);
+    if (!isFinite(slope)) return;
+    var endIdx = n; // 延伸到明日 n
+    var yEnd = sP + slope * (endIdx - iS);
+    if (sP > pMax) pMax = sP;
+    if (isFinite(yEnd) && yEnd > pMax * 0.7 && yEnd < pMax * 1.15) {
+      if (yEnd < pMin) pMin = yEnd;
+      if (yEnd > pMax) pMax = yEnd;
+    }
+    mappedLines.push({
+      ln: ln,
+      color: pair[1],
+      dash: pair[2],
+      kind: pair[3],
+      iS: iS,
+      iB: iB,
+      iBrk: iBrk,
+      sP: sP,
+      bP: bP,
+      slope: slope
+    });
+  });
+
+  if (!isFinite(pMin) || !isFinite(pMax) || pMax <= 0) return "";
+  var padP = (pMax - pMin) * 0.06 || 1;
+  pMin -= padP;
+  pMax += padP;
+  var yOf = function(p) { return padT + (1 - (p - pMin) / (pMax - pMin)) * plotH; };
+  var vyOf = function(v) { return H + VH - vPadB - (Math.max(0, v) / vMax) * (VH - vPadB - 4); };
+
+  var grid = "";
+  for (var g = 0; g <= 4; g++) {
+    var p = pMin + (pMax - pMin) * (g / 4);
+    var y = yOf(p);
+    grid += '<line x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + y.toFixed(1) + '" stroke="#1e2636" stroke-width="1"/>';
+    grid += '<text x="' + (W - padR + 4) + '" y="' + (y + 3.5).toFixed(1) + '" fill="#64748b" font-size="12" font-family="monospace">' + escSvg(fmtP(p)) + '</text>';
+  }
+
+  var candles = "", vols = "", dates = "";
+  var bw = Math.max(2, Math.min(7, step * 0.68));
+  for (var ci = 0; ci < n; ci++) {
+    var cb = showBars[ci];
+    if (!Array.isArray(cb) || cb.length < 5) continue;
+    var dt = cb[0], o = Number(cb[1]), h = Number(cb[2]), l = Number(cb[3]), c = Number(cb[4]), v = Number(cb[5]) || 0;
+    if (!isFinite(o) || !isFinite(h) || !isFinite(l) || !isFinite(c)) continue;
+    if (!isFinite(v) || v < 0) v = 0;
+    var cx = xOf(ci);
+    var prevC = (ci > 0 && showBars[ci - 1] && isFinite(Number(showBars[ci - 1][4]))) ? Number(showBars[ci - 1][4]) : o;
+    var up = c > o || (c === o && c >= prevC);
+    var col = up ? "#ef4444" : "#22c55e";
+    var yO = yOf(o), yC = yOf(c), yH = yOf(h), yL = yOf(l);
+    var top = Math.min(yO, yC), bh = Math.max(1.2, Math.abs(yC - yO));
+    candles += '<line x1="' + cx.toFixed(1) + '" y1="' + yH.toFixed(1) + '" x2="' + cx.toFixed(1) + '" y2="' + yL.toFixed(1) + '" stroke="' + col + '" stroke-width="1"/>';
+    candles += '<rect x="' + (cx - bw / 2).toFixed(1) + '" y="' + top.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + bh.toFixed(1) + '" fill="' + col + '"/>';
+    var vy = vyOf(v), vh = (H + VH - vPadB) - vy;
+    vols += '<rect x="' + (cx - bw / 2).toFixed(1) + '" y="' + vy.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + Math.max(1, vh).toFixed(1) + '" fill="' + col + '" opacity="0.45"/>';
+    if (ci === 0 || ci === n - 1 || ci % 15 === 0) {
+      dates += '<text x="' + cx.toFixed(1) + '" y="' + (H + VH - 3) + '" fill="#64748b" font-size="12" text-anchor="middle" font-family="monospace">' + escSvg(md(dt)) + '</text>';
+    }
+  }
+
+  var linesSvg = "";
+  mappedLines.forEach(function(item) {
+    var x1 = xOf(item.iS), y1 = yOf(item.sP);
+    var x2 = xOf(n), y2 = yOf(item.sP + item.slope * (n - item.iS));
+    var xB = xOf(item.iB), yB = yOf(item.bP);
+    linesSvg += '<line x1="' + x1.toFixed(1) + '" y1="' + y1.toFixed(1) + '" x2="' + x2.toFixed(1) + '" y2="' + y2.toFixed(1) + '" stroke="' + item.color + '" stroke-width="1.8"' + (item.dash ? (' stroke-dasharray="' + item.dash + '"') : '') + '/>';
+    linesSvg += '<circle cx="' + x1.toFixed(1) + '" cy="' + y1.toFixed(1) + '" r="3.2" fill="' + item.color + '"/>';
+    linesSvg += '<circle cx="' + xB.toFixed(1) + '" cy="' + yB.toFixed(1) + '" r="3.2" fill="#0b0e14" stroke="' + item.color + '" stroke-width="1.8"/>';
+    if (item.iBrk !== null && item.iBrk >= 0 && item.iBrk < n) {
+      var bx = xOf(item.iBrk);
+      var by = yOf(Number(showBars[item.iBrk][3])) + 11;
+      linesSvg += '<polygon points="' + bx.toFixed(1) + ',' + (by - 7).toFixed(1) + ' ' + (bx - 4.5).toFixed(1) + ',' + by.toFixed(1) + ' ' + (bx + 4.5).toFixed(1) + ',' + by.toFixed(1) + '" fill="' + item.color + '"/>';
+    }
+  });
+
+  var tx = xOf(n);
+  var tmrLine = '<line x1="' + tx.toFixed(1) + '" y1="' + padT + '" x2="' + tx.toFixed(1) + '" y2="' + (H - padB) + '" stroke="#334155" stroke-width="1" stroke-dasharray="2,3"/>';
+  if (typeof renderTrendChartSvg_._clipSeq !== "number") renderTrendChartSvg_._clipSeq = 0;
+  var clipSeq = (++renderTrendChartSvg_._clipSeq);
+  var rawCodeStr = String(code === undefined || code === null ? "" : code);
+  var validCodePart = (rawCodeStr === "TSE000" || rawCodeStr === "OTC000" || /^[0-9]{4,6}[A-Z]?$/.test(rawCodeStr))
+    ? rawCodeStr
+    : "C";
+  var safeClipId = "clip-" + validCodePart + "-" + clipSeq;
+  var safeAriaLabel = escSvg((name ? String(name) + " " : "") + validCodePart + " K 線與下降趨勢線");
+
+  return '<svg class="tl-chart-svg" viewBox="0 0 ' + W + ' ' + (H + VH) + '" preserveAspectRatio="xMidYMid meet" role="img" aria-label="' + safeAriaLabel + '">' +
+    '<defs><clipPath id="' + safeClipId + '"><rect x="' + padL + '" y="' + padT + '" width="' + plotW + '" height="' + plotH + '"/></clipPath></defs>' +
+    grid + tmrLine +
+    '<g clip-path="url(#' + safeClipId + ')">' + candles + linesSvg + '</g>' +
+    '<line x1="' + padL + '" y1="' + H + '" x2="' + (W - padR) + '" y2="' + H + '" stroke="#1e2636" stroke-width="1"/>' +
+    vols + dates +
+  '</svg>';
 }
 
 function buildMobileAppHtml(data, standalone) {
@@ -9309,6 +9884,41 @@ ${pwaHeadHtml}  <style>
     body.theme-paper .version-update-banner {
       background: rgba(47, 93, 138, 0.12); border-color: rgba(47, 93, 138, 0.4); color: #2f5d8a;
     }
+    /* ★ s36：下降趨勢線（參考）樣式 ★ */
+    .m-diag-trend { color: #94a3b8; font-weight: 700; white-space: normal; line-height: 1.2; max-width: 100%; }
+    .chip-trend-ref { color: #94a3b8; border-color: rgba(148, 163, 184, 0.35); }
+    .tl-key { display: inline-block; width: 14px; height: 2.5px; vertical-align: middle; margin-right: 4px; border-radius: 1px; }
+    .tl-key.main { background: #f59e0b; }
+    .tl-key.short { background: repeating-linear-gradient(90deg, #38bdf8 0 4px, transparent 4px 7px); }
+    .tl-line { font-size: 12px; color: #cbd5e1; margin-top: 5px; line-height: 1.45; }
+    .tl-from { color: #64748b; font-size: 12px; margin-left: 4px; }
+    .tl-detail { color: #e2e8f0; margin-top: 1px; padding-left: 18px; }
+    .tl-note { color: #64748b; font-size: 12px; }
+    .tl-chart-wrap {
+      background: #0d111a; border: 1px solid #1a2130; border-radius: 8px;
+      padding: 4px; margin: 5px 0 6px; overflow: hidden;
+    }
+    .tl-chart-svg { width: 100%; height: auto; display: block; }
+    .tl-chart-msg {
+      font-size: 12px; color: #94a3b8; text-align: center;
+      padding: 12px 8px; background: rgba(15, 23, 42, 0.45);
+      border: 1px dashed rgba(148, 163, 184, 0.25); border-radius: 8px; margin: 5px 0;
+      display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px;
+    }
+    .tl-retry-btn {
+      padding: 4px 10px; font-size: 12px; font-weight: 700; min-height: 28px;
+      border-radius: 6px; border: 1px solid #3b82f6; background: rgba(37, 99, 235, 0.18);
+      color: #93c5fd; cursor: pointer;
+    }
+    .tl-retry-btn:active { background: rgba(37, 99, 235, 0.32); }
+    .tl-foot-note { font-size: 12px; color: #64748b; margin-top: 4px; }
+    body.theme-paper .m-diag-trend { color: #75684a; }
+    body.theme-paper .chip-trend-ref { color: #75684a; border-color: #d9cdb0; }
+    body.theme-paper .tl-line, body.theme-paper .tl-detail { color: #2b2418; }
+    body.theme-paper .tl-from, body.theme-paper .tl-note, body.theme-paper .tl-foot-note { color: #75684a; }
+    body.theme-paper .tl-chart-wrap { background: #141824; border-color: #d9cdb0; }
+    body.theme-paper .tl-chart-msg { color: #75684a; background: #f6efdc; border-color: #e6dabd; }
+    body.theme-paper .tl-retry-btn { border-color: #8c6d3b; background: rgba(140, 109, 59, 0.14); color: #5c431c; }
   </style>
 </head>
 <body>
@@ -9524,6 +10134,12 @@ ${pwaHeadHtml}  <style>
     ${computeFreshnessState_.toString()}
     ${riskStateOf_.toString()}
     ${buildAttentionItems_.toString()}
+    ${isTrendRowFresh_.toString()}
+    ${buildTrendCardBadgeText_.toString()}
+    ${formatTrendLineInfoHtml_.toString()}
+    ${summarizeTrendRowForKeyPrices_.toString()}
+    ${buildKeyPriceTrendSection_.toString()}
+    ${renderTrendChartSvg_.toString()}
     ${buildKeyPriceRows_.toString()}
 
     /* ★ s33 & s33b：請求逾時、請求世代、自動更新卡死保護與本機快取常數 ★ */
@@ -9572,7 +10188,166 @@ ${pwaHeadHtml}  <style>
     var diagDetailsList_ = [];
     var diagDetailsMap_ = {};
     var diagKeyToIdx_ = {};
+    var diagChartMemCache_ = {};
+    var diagChartReqSeq_ = 0;
+    var lastDiagChartReq_ = null;
+
+    function retryDiagChart() {
+      if (!lastDiagChartReq_ || !lastDiagChartReq_.code) return;
+      requestDiagChart_(lastDiagChartReq_.code, lastDiagChartReq_.name, lastDiagChartReq_.chartVer);
+    }
+
+    function requestDiagChart_(code, name, chartVer) {
+      var mySeq = ++diagChartReqSeq_;
+      var c = String(code || "");
+      if (!(c === "TSE000" || c === "OTC000" || /^[0-9]{4,6}[A-Z]?$/.test(c))) return;
+      var slotEl = document.getElementById("dd-trend-chart-slot");
+      if (!slotEl) return;
+      var ver = String(chartVer || "").trim();
+      if (!ver) {
+        slotEl.innerHTML = "";
+        return;
+      }
+      lastDiagChartReq_ = { code: c, name: String(name || c), chartVer: ver };
+      if (typeof slotEl.setAttribute === "function") {
+        slotEl.setAttribute("data-code", c);
+        slotEl.setAttribute("data-chart-ver", ver);
+      } else if (slotEl.dataset) {
+        slotEl.dataset.code = c;
+        slotEl.dataset.chartVer = ver;
+      }
+      var memKey = c + "|" + ver;
+      var cached = diagChartMemCache_[memKey];
+      if (cached && cached.versionTag === ver && Array.isArray(cached.bars) && cached.bars.length >= 2) {
+        var cachedSvg = renderTrendChartSvg_(c, name || cached.name || c, cached.bars, cached.trend);
+        slotEl.innerHTML = cachedSvg ? ('<div class="tl-chart-wrap">' + cachedSvg + '</div>') : '';
+        return;
+      }
+      slotEl.innerHTML = '<div class="tl-chart-msg">⏳ 趨勢圖載入中…</div>';
+
+      var settled = false;
+      var timerId = null;
+      var abortCtrl = null;
+      var timeoutMs = (typeof REQUEST_TIMEOUT_NORMAL_MS === "number" && REQUEST_TIMEOUT_NORMAL_MS > 0)
+        ? REQUEST_TIMEOUT_NORMAL_MS
+        : 25000;
+      var clearChartTimer = function() {
+        if (timerId !== null) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+      };
+
+      var getActiveMatchedSlot = function() {
+        if (mySeq !== diagChartReqSeq_) return null;
+        var curSlot = document.getElementById("dd-trend-chart-slot");
+        if (!curSlot) return null;
+        var slotCode = (curSlot.getAttribute ? curSlot.getAttribute("data-code") : (curSlot.dataset && curSlot.dataset.code)) || "";
+        if (slotCode && String(slotCode) !== c) return null;
+        var slotVer = (curSlot.getAttribute ? curSlot.getAttribute("data-chart-ver") : (curSlot.dataset && curSlot.dataset.chartVer)) || "";
+        if (slotVer && String(slotVer) !== ver) return null;
+        return curSlot;
+      };
+
+      var renderRetryFail = function() {
+        var curSlot = getActiveMatchedSlot();
+        if (!curSlot) return;
+        curSlot.innerHTML = '<div class="tl-chart-msg"><span>⚠️ 趨勢圖載入失敗</span><button type="button" class="tl-retry-btn" onclick="retryDiagChart()">重試</button></div>';
+      };
+
+      var settleChartRes = function(res) {
+        if (settled) return;
+        settled = true;
+        clearChartTimer();
+        var curSlot = getActiveMatchedSlot();
+        if (!curSlot) return;
+        if (!res || typeof res !== "object") {
+          renderRetryFail();
+          return;
+        }
+        if (res.error) {
+          var errCode = String(res.error);
+          if (errCode === "stale_data") {
+            curSlot.innerHTML = '<div class="tl-chart-msg">⚠️ 資料未更新，暫不顯示趨勢圖</div>';
+          } else if (errCode === "not_found" || errCode === "bad_chart_data") {
+            curSlot.innerHTML = '<div class="tl-chart-msg">ℹ️ 還沒有趨勢圖資料，下次 15 點體檢後產生</div>';
+          } else {
+            renderRetryFail();
+          }
+          return;
+        }
+        if (!res.versionTag || String(res.versionTag) !== ver) {
+          curSlot.innerHTML = '<div class="tl-chart-msg">🔄 資料已更新，請按右上角更新後再開啟</div>';
+          return;
+        }
+        if (!Array.isArray(res.bars) || res.bars.length < 2) {
+          renderRetryFail();
+          return;
+        }
+        diagChartMemCache_[memKey] = res;
+        var svgHtml = renderTrendChartSvg_(c, name || res.name || c, res.bars, res.trend);
+        if (svgHtml) {
+          curSlot.innerHTML = '<div class="tl-chart-wrap">' + svgHtml + '</div>';
+        } else {
+          renderRetryFail();
+        }
+      };
+
+      var settleChartFail = function() {
+        if (settled) return;
+        settled = true;
+        clearChartTimer();
+        renderRetryFail();
+      };
+
+      timerId = setTimeout(function() {
+        timerId = null;
+        if (abortCtrl && typeof abortCtrl.abort === "function") {
+          try { abortCtrl.abort(); } catch (eAbortChart) {}
+        }
+        settleChartFail();
+      }, timeoutMs);
+
+      if (typeof IS_GAS !== "undefined" && IS_GAS && typeof google !== "undefined" && google.script && google.script.run) {
+        try {
+          google.script.run
+            .withSuccessHandler(settleChartRes)
+            .withFailureHandler(settleChartFail)
+            .getDiagChartData(c);
+        } catch (eGasChart) {
+          settleChartFail();
+        }
+        return;
+      }
+      if (typeof apiCfg === "undefined" || !(apiCfg.url && apiCfg.token) || typeof fetch !== "function") {
+        settleChartFail();
+        return;
+      }
+      var u = apiCfg.url + (apiCfg.url.indexOf("?") === -1 ? "?" : "&") +
+        "api=diag_chart&code=" + encodeURIComponent(c) +
+        "&token=" + encodeURIComponent(apiCfg.token || "") +
+        "&_=" + Date.now();
+      var fetchOpts = { cache: "no-store" };
+      if (typeof AbortController === "function") {
+        try {
+          abortCtrl = new AbortController();
+          fetchOpts.signal = abortCtrl.signal;
+        } catch (eCtrlChart) {
+          abortCtrl = null;
+        }
+      }
+      try {
+        Promise.resolve(fetch(u, fetchOpts))
+          .then(function(r) { return r && typeof r.json === "function" ? r.json() : null; })
+          .then(function(d) { settleChartRes(d); })
+          .catch(function() { settleChartFail(); });
+      } catch (eFetchChart) {
+        settleChartFail();
+      }
+    }
+
     function showDiagDetail(keyOrIdx) {
+      diagChartReqSeq_++;
       var item = (typeof keyOrIdx === "number" && diagDetailsList_[keyOrIdx])
         ? diagDetailsList_[keyOrIdx]
         : diagDetailsMap_[String(keyOrIdx)];
@@ -9586,8 +10361,12 @@ ${pwaHeadHtml}  <style>
         boxEl.style.display = "block";
         boxEl.scrollTop = 0;
       }
+      if (item.hasTrend && item.code && item.chartVer) {
+        requestDiagChart_(item.code, item.name || item.code, item.chartVer);
+      }
     }
     function closeDiagDetail() {
+      diagChartReqSeq_++;
       var boxEl = document.getElementById("diag-detail-box");
       if (boxEl) boxEl.style.display = "none";
     }
@@ -10780,6 +11559,10 @@ ${pwaHeadHtml}  <style>
       if (!tags.length) {
         tags.push('<span class="m-diag-tag m-diag-none">⚪ 無訊號</span>');
       }
+      var trendBadgeTxt = buildTrendCardBadgeText_(dg, data);
+      if (trendBadgeTxt) {
+        tags.push('<span class="m-diag-tag m-diag-trend">' + esc(trendBadgeTxt) + '</span>');
+      }
       return '<div class="market-diag">' + tags.join("") + '</div>';
     }
 
@@ -10798,6 +11581,14 @@ ${pwaHeadHtml}  <style>
       var isStaleRow = isIndexDiag
         ? isMarketDiagRowStale_(dg, meta && meta.data)
         : (dg.barSource === "資料未更新" || dg.barSource === "資料過期" || (dg.updatedAt && String(dg.updatedAt).indexOf("資料過期") !== -1));
+      var dRefObj = (meta && meta.data) || (typeof currentData !== "undefined" ? currentData : null);
+      if (!isStaleRow && !isIndexDiag && dg.trend) {
+        if (!isTrendRowFresh_(dg, dRefObj)) {
+          // 資料日早於今天超過 4 個日曆日時，不顯示趨勢線參考標籤
+        }
+      }
+      var hasFreshTrend = Boolean(!isStaleRow && dg.trend && typeof dg.trend === "object" && isTrendRowFresh_(dg, dRefObj));
+      var trendCardBadge = (!isIndexDiag && hasFreshTrend) ? buildTrendCardBadgeText_(dg, dRefObj) : "";
 
       var badges = [];
       // U1：立（正向）用 🔴 紅、破（負向）用 🟢 綠；文字色維持紅立綠破
@@ -10809,6 +11600,9 @@ ${pwaHeadHtml}  <style>
       }
       if (!badges.length) {
         badges.push('<span class="chip">⚪ 無立破訊號</span>');
+      }
+      if (trendCardBadge) {
+        badges.push('<span class="chip chip-trend-ref">' + esc("參考｜" + trendCardBadge) + '</span>');
       }
       // U3：「★ 強於大盤」精簡標籤與立破燈號同一排；RS 5日/20日數字移到細項彈窗
       if (!isIndexDiag && dg.rsText && dg.rsText.indexOf("★") !== -1) {
@@ -10917,7 +11711,26 @@ ${pwaHeadHtml}  <style>
         if (nd.atrRange && nd.atrRange.text) detailLines.push('<div>・震盪區間：' + esc(nd.atrRange.text) + '</div>');
       }
 
-      var entryObj = { key: dKey, title: modalTitle, html: detailLines.join("") };
+      var chartVerStr = (hasFreshTrend && dg.trend && typeof dg.trend.chartVer === "string" && dg.trend.chartVer)
+        ? dg.trend.chartVer
+        : "";
+      if (hasFreshTrend && dg.trend && typeof dg.trend === "object") {
+        var trObj = dg.trend;
+        detailLines.push('<div class="dd-sec-head">📉 下降趨勢線（參考）</div>');
+        detailLines.push('<div id="dd-trend-chart-slot" data-code="' + esc(mCode) + '" data-chart-ver="' + esc(chartVerStr) + '"></div>');
+        if (trObj.main || trObj.short) {
+          if (trObj.main) detailLines.push(formatTrendLineInfoHtml_(trObj.main, "主要線", "main"));
+          if (trObj.short) detailLines.push(formatTrendLineInfoHtml_(trObj.short, "短期線", "short"));
+        } else {
+          var noLineReason = (trObj.state === "near_high" || trObj.reason === "near_high")
+            ? "近 10 日創 60 日高或距高點 &lt; 5%，無明顯下降段（高點附近）"
+            : "無可構成下降趨勢線的波段高點";
+          detailLines.push('<div class="tl-line">' + noLineReason + '</div>');
+        }
+        detailLines.push('<div class="tl-foot-note">條件價格，不是預測；趨勢線只作參考，不影響分級</div>');
+      }
+
+      var entryObj = { key: dKey, title: modalTitle, html: detailLines.join(""), code: mCode, name: mName, updatedAt: String(dg.updatedAt || dg.date || ""), chartVer: chartVerStr, hasTrend: hasFreshTrend };
       var diagIdx;
       if (Object.prototype.hasOwnProperty.call(diagKeyToIdx_, dKey)) {
         diagIdx = diagKeyToIdx_[dKey];
@@ -12250,12 +13063,45 @@ ${pwaHeadHtml}  <style>
 
     /* ★ s34 §4：關鍵價頁籤渲染（取代財報動態頁籤） ★ */
     var selectedKeyFilter = lsGet("APP_KEY_FILTER", "ALL");
+    var keyTrendOtherOpen_ = false;
+    function toggleKeyTrendOther() {
+      keyTrendOtherOpen_ = !keyTrendOtherOpen_;
+      renderKeyPrices(currentData);
+    }
+    function onKeyTrendOtherKeydown_(ev) {
+      if (ev && (ev.key === "Enter" || ev.key === " " || ev.keyCode === 13 || ev.keyCode === 32)) {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        toggleKeyTrendOther();
+      }
+    }
     function setKeyFilter(fk) {
       var nextF = String(fk || "ALL").trim().toUpperCase();
       if (nextF !== "HOLD" && nextF !== "WATCH") nextF = "ALL";
       selectedKeyFilter = nextF;
       lsSet("APP_KEY_FILTER", selectedKeyFilter);
       renderKeyPrices(currentData);
+    }
+    function renderKeyTrendRowHtml_(trRow) {
+      var roleCls = trRow.role === "HOLD" ? "u6-role-hold" : (trRow.role === "WATCH" ? "u6-role-watch" : "u6-role-other");
+      var chipCls = trRow.chipClass || "pl-far";
+      var diagArg = esc(JSON.stringify(String(trRow.diagKey || "")));
+      var rightMeta = trRow.rightText
+        ? '<span style="font-size:12px;color:#94a3b8;font-weight:600">' + esc(trRow.rightText) + '</span>'
+        : '';
+      return '<div class="key-row key-trend-row" data-code="' + esc(trRow.code) + '" data-role="' + esc(trRow.role) + '" data-group="' + esc(trRow.group) + '" data-diag-key="' + esc(trRow.diagKey || "") + '" onclick="showDiagDetail(' + diagArg + ')">' +
+        '<div class="key-row-top">' +
+          '<div class="key-row-left">' +
+            '<span class="u6-role-chip ' + roleCls + '">' + esc(trRow.roleLabel) + '</span>' +
+            '<span class="d-stock-name">' + esc(trRow.name) + '</span>' +
+            '<span class="d-stock-code">' + esc(trRow.code) + '</span>' +
+          '</div>' +
+          '<div class="key-row-right">' +
+            rightMeta +
+            '<span class="pl-chip ' + chipCls + '">' + esc(trRow.groupBadge) + '</span>' +
+          '</div>' +
+        '</div>' +
+        (trRow.summaryText ? '<div class="key-row-sub"><span>' + esc(trRow.summaryText) + '</span></div>' : '') +
+      '</div>';
     }
     function renderKeyPriceRowHtml_(r) {
       var roleCls = r.role === "HOLD" ? "u6-role-hold" : (r.role === "WATCH" ? "u6-role-watch" : "u6-role-other");
@@ -12280,6 +13126,9 @@ ${pwaHeadHtml}  <style>
           (r.defensePriceText ? '<span>・防守 ' + esc(r.defensePriceText) + '</span>' : '') +
           (r.plannedEntryDiffText ? '<span>・' + esc(r.plannedEntryDiffText) + '</span>' : '');
       }
+      var mktTrendHtml = (r.role === "MARKET" && r.trendSummaryText)
+        ? '<div class="key-row-sub" style="margin-top:1px"><span style="color:#94a3b8">📉 趨勢線：' + esc(r.trendSummaryText) + '</span></div>'
+        : '';
       var diagArg = esc(JSON.stringify(String(r.diagKey || "")));
       return '<div class="key-row" data-code="' + esc(r.code) + '" data-role="' + esc(r.role) + '" data-diag-key="' + esc(r.diagKey || "") + '" onclick="showDiagDetail(' + diagArg + ')">' +
         '<div class="key-row-top">' +
@@ -12294,6 +13143,7 @@ ${pwaHeadHtml}  <style>
           '</div>' +
         '</div>' +
         '<div class="key-row-sub">' + subHtml + '</div>' +
+        mktTrendHtml +
       '</div>';
     }
     function renderKeyPrices(data) {
@@ -12380,7 +13230,34 @@ ${pwaHeadHtml}  <style>
           : '<div class="empty-box">目前篩選條件下尚無關鍵價資料</div>') +
       '</div>';
 
-      listEl.innerHTML = marketHtml + trigHtml + allHtml;
+      var trendSecHtml = "";
+      var tSec = res.trendSection || null;
+      if (tSec && tSec.available) {
+        var tActive = Array.isArray(tSec.activeRows) ? tSec.activeRows : [];
+        var tOther = Array.isArray(tSec.otherRows) ? tSec.otherRows : [];
+        var tTotal = tActive.length + tOther.length;
+        var otherFoldHtml = "";
+        if (tOther.length > 0) {
+          otherFoldHtml = '<div class="u6-other-box" style="margin-top:6px">' +
+            '<div class="u6-other-head" role="button" tabindex="0" aria-expanded="' + (keyTrendOtherOpen_ ? 'true' : 'false') + '" onclick="toggleKeyTrendOther()" onkeydown="onKeyTrendOtherKeydown_(event)">' +
+              '<span>其他 ' + tOther.length + ' 檔（高點附近／無下降線）</span>' +
+              '<span>' + (keyTrendOtherOpen_ ? '▾ 收合' : '▸ 展開') + '</span>' +
+            '</div>' +
+            (keyTrendOtherOpen_
+              ? ('<div style="margin-top:6px">' + tOther.map(renderKeyTrendRowHtml_).join("") + '</div>')
+              : '') +
+          '</div>';
+        }
+        trendSecHtml = '<div class="key-sec" id="key-trend-sec">' +
+          '<div class="key-sec-title"><span>📉 下降趨勢線（參考）</span><span style="font-size:12px;font-weight:600;color:#94a3b8">' + tTotal + ' 檔</span></div>' +
+          (tActive.length
+            ? tActive.map(renderKeyTrendRowHtml_).join("")
+            : '<div class="key-empty-sub">目前沒有已突破或下降趨勢線下的個股</div>') +
+          otherFoldHtml +
+        '</div>';
+      }
+
+      listEl.innerHTML = marketHtml + trigHtml + allHtml + trendSecHtml;
     }
 
     function updateFreshnessLabel_(nowMsOpt) {
@@ -13034,6 +13911,7 @@ ${pwaHeadHtml}  <style>
       }
 
       if (force === true) {
+        diagChartMemCache_ = {};
         var batchSeq = requestSeq_ + 1;
         var results = {};
         var metas = {};
@@ -14451,7 +15329,9 @@ var DIAGNOSIS_HEADERS = [
   "KD(K/D)", "MACD(DIF/MACD/OSC)", "ATR14", "波段高點(日/價)", "波段低點(日/價)", "背離/鈍化",
   "RS(5日/20日/強弱)", "三立狀態", "三破狀態", "立破原因", "防守價(來源)", "距防守價%(ATR倍)", "更新時間", "K棒來源",
   "明日破線價", "明日立線價", "明日破量低價", "明日破前低價", "明日立勢價", "明日立勢量(張)", "明日震盪區間(±ATR)", "明日最近出場/入場彙總", "明日關鍵價JSON",
-  "有效背離(參考)"
+  "有效背離(參考)",
+  "下降趨勢線JSON",
+  "趨勢圖K線JSON"
 ];
 
 var BACKTEST_SHEET_NAME = "訊號回測";
@@ -14847,7 +15727,26 @@ function cachePutAllBatched_(cache, kvMap, ttlSec, maxKeysPerBatch, maxBytesPerB
 
 /**
  * CacheService 分片寫入與讀取輔助函式（遵守單一 key <= 100KB 限制，預設 80KB 自動分片，且不切在 surrogate pair 中間）
+ * s36b B1：以獨立世代鍵 baseKey + "__g" + gen + "__p" + i 先寫入全部分片，全部成功後才寫入 v:2 metadata（含 gen、count、len、sum），
+ * 寫入中斷或並行讀取時不會把新舊片段混接成錯誤 JSON。
  */
+var cacheChunkGenSeq_ = 0;
+
+function computeCacheDjb2Sum_(str) {
+  var s = String(str === undefined || str === null ? "" : str);
+  var h = 5381;
+  for (var i = 0; i < s.length; i++) {
+    h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+  }
+  return Math.abs(h).toString(36);
+}
+
+function nextCacheChunkGen_(strSum) {
+  cacheChunkGenSeq_ = (cacheChunkGenSeq_ + 1) | 0;
+  var rand = Math.floor(Math.random() * 1679616).toString(36);
+  return Date.now().toString(36) + "_" + cacheChunkGenSeq_.toString(36) + "_" + rand + "_" + String(strSum || "0");
+}
+
 function cachePutChunked_(cache, baseKey, strVal, ttlSec, maxChunkBytes) {
   if (!cache || !baseKey || typeof strVal !== "string") return false;
   ttlSec = ttlSec || 21600;
@@ -14859,10 +15758,21 @@ function cachePutChunked_(cache, baseKey, strVal, ttlSec, maxChunkBytes) {
       return true;
     }
     var chunks = splitStringForCacheChunks_(strVal, maxChunkBytes);
+    if (!chunks || !chunks.length) return false;
+    var sum = computeCacheDjb2Sum_(strVal);
+    var gen = nextCacheChunkGen_(sum);
     for (var ci = 0; ci < chunks.length; ci++) {
-      cache.put(baseKey + "__p" + ci, chunks[ci], ttlSec);
+      cache.put(baseKey + "__g" + gen + "__p" + ci, chunks[ci], ttlSec);
     }
-    cache.put(baseKey, JSON.stringify({ __chunked: true, count: chunks.length }), ttlSec);
+    var metaObj = {
+      __chunked: true,
+      v: 2,
+      gen: gen,
+      count: chunks.length,
+      len: strVal.length,
+      sum: sum
+    };
+    cache.put(baseKey, JSON.stringify(metaObj), ttlSec);
     return true;
   } catch (e) {
     return false;
@@ -14873,17 +15783,34 @@ function cacheGetChunked_(cache, baseKey) {
   if (!cache || !baseKey) return null;
   try {
     var head = cache.get(baseKey);
-    if (head === null || head === undefined) return null;
+    if (head === null || head === undefined || typeof head !== "string") return null;
     if (head.indexOf('"__chunked":true') !== -1) {
       var meta = JSON.parse(head);
-      if (!meta || !meta.__chunked || !(meta.count > 0)) return null;
+      if (
+        !meta ||
+        meta.__chunked !== true ||
+        meta.v !== 2 ||
+        typeof meta.gen !== "string" ||
+        !meta.gen ||
+        typeof meta.count !== "number" ||
+        !(meta.count > 0) ||
+        typeof meta.len !== "number" ||
+        meta.len < 0 ||
+        typeof meta.sum !== "string" ||
+        !meta.sum
+      ) {
+        return null;
+      }
       var parts = [];
       for (var i = 0; i < meta.count; i++) {
-        var p = cache.get(baseKey + "__p" + i);
-        if (p === null || p === undefined) return null;
+        var p = cache.get(baseKey + "__g" + meta.gen + "__p" + i);
+        if (p === null || p === undefined || typeof p !== "string") return null;
         parts.push(p);
       }
-      return parts.join("");
+      var joined = parts.join("");
+      if (joined.length !== meta.len) return null;
+      if (computeCacheDjb2Sum_(joined) !== meta.sum) return null;
+      return joined;
     }
     return head;
   } catch (e) {
@@ -17108,6 +18035,339 @@ function computeNextDayLevels_(bars, diag, opts) {
 }
 
 /**
+ * s36 §1 純函式：計算下降趨勢線（主要線 S1、短期線 S2、上緣包絡與假突破重畫、突破確認與 1~5 整檔分類）
+ * - 波段高點沿用既有 findPivots_(bars, PIV, PIV)（H[i] 大於前 3 根每一根高點、不低於後 3 根每一根高點且右側至少一根較低；最新 3 根內不判定）
+ * - A = 近 WIN(60) 根內最高的波段高點；A 落在最近 NEAR_HIGH(10) 根內時為 near_high（分類 5）
+ * - 主要線起點 S1 = A 之後（含 A）高點 >= TOP_ZONE(0.95) * H[A] 的最後一個波段高點
+ * - 短期線起點 S2 = 近 SHORT_WIN(30) 根內、在 S1 之後且索引 < n - 1 - MIN_GAP(5) 的最高波段高點
+ * - 明日突破價：嚴格大於明日線值的最小合法價位（個股/ETF 用 roundToTick_，大盤指數用 roundToIndexGrid_；明日線值 <= 0 時為 null）
+ * @param {Array<Array>} bars - 日 K 陣列 [[日期, 開, 高, 低, 收, 量], ...]
+ * @param {Object} [opts] - { code, isEtf, isIndex, signalCfg, pivots, atr }
+ */
+function computeDownTrendLines_(bars, opts) {
+  opts = opts || {};
+  var sigCfg = (opts.signalCfg && typeof opts.signalCfg === "object")
+    ? opts.signalCfg
+    : ((typeof CONFIG !== "undefined" && CONFIG && CONFIG.SIGNAL) ? CONFIG.SIGNAL : {});
+  var tCfg = Object.assign({
+    WIN: 60,
+    PIV: 3,
+    NEAR_HIGH: 10,
+    TOP_ZONE: 0.95,
+    SHORT_WIN: 30,
+    MIN_GAP: 5,
+    TOUCH_ATR: 0.5
+  }, (sigCfg && sigCfg.TREND) || {}, (opts.trendCfg && typeof opts.trendCfg === "object") ? opts.trendCfg : {});
+
+  var win = Number(tCfg.WIN) > 0 ? Math.floor(Number(tCfg.WIN)) : 60;
+  var piv = Number(tCfg.PIV) > 0 ? Math.floor(Number(tCfg.PIV)) : 3;
+  var nearHigh = Number(tCfg.NEAR_HIGH) >= 0 ? Math.floor(Number(tCfg.NEAR_HIGH)) : 10;
+  var topZoneRatio = (typeof tCfg.TOP_ZONE === "number" && isFinite(tCfg.TOP_ZONE) && tCfg.TOP_ZONE > 0) ? tCfg.TOP_ZONE : 0.95;
+  var shortWin = Number(tCfg.SHORT_WIN) > 0 ? Math.floor(Number(tCfg.SHORT_WIN)) : 30;
+  var minGap = Number(tCfg.MIN_GAP) > 0 ? Math.floor(Number(tCfg.MIN_GAP)) : 5;
+  var touchAtr = (typeof tCfg.TOUCH_ATR === "number" && isFinite(tCfg.TOUCH_ATR) && tCfg.TOUCH_ATR >= 0) ? tCfg.TOUCH_ATR : 0.5;
+
+  var code = String(opts.code || "").replace(/^'/, "").trim();
+  var upperCode = code.toUpperCase();
+  var isIndex = typeof opts.isIndex === "boolean"
+    ? opts.isIndex
+    : (upperCode === "TSE000" || upperCode === "OTC000");
+  var isEtf = !isIndex && (typeof opts.isEtf === "boolean" ? opts.isEtf : /^00/.test(code));
+
+  var GROUP_LABELS = {
+    1: "已突破下降趨勢線",
+    2: "突破一條，另一條還壓在上方",
+    3: "突破後又跌回線下",
+    4: "仍在下降趨勢線下方",
+    5: "接近高點／沒有下降趨勢"
+  };
+
+  if (!Array.isArray(bars) || !bars.length) {
+    return {
+      state: "insufficient_data",
+      group: 5,
+      groupLabel: GROUP_LABELS[5],
+      n: 0,
+      date: "",
+      close: null,
+      atr: null,
+      A: null,
+      aDate: null,
+      aPrice: null,
+      offHighPct: null,
+      S1: null,
+      S2: null,
+      main: null,
+      short: null
+    };
+  }
+
+  var n = bars.length;
+  var D = new Array(n), O = new Array(n), H = new Array(n), L = new Array(n), C = new Array(n), V = new Array(n);
+  var fin0 = function(v) {
+    var num = Number(v);
+    return (typeof num === "number" && isFinite(num)) ? num : 0;
+  };
+  for (var bi = 0; bi < n; bi++) {
+    var row = bars[bi] || [];
+    D[bi] = String(row[0] === undefined || row[0] === null ? "" : row[0]).replace(/^'/, "").trim();
+    O[bi] = fin0(row[1]);
+    H[bi] = fin0(row[2]);
+    L[bi] = fin0(row[3]);
+    C[bi] = fin0(row[4]);
+    V[bi] = Math.max(0, fin0(row[5]));
+  }
+
+  var atrObj = (opts.atr && Array.isArray(opts.atr.atrSeries) && opts.atr.atrSeries.length === n)
+    ? opts.atr
+    : computeATR_(bars, 14);
+  var atrSeries = (atrObj && Array.isArray(atrObj.atrSeries)) ? atrObj.atrSeries : new Array(n).fill(null);
+  var lastAtr = atrSeries[n - 1] !== undefined ? atrSeries[n - 1] : null;
+
+  var pvObj = (opts.pivots && Array.isArray(opts.pivots.highs) && piv === ((sigCfg && sigCfg.PIVOT_BARS) || 3))
+    ? opts.pivots
+    : findPivots_(bars, piv, piv);
+  var ph = (pvObj && Array.isArray(pvObj.highs))
+    ? pvObj.highs.map(function(h) { return h.idx; })
+    : [];
+
+  var res = {
+    state: "ok",
+    group: 5,
+    groupLabel: GROUP_LABELS[5],
+    n: n,
+    date: D[n - 1],
+    close: C[n - 1],
+    atr: lastAtr,
+    pivots: ph,
+    A: null,
+    aDate: null,
+    aPrice: null,
+    offHighPct: null,
+    S1: null,
+    S2: null,
+    main: null,
+    short: null
+  };
+
+  if (n < win + piv) {
+    res.state = "insufficient_data";
+    return res;
+  }
+
+  var inWin = ph.filter(function(i) { return i >= n - win; });
+  if (!inWin.length) {
+    res.state = "no_pivot";
+    return res;
+  }
+
+  var A = inWin.reduce(function(m, i) { return H[i] > H[m] ? i : m; }, inWin[0]);
+  res.A = A;
+  res.aDate = D[A];
+  res.aPrice = H[A];
+  res.offHighPct = H[A] > 0 ? ((C[n - 1] / H[A] - 1) * 100) : null;
+
+  if (A >= n - 1 - nearHigh) {
+    res.state = "near_high";
+    return res;
+  }
+
+  var mk = function(S, B) {
+    return {
+      S: S,
+      B: B,
+      at: function(t) { return H[S] + (H[B] - H[S]) * (t - S) / (B - S); }
+    };
+  };
+  var mav5 = function(t) {
+    var startK = Math.max(0, t - 5);
+    var cnt = t - startK;
+    if (cnt <= 0) return 0;
+    var s2 = 0;
+    for (var k = startK; k < t; k++) s2 += V[k];
+    return s2 / cnt;
+  };
+  var lowBetween = function(a, z) {
+    var m = Infinity;
+    for (var t = a; t <= z; t++) {
+      if (L[t] < m) m = L[t];
+    }
+    return m;
+  };
+
+  var fit = function(S) {
+    if (S === null || S === undefined || S < 0) return null;
+    var pv = ph.filter(function(i) { return i > S && H[i] < H[S]; });
+    var line = null;
+    var failed = 0;
+    var firstBreak = function(from, to) {
+      for (var t = from; t <= to; t++) {
+        if (C[t] > line.at(t)) return t;
+      }
+      return -1;
+    };
+
+    for (var pi = 0; pi < pv.length; pi++) {
+      var p = pv[pi];
+      if (line) {
+        var tBrk = firstBreak(line.B + 1, p);
+        if (tBrk >= 0) {
+          var newLow = lowBetween(tBrk + 1, n - 1) < lowBetween(S, tBrk);
+          if (!newLow) break; // 突破後沒有破底 -> 突破成立，停止重畫
+          failed++;
+        }
+      }
+      if (p - S < minGap) continue;
+      var cand = mk(S, p);
+      if (!line || ((H[p] - H[S]) / (p - S)) > ((H[line.B] - H[S]) / (line.B - S))) {
+        line = cand;
+      }
+    }
+    if (!line) return null;
+
+    var cur = line;
+    var slopePctRaw = (cur.B > cur.S && H[cur.S] > 0) ? ((H[cur.B] - H[cur.S]) / (cur.B - cur.S) / H[cur.S] * 100) : null;
+    var slopePct = (slopePctRaw !== null && isFinite(slopePctRaw)) ? slopePctRaw : null;
+    var touches = ph.filter(function(i) {
+      var atrAtI = (atrSeries[i] !== null && atrSeries[i] !== undefined && isFinite(Number(atrSeries[i]))) ? Number(atrSeries[i]) : 0;
+      return i >= cur.S && i <= cur.B && (cur.at(i) - H[i]) <= touchAtr * atrAtI;
+    }).length;
+
+    var brk = -1;
+    for (var t = cur.B + 1; t < n; t++) {
+      if (C[t] > cur.at(t)) {
+        brk = t;
+        break;
+      }
+    }
+
+    var lineTodayRaw = cur.at(n - 1);
+    var lineTomorrowRaw = cur.at(n);
+    var lineToday = isFinite(lineTodayRaw) ? lineTodayRaw : null;
+    var lineTomorrow = isFinite(lineTomorrowRaw) ? lineTomorrowRaw : null;
+    var distPct = (lineToday !== null && lineToday > 0 && isFinite(C[n - 1])) ? ((C[n - 1] / lineToday - 1) * 100) : null;
+    if (distPct !== null && !isFinite(distPct)) distPct = null;
+    var breakPriceTomorrow = null;
+    if (typeof lineTomorrow === "number" && isFinite(lineTomorrow) && lineTomorrow > 0) {
+      breakPriceTomorrow = isIndex
+        ? roundToIndexGrid_(lineTomorrow, "up")
+        : roundToTick_(lineTomorrow, "up", isEtf);
+    }
+
+    var ln = {
+      S: cur.S,
+      B: cur.B,
+      sDate: D[cur.S],
+      sPrice: H[cur.S],
+      bDate: D[cur.B],
+      bPrice: H[cur.B],
+      failedBreaks: failed,
+      slopePctPerDay: slopePct,
+      touches: touches,
+      lineToday: lineToday,
+      lineTomorrow: lineTomorrow,
+      distPct: distPct,
+      breakPriceTomorrow: breakPriceTomorrow
+    };
+
+    if (brk < 0) {
+      ln.state = "below";
+      ln.brk = undefined;
+      ln.brkDate = null;
+      ln.daysSince = null;
+      ln.brkVolRatio = null;
+      ln.brkOnePrice = false;
+      ln.fellBackDays = 0;
+      ln.sinceBreakPct = null;
+      ln.newLowAfter = false;
+      return ln;
+    }
+
+    var mv5 = mav5(brk);
+    ln.brk = brk;
+    ln.brkDate = D[brk];
+    ln.daysSince = n - brk; // 突破當天算第 1 天
+    ln.brkVolRatio = mv5 > 0 ? (V[brk] / mv5) : null;
+    ln.brkOnePrice = (O[brk] === H[brk] && H[brk] === L[brk] && L[brk] === C[brk]);
+    var fellBack = 0;
+    for (var tb = brk + 1; tb < n; tb++) {
+      if (C[tb] < cur.at(tb)) fellBack++;
+    }
+    ln.fellBackDays = fellBack;
+    ln.sinceBreakPct = C[brk] > 0 ? ((C[n - 1] / C[brk] - 1) * 100) : null;
+    ln.newLowAfter = lowBetween(brk + 1, n - 1) < lowBetween(S, brk);
+    ln.state = C[n - 1] > lineToday ? (fellBack ? "above_after_retest" : "above") : "fell_back";
+    return ln;
+  };
+
+  var topZone = ph.filter(function(i) { return i >= A && H[i] >= topZoneRatio * H[A]; });
+  var S1 = topZone.length ? topZone[topZone.length - 1] : A;
+  var rec = ph.filter(function(i) { return i >= n - shortWin && i > S1 && i < n - 1 - minGap; });
+  var S2 = rec.length ? rec.reduce(function(m, i) { return H[i] > H[m] ? i : m; }, rec[0]) : null;
+
+  res.S1 = S1;
+  res.S2 = S2;
+  res.main = fit(S1);
+  res.short = S2 !== null ? fit(S2) : null;
+  if (res.main && res.short && res.main.S === res.short.S && res.main.B === res.short.B) {
+    res.short = null;
+  }
+
+  var activeLines = [res.main, res.short].filter(Boolean);
+  if (!activeLines.length) {
+    res.state = "no_line";
+    res.group = 5;
+    res.groupLabel = GROUP_LABELS[5];
+    return res;
+  }
+
+  var isAboveLine = function(ln) {
+    return ln && (ln.state === "above" || ln.state === "above_after_retest");
+  };
+  var nAbove = activeLines.filter(isAboveLine).length;
+  if (nAbove === activeLines.length) {
+    res.group = 1;
+  } else if (nAbove > 0) {
+    res.group = 2;
+  } else if (activeLines.some(function(ln) { return ln.state === "fell_back"; })) {
+    res.group = 3;
+  } else {
+    res.group = 4;
+  }
+  res.groupLabel = GROUP_LABELS[res.group] || GROUP_LABELS[5];
+  return res;
+}
+
+/**
+ * s36 §2 純函式：擷取「趨勢圖K線JSON」所需之 K 棒切片（從 min(S1, S2, A) 往前 8 根到最新一根；至少 50 根、最多 80 根）
+ */
+function extractTrendChartBars_(bars, trendObj) {
+  if (!Array.isArray(bars) || !bars.length) return [];
+  var n = bars.length;
+  var anchors = [];
+  if (trendObj && typeof trendObj === "object") {
+    if (trendObj.main && typeof trendObj.main.S === "number") anchors.push(trendObj.main.S);
+    if (trendObj.short && typeof trendObj.short.S === "number") anchors.push(trendObj.short.S);
+    if (typeof trendObj.S1 === "number") anchors.push(trendObj.S1);
+    if (typeof trendObj.S2 === "number") anchors.push(trendObj.S2);
+    if (typeof trendObj.A === "number") anchors.push(trendObj.A);
+  }
+  var minAnchor = anchors.length ? Math.min.apply(null, anchors) : Math.max(0, n - 50);
+  var start = Math.max(0, Math.min(minAnchor - 8, n - 50));
+  if (n - start > 80) {
+    start = n - 80;
+  }
+  return bars.slice(start).map(function(b) {
+    var dStr = String((b && b[0]) || "").replace(/^'/, "").trim();
+    var f2 = function(v) {
+      var num = Number(v);
+      return isFinite(num) ? Number(num.toFixed(2)) : 0;
+    };
+    return [dStr, f2(b[1]), f2(b[2]), f2(b[3]), f2(b[4]), Math.round(Number(b[5]) || 0)];
+  });
+}
+
+/**
  * 2-3 ~ 2-5 & s35 / s35b 純函式：綜合計算單檔個股或大盤指數（TSE000、OTC000）完整技術體檢物件與資料列
  */
 function computeStockDiagnosis_(code, meta, bars, benchBars, signalCfg) {
@@ -17146,6 +18406,15 @@ function computeStockDiagnosis_(code, meta, bars, benchBars, signalCfg) {
     entryPrice: meta.entryPrice !== undefined ? meta.entryPrice : null,
     signalCfg: signalCfg
   });
+  var trend = computeDownTrendLines_(bars, {
+    code: code,
+    isIndex: isIndex,
+    isEtf: !isIndex && /^00/.test(normCode),
+    signalCfg: signalCfg,
+    pivots: pivots,
+    atr: atr
+  });
+  var trendChartBars = extractTrendChartBars_(bars, trend);
 
   var f2 = function(v) { return (v === null || v === undefined || isNaN(v)) ? "-" : Number(v).toFixed(2); };
   var f1 = function(v) { return (v === null || v === undefined || isNaN(v)) ? "-" : Number(v).toFixed(1); };
@@ -17192,6 +18461,8 @@ function computeStockDiagnosis_(code, meta, bars, benchBars, signalCfg) {
     rs: rs,
     signal: sig,
     nextDay: nextDay,
+    trend: trend,
+    trendChartBars: trendChartBars,
     // 壓平供試算表與前端直接顯示的文字欄位
     maAlignment: ma ? ma.alignment : "-",
     ma20DeductText: ma20DedTxt,
@@ -17539,6 +18810,278 @@ function parseDivergenceActiveFromSheet_(rawVal) {
 }
 
 /**
+ * s36 §2 純函式：將下降趨勢線摘要序列化為「技術體檢」第 47 欄「下降趨勢線JSON」（不含 K 棒，供 API diagnosis.<scope>[code].trend 讀取）
+ */
+function serializeTrendForSheet_(trendObj, maxLen) {
+  if (!trendObj || typeof trendObj !== "object") return "";
+  var limit = (typeof maxLen === "number" && maxLen > 0) ? maxLen : 3000;
+  var r2 = function(v) { return (typeof v === "number" && isFinite(v)) ? Number(v.toFixed(2)) : null; };
+  var r4 = function(v) { return (typeof v === "number" && isFinite(v)) ? Number(v.toFixed(4)) : null; };
+  var intOrNull = function(v) { return (typeof v === "number" && isFinite(v)) ? Math.round(v) : null; };
+
+  var packLine = function(ln) {
+    if (!ln || typeof ln !== "object") return null;
+    var outLn = {
+      S: intOrNull(ln.S),
+      B: intOrNull(ln.B),
+      sDate: String(ln.sDate || "").slice(0, 16),
+      sPrice: r2(ln.sPrice),
+      bDate: String(ln.bDate || "").slice(0, 16),
+      bPrice: r2(ln.bPrice),
+      slopePctPerDay: r4(ln.slopePctPerDay),
+      touches: intOrNull(ln.touches) || 0,
+      state: String(ln.state || "below").slice(0, 24),
+      failedBreaks: intOrNull(ln.failedBreaks) || 0,
+      lineToday: r2(ln.lineToday),
+      lineTomorrow: r2(ln.lineTomorrow),
+      distPct: r2(ln.distPct),
+      breakPriceTomorrow: r2(ln.breakPriceTomorrow),
+      fellBackDays: intOrNull(ln.fellBackDays) || 0,
+      brkOnePrice: Boolean(ln.brkOnePrice)
+    };
+    if (ln.brk !== undefined && ln.brk !== null && ln.state !== "below") {
+      outLn.brk = intOrNull(ln.brk);
+      outLn.brkDate = String(ln.brkDate || "").slice(0, 16);
+      outLn.daysSince = intOrNull(ln.daysSince);
+      outLn.brkVolRatio = r2(ln.brkVolRatio);
+      outLn.sinceBreakPct = r2(ln.sinceBreakPct);
+    } else {
+      outLn.brkDate = null;
+      outLn.daysSince = null;
+      outLn.brkVolRatio = null;
+      outLn.sinceBreakPct = null;
+    }
+    return outLn;
+  };
+
+  var grp = intOrNull(trendObj.group);
+  if (grp === null || grp < 1 || grp > 5) grp = 5;
+  var payload = {
+    state: String(trendObj.state || "ok").slice(0, 24),
+    group: grp,
+    groupLabel: String(trendObj.groupLabel || "").slice(0, 32),
+    date: String(trendObj.date || "").slice(0, 16),
+    close: r2(trendObj.close),
+    A: intOrNull(trendObj.A),
+    aDate: trendObj.aDate ? String(trendObj.aDate).slice(0, 16) : null,
+    aPrice: r2(trendObj.aPrice),
+    offHighPct: r2(trendObj.offHighPct),
+    main: packLine(trendObj.main),
+    short: packLine(trendObj.short)
+  };
+  var jsonStr = JSON.stringify(payload);
+  if (jsonStr.length > limit) return "";
+  try {
+    var parsed = JSON.parse(jsonStr);
+    if (!parsed || typeof parsed !== "object") return "";
+    return jsonStr;
+  } catch (e) {
+    return "";
+  }
+}
+
+function parseTrendFromSheet_(rawVal) {
+  if (rawVal === null || rawVal === undefined || rawVal === "" || rawVal === "-") return null;
+  var s = String(rawVal).replace(/^'/, "").trim();
+  if (!s || s === "-") return null;
+  try {
+    var parsed = JSON.parse(s);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    var g = Number(parsed.group);
+    if (!Number.isInteger(g) || g < 1 || g > 5) return null;
+    return parsed;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * s36 §2 純函式：將畫圖用 K 棒序列化為「技術體檢」第 48 欄「趨勢圖K線JSON」（50~80 根，單格遠小於 50,000 字元上限）
+ */
+function serializeTrendChartBarsForSheet_(chartBars, maxLen) {
+  if (!Array.isArray(chartBars) || !chartBars.length) return "";
+  var limit = (typeof maxLen === "number" && maxLen > 0) ? maxLen : 20000;
+  var sliced = chartBars.length > 80 ? chartBars.slice(chartBars.length - 80) : chartBars.slice();
+  var clean = [];
+  for (var i = 0; i < sliced.length; i++) {
+    var b = sliced[i];
+    if (!Array.isArray(b) || b.length < 6) continue;
+    var dStr = String(b[0] === undefined || b[0] === null ? "" : b[0]).replace(/^'/, "").trim();
+    if (!/^\d{4}\/\d{2}\/\d{2}$/.test(dStr)) continue;
+    clean.push([
+      dStr,
+      Number(Number(b[1] || 0).toFixed(2)),
+      Number(Number(b[2] || 0).toFixed(2)),
+      Number(Number(b[3] || 0).toFixed(2)),
+      Number(Number(b[4] || 0).toFixed(2)),
+      Math.round(Number(b[5]) || 0)
+    ]);
+  }
+  if (!clean.length) return "";
+  var jsonStr = JSON.stringify(clean);
+  if (jsonStr.length > limit) return "";
+  return jsonStr;
+}
+
+function parseTrendChartBarsFromSheet_(rawVal) {
+  if (rawVal === null || rawVal === undefined || rawVal === "" || rawVal === "-") return [];
+  var s = String(rawVal).replace(/^'/, "").trim();
+  if (!s || s === "-") return [];
+  try {
+    var parsed = JSON.parse(s);
+    if (!Array.isArray(parsed)) return [];
+    var out = [];
+    for (var i = 0; i < parsed.length; i++) {
+      var b = parsed[i];
+      if (!Array.isArray(b) || b.length < 6) continue;
+      var dStr = String(b[0] || "").replace(/^'/, "").trim();
+      var o = Number(b[1]), h = Number(b[2]), l = Number(b[3]), c = Number(b[4]), v = Number(b[5]);
+      if (!/^\d{4}\/\d{2}\/\d{2}$/.test(dStr) || !isFinite(o) || !isFinite(h) || !isFinite(l) || !isFinite(c) || !isFinite(v)) continue;
+      out.push([dStr, o, h, l, c, v]);
+    }
+    return out;
+  } catch (e) {
+    return [];
+  }
+}
+
+/**
+ * s36 §2 & 補充規格 §4–§6 唯讀 API：只讀「技術體檢」工作表，回傳指定代號之「趨勢圖K線JSON」與「下降趨勢線JSON」
+ * - 權限：與 api=json 完全相同（只接受 WEBAPP_TOKEN，INTEL_TOKEN / AI_SUMMARY_TOKEN 一律拒絕；先驗證權杖再驗代號格式與查表）
+ * - 代號格式驗證（不 trim、不轉大小寫）：只接受完整字串 ^[0-9]{4,6}[A-Z]?$，或 TSE000、OTC000；不符一律回 { ok: false, error: "bad_code" }
+ * - 不在「技術體檢」裡回傳 { ok: false, error: "not_found" }
+ * - 錯誤回應只用固定代碼，不含例外原文
+ * - 快取 key 包含代號與該列更新時間 + 內容雜湊（DIAG_CHART_<code >_<verHash>），寫入快取前重新確認試算表該列更新時間未變，避免舊請求把舊圖寫回快取；clearMobileCache_ 時一併清除
+ */
+function isValidDiagChartCode_(rawCode) {
+  if (typeof rawCode !== "string") return false;
+  if (rawCode === "TSE000" || rawCode === "OTC000") return true;
+  return /^[0-9]{4,6}[A-Z]?$/.test(rawCode);
+}
+
+function computeDiagChartVersionTag_(stamp, bSrc, trendRaw, barsRaw) {
+  var src = String(stamp || "") + "|" + String(bSrc || "") + "|" + String(trendRaw || "") + "|" + String(barsRaw || "");
+  var h = 5381;
+  for (var i = 0; i < src.length; i++) {
+    h = ((h << 5) + h + src.charCodeAt(i)) | 0;
+  }
+  var cleanStamp = String(stamp || "").replace(/[^0-9]/g, "").slice(0, 14) || "0";
+  return cleanStamp + "_" + Math.abs(h).toString(36);
+}
+
+function getDiagChartData(rawCode, ssOpt) {
+  try {
+    if (!isValidDiagChartCode_(rawCode)) {
+      return { ok: false, error: "bad_code" };
+    }
+    var normCode = rawCode;
+    var ss = ssOpt || SpreadsheetApp.getActiveSpreadsheet();
+    if (!ss) return { ok: false, error: "sheet_unavailable" };
+    var sh = ss.getSheetByName(DIAGNOSIS_SHEET_NAME);
+    if (!sh || sh.getLastRow() < 2) return { ok: false, error: "not_found" };
+
+    var readCols = Math.min(DIAGNOSIS_HEADERS.length, typeof sh.getLastColumn === "function" ? Math.max(1, sh.getLastColumn()) : DIAGNOSIS_HEADERS.length);
+    var vals = sh.getRange(2, 1, sh.getLastRow() - 1, readCols).getValues();
+    var unq = function(v) { var s = String(v === undefined || v === null ? "" : v); return s.charAt(0) === "'" ? s.substring(1) : s; };
+
+    var matchedRow = null;
+    var matchedRowIdx = -1;
+    for (var i = 0; i < vals.length; i++) {
+      var rc = normalizeCode_(unq(vals[i][0]));
+      if (rc === normCode) {
+        matchedRow = vals[i];
+        matchedRowIdx = i + 2;
+        break;
+      }
+    }
+    if (!matchedRow) {
+      return { ok: false, error: "not_found" };
+    }
+
+    var bSrc = unq(matchedRow[35]) || "旺得富日K";
+    var stamp = normalizeDiagnosisStampCell_(matchedRow[34]);
+    var isStaleRow = bSrc === "資料未更新" || bSrc === "資料過期" || (stamp && String(stamp).indexOf("資料過期") !== -1);
+    // S1：先檢查 K 棒來源是否為未更新或過期，再查快取
+    if (isStaleRow) {
+      return { ok: false, error: "stale_data" };
+    }
+
+    var rawTrendCell = unq(matchedRow[46]);
+    var rawBarsCell = unq(matchedRow[47]);
+    var verTag = computeDiagChartVersionTag_(stamp, bSrc, rawTrendCell, rawBarsCell);
+    var cacheKey = "DIAG_CHART_" + normCode + "_" + verTag;
+
+    var cache = null;
+    if (!ssOpt) {
+      try { cache = CacheService.getScriptCache(); } catch (eC) { cache = null; }
+      if (cache) {
+        try {
+          var cachedStr = cache.get(cacheKey);
+          if (cachedStr) {
+            var cachedObj = JSON.parse(cachedStr);
+            if (cachedObj && cachedObj.ok === true && cachedObj.code === normCode && cachedObj.versionTag === verTag) {
+              return cachedObj;
+            }
+          }
+        } catch (eReadC) {}
+      }
+    }
+
+    var trendObj = parseTrendFromSheet_(rawTrendCell);
+    var chartBars = parseTrendChartBarsFromSheet_(rawBarsCell);
+    if (!trendObj || !Array.isArray(chartBars) || chartBars.length < 2) {
+      return { ok: false, error: "bad_chart_data" };
+    }
+    trendObj.chartVer = verTag;
+
+    var out = {
+      ok: true,
+      code: normCode,
+      name: unq(matchedRow[1]).trim(),
+      scopeType: unq(matchedRow[2]).trim(),
+      date: normalizeDiagnosisDateCell_(matchedRow[4]),
+      updatedAt: stamp,
+      barSource: bSrc,
+      versionTag: verTag,
+      trend: trendObj,
+      bars: chartBars
+    };
+
+    if (cache && matchedRowIdx >= 2) {
+      try {
+        // 寫入快取前重新確認該列更新時間、K棒來源與內容未變，防止體檢更新期間的舊請求把舊圖寫回快取
+        var latestRowVals = sh.getRange(matchedRowIdx, 1, 1, readCols).getValues();
+        var latestRow = (latestRowVals && latestRowVals[0]) ? latestRowVals[0] : null;
+        var latestCode = latestRow ? normalizeCode_(unq(latestRow[0])) : "";
+        var latestStamp = latestRow ? normalizeDiagnosisStampCell_(latestRow[34]) : "";
+        var latestBSrc = latestRow ? (unq(latestRow[35]) || "旺得富日K") : "";
+        var latestIsStale = latestBSrc === "資料未更新" || latestBSrc === "資料過期" || (latestStamp && String(latestStamp).indexOf("資料過期") !== -1);
+        var latestVerTag = latestRow ? computeDiagChartVersionTag_(latestStamp, latestBSrc, unq(latestRow[46]), unq(latestRow[47])) : "";
+        if (!latestIsStale && latestCode === normCode && latestStamp === stamp && latestBSrc === bSrc && latestVerTag === verTag) {
+          cache.put(cacheKey, JSON.stringify(out), 21600);
+          var rawIdx = cache.get(DIAG_CHART_CACHE_INDEX_KEY);
+          var idxArr = [];
+          if (rawIdx) {
+            try {
+              var pIdx = JSON.parse(rawIdx);
+              if (Array.isArray(pIdx)) idxArr = pIdx;
+            } catch (ePI) {}
+          }
+          if (idxArr.indexOf(cacheKey) === -1) {
+            idxArr.push(cacheKey);
+            cache.put(DIAG_CHART_CACHE_INDEX_KEY, JSON.stringify(idxArr), 21600);
+          }
+        }
+      } catch (ePutC) {}
+    }
+
+    return out;
+  } catch (_err) {
+    return { ok: false, error: "read_error" };
+  }
+}
+
+/**
  * 2-5 將診斷結果轉為「技術體檢」工作表列（全部文字經 intelStr_ 防護公式注入；資料日加單引號前綴避免被自動轉成 Date；明日關鍵價JSON 經結構化精簡與往返解析驗證；第 46 欄為有效背離 JSON）
  */
 function diagnosisToSheetRow_(d, updatedAt) {
@@ -17553,6 +19096,10 @@ function diagnosisToSheetRow_(d, updatedAt) {
     ? d.divergenceStatus.items
     : (!isStaleDiag && Array.isArray(d.divergenceActive) ? d.divergenceActive : []);
   var divActiveJson = rawDivItems.length ? serializeDivergenceActiveForSheet_(rawDivItems, 600) : "";
+  var trendJson = (!isStaleDiag && d.trend) ? serializeTrendForSheet_(d.trend, 3000) : "";
+  var trendBarsJson = (!isStaleDiag && Array.isArray(d.trendChartBars) && d.trendChartBars.length)
+    ? serializeTrendChartBarsForSheet_(d.trendChartBars, 20000)
+    : "";
   return [
     codeCell,
     intelStr_(d.name, 40),
@@ -17599,7 +19146,9 @@ function diagnosisToSheetRow_(d, updatedAt) {
     intelStr_(d.nextAtrRangeText || "不可用", 60),
     intelStr_(d.nextSummaryText || "-", 120),
     ndJson,
-    divActiveJson
+    divActiveJson,
+    trendJson,
+    trendBarsJson
   ];
 }
 
@@ -17745,6 +19294,12 @@ function readDiagnosisForApi_(ss, holdingsStocks, watchlistItems) {
     }
     var isStaleApiRow = bSrc === "資料未更新" || bSrc === "資料過期" || (stamp && String(stamp).indexOf("資料過期") !== -1);
     var divActive = isStaleApiRow ? [] : parseDivergenceActiveFromSheet_(unq(r[45]));
+    var rawTrendCell = unq(r[46]);
+    var rawBarsCell = unq(r[47]);
+    var parsedTrend = isStaleApiRow ? null : parseTrendFromSheet_(rawTrendCell);
+    if (parsedTrend && typeof parsedTrend === "object") {
+      parsedTrend.chartVer = computeDiagChartVersionTag_(stamp, bSrc, rawTrendCell, rawBarsCell);
+    }
     var rowItem = {
       code: c,
       name: unq(r[1]),
@@ -17784,7 +19339,8 @@ function readDiagnosisForApi_(ss, holdingsStocks, watchlistItems) {
       updatedAt: stamp,
       barSource: bSrc,
       quoteSource: qSrc,
-      nextDay: parsedNextDay
+      nextDay: parsedNextDay,
+      trend: parsedTrend
     };
     if (isIndexRow) {
       if (c === "TSE000" || c === "OTC000") {
@@ -18661,6 +20217,8 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
               d.quoteSource = "";
               d.divergenceStatus = { items: [], inactive: [] };
               d.divergenceActive = [];
+              d.trend = null;
+              d.trendChartBars = [];
               d.updatedAt = staleStamp;
               rowForSheet = diagnosisToSheetRow_(d, staleStamp);
             }
@@ -18688,6 +20246,8 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
           staleRow[34] = intelStr_("資料過期（原資料日 " + (origDate || "未知") + "）", 40);
           staleRow[35] = intelStr_("資料未更新", 20);
           staleRow[45] = "";
+          staleRow[46] = "";
+          staleRow[47] = "";
           rowsOut.push(staleRow);
           stalePreservedCodes.push(t.code);
           staleCount++;
@@ -18711,6 +20271,8 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
             placeholderRow[35] = "資料未更新";
             placeholderRow[44] = "";
             placeholderRow[45] = "";
+            placeholderRow[46] = "";
+            placeholderRow[47] = "";
             pendingUnupdatedRows.push(placeholderRow);
           }
         }
@@ -18812,6 +20374,8 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
         unupdatedMRow[43] = "-";
         unupdatedMRow[44] = "";
         unupdatedMRow[45] = "";
+        unupdatedMRow[46] = "";
+        unupdatedMRow[47] = "";
         marketRowsOut.push(unupdatedMRow);
         marketDiagnosedByCode[mt.code] = {
           code: mt.code,
@@ -18828,6 +20392,7 @@ function runDailyTechnicalDiagnosis(isManual, nowOverride, isRetryRun, eventTrig
           defenseDistText: "-",
           rsText: "—",
           nextDay: null,
+          trend: null,
           divergenceActive: []
         };
       }

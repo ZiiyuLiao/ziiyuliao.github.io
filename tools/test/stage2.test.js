@@ -1884,10 +1884,10 @@ test("s12b F-DIAG 第 2 輪修正 (D-a, D-b, 1~8)：大盤不補值、嚴格時�
 test("s13b 2-7 修正：既有工作表尾端補欄位標題、JSON 不截斷往返驗證、缺量立勢不可用、漲跌停雙側檢查、同價多條件/回復/無波段點/MA20未滿3日/U5舊索引0~4", () => {
   const { ctx } = loadBackend();
   const fullDiagHeaders = Array.from(ctx.DIAGNOSIS_HEADERS);
-  assert.equal(fullDiagHeaders.length, 46);
+  assert.equal(fullDiagHeaders.length, 48);
 
   // =========================================================================
-  // 1. 既有工作表補欄位標題（阻擋）：35 欄、36 欄、45 欄、已升級 46 欄、重複執行、舊欄與舊資料不變
+  // 1. 既有工作表補欄位標題（阻擋）：35 欄、36 欄、45 欄、已升級 48 欄、重複執行、舊欄與舊資料不變
   //    同時檢查 setupRawNewsSheet、setupThemeMappingSheet、setupWatchlistSheet
   // =========================================================================
   const headers35 = fullDiagHeaders.slice(0, 35);
@@ -1905,18 +1905,18 @@ test("s13b 2-7 修正：既有工作表尾端補欄位標題、JSON 不截斷往
   });
   const ss35 = ctxUpg35.SpreadsheetApp.getActiveSpreadsheet();
 
-  // (1a) 既有 35 欄技術體檢表升級至 46 欄
+  // (1a) 既有 35 欄技術體檢表升級至 48 欄
   assert.equal(sheets35["技術體檢"].getMaxColumns(), 35);
   ctxUpg35.alertGetSheet_(ss35, "技術體檢", ctxUpg35.DIAGNOSIS_HEADERS);
-  assert.equal(sheets35["技術體檢"].getMaxColumns(), 46, "既有 35 欄表應自動擴充欄數至 46 欄");
-  assert.deepEqual(sheets35["技術體檢"]._data[0], fullDiagHeaders, "尾端缺少的 K棒來源、9 個明日欄位與有效背離(參考)應完整補齊");
+  assert.equal(sheets35["技術體檢"].getMaxColumns(), 48, "既有 35 欄表應自動擴充欄數至 48 欄");
+  assert.deepEqual(sheets35["技術體檢"]._data[0], fullDiagHeaders, "尾端缺少的 K棒來源、9 個明日欄位、有效背離(參考)與 s36 兩欄應完整補齊");
   assert.deepEqual(
     sheets35["技術體檢"]._data[1].slice(0, 35),
     sampleData35,
     "第 2 列舊資料與前 35 欄位置完全不可更動"
   );
 
-  // (1b) 既有 36 欄技術體檢表升級至 46 欄，且重複執行不變
+  // (1b) 既有 36 欄技術體檢表升級至 48 欄，且重複執行不變
   const { ctx: ctxUpg36, sheetMap: sheets36 } = loadBackend({
     sheets: {
       技術體檢: [headers36, sampleData36.slice()],
@@ -1925,14 +1925,14 @@ test("s13b 2-7 修正：既有工作表尾端補欄位標題、JSON 不截斷往
   const ss36 = ctxUpg36.SpreadsheetApp.getActiveSpreadsheet();
   assert.equal(sheets36["技術體檢"].getMaxColumns(), 36);
   ctxUpg36.alertGetSheet_(ss36, "技術體檢", ctxUpg36.DIAGNOSIS_HEADERS);
-  assert.equal(sheets36["技術體檢"].getMaxColumns(), 46, "既有 36 欄表應自動擴充欄數至 46 欄");
+  assert.equal(sheets36["技術體檢"].getMaxColumns(), 48, "既有 36 欄表應自動擴充欄數至 48 欄");
   assert.deepEqual(sheets36["技術體檢"]._data[0], fullDiagHeaders, "尾端欄位標題應完整補齊");
   assert.deepEqual(sheets36["技術體檢"]._data[1].slice(0, 36), sampleData36, "既有 36 欄舊資料保持不變");
 
-  // (1c) 已升級 46 欄的表重複執行為冪等 no-op
+  // (1c) 已升級 48 欄的表重複執行為冪等 no-op
   ctxUpg36.alertGetSheet_(ss36, "技術體檢", ctxUpg36.DIAGNOSIS_HEADERS);
   ctxUpg36.alertGetSheet_(ss36, "技術體檢", ctxUpg36.DIAGNOSIS_HEADERS);
-  assert.equal(sheets36["技術體檢"].getMaxColumns(), 46);
+  assert.equal(sheets36["技術體檢"].getMaxColumns(), 48);
   assert.deepEqual(sheets36["技術體檢"]._data[0], fullDiagHeaders);
   assert.deepEqual(sheets36["技術體檢"]._data[1].slice(0, 36), sampleData36);
 
@@ -4021,11 +4021,13 @@ test("s22 有效背離顯示規則、技術體檢第 46 欄與 API、持股/觀�
   // =========================================================================
   {
     const fullHeaders = Array.from(ctx.DIAGNOSIS_HEADERS);
-    assert.equal(fullHeaders.length, 46);
+    assert.equal(fullHeaders.length, 48);
     assert.equal(fullHeaders[44], "明日關鍵價JSON");
     assert.equal(fullHeaders[45], "有效背離(參考)");
+    assert.equal(fullHeaders[46], "下降趨勢線JSON");
+    assert.equal(fullHeaders[47], "趨勢圖K線JSON");
 
-    // 既有 45 欄表在尾端補上第 46 欄表頭，不重排既有欄位
+    // 既有 45 欄表在尾端補上第 46~48 欄表頭，不重排既有欄位
     const headers45 = fullHeaders.slice(0, 45);
     const row45 = headers45.map((_, i) => (i === 0 ? "'2330" : i === 1 ? "台積電" : i === 4 ? "'2026/12/03" : i === 27 ? "底背離(KD底背離)" : i === 34 ? "2026/12/03 15:05:00" : i === 35 ? "旺得富日K" : i === 44 ? "" : "-"));
     const { ctx: ctxUpg45, sheetMap: smUpg45 } = loadBackend({
@@ -4035,7 +4037,7 @@ test("s22 有效背離顯示規則、技術體檢第 46 欄與 API、持股/觀�
     });
     const ssUpg45 = ctxUpg45.SpreadsheetApp.getActiveSpreadsheet();
     ctxUpg45.alertGetSheet_(ssUpg45, "技術體檢", ctxUpg45.DIAGNOSIS_HEADERS);
-    assert.equal(smUpg45["技術體檢"].getMaxColumns(), 46);
+    assert.equal(smUpg45["技術體檢"].getMaxColumns(), 48);
     assert.deepEqual(smUpg45["技術體檢"]._data[0], fullHeaders);
     assert.deepEqual(smUpg45["技術體檢"]._data[1].slice(0, 45), row45);
 
