@@ -55,58 +55,73 @@ function createFrontendSandbox(ctx, opts = {}) {
     contains: (cls) => new Set(String(owner.className || "").split(/\s+/).filter(Boolean)).has(cls),
   });
 
+  const createMockEl = (id) => {
+    const el = {
+      id,
+      innerHTML: "",
+      textContent: "",
+      innerText: "",
+      value: "",
+      style: {},
+      className: "",
+      dataset: {},
+      attributes: {},
+      offsetParent: {},
+      clientWidth: 360,
+      clientHeight: 240,
+      offsetWidth: 120,
+      scrollTop: 0,
+      setAttribute: function (k, v) {
+        this.attributes[k] = String(v);
+      },
+      getAttribute: function (k) {
+        return this.attributes[k] !== undefined ? this.attributes[k] : null;
+      },
+      addEventListener: () => {},
+      querySelector: () => ({ innerText: "", textContent: "", style: {}, setAttribute: () => {}, getBoundingClientRect: () => ({ left: 0, width: 320 }) }),
+      querySelectorAll: () => [],
+      insertAdjacentHTML: () => {},
+      scrollIntoView: () => {},
+    };
+    el.classList = makeClassList(el);
+    return el;
+  };
+
   const getEl = (id) => {
     if (!els[id]) {
-      const el = {
-        id,
-        innerHTML: "",
-        textContent: "",
-        innerText: "",
-        value: "",
-        style: {},
-        className: "",
-        dataset: {},
-        attributes: {},
-        offsetParent: {},
-        clientWidth: 360,
-        clientHeight: 240,
-        offsetWidth: 120,
-        scrollTop: 0,
-        setAttribute: function (k, v) {
-          this.attributes[k] = String(v);
-        },
-        getAttribute: function (k) {
-          return this.attributes[k] !== undefined ? this.attributes[k] : null;
-        },
-        addEventListener: () => {},
-        querySelector: () => ({ innerText: "", textContent: "", style: {}, setAttribute: () => {}, getBoundingClientRect: () => ({ left: 0, width: 320 }) }),
-        querySelectorAll: () => [],
-        insertAdjacentHTML: () => {},
-        scrollIntoView: () => {},
-      };
-      el.classList = makeClassList(el);
-      els[id] = el;
+      els[id] = createMockEl(id);
     }
     return els[id];
   };
 
-  // 當 dd-body 被設定 innerHTML 時，若其中包含 id="dd-trend-chart-slot"，自動同步建立或更新該元素
-  const ddBodyEl = getEl("dd-body");
-  let ddBodyHtml = "";
-  Object.defineProperty(ddBodyEl, "innerHTML", {
+  // 當 td-body 被設定 innerHTML 時，實際替換（新建或移除）els["td-trend-chart-slot"] 節點實例以驗證節點綁定
+  const decodeAttrEntities = (s) =>
+    String(s || "")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&amp;/g, "&");
+  const tdBodyEl = getEl("td-body");
+  let tdBodyHtml = "";
+  Object.defineProperty(tdBodyEl, "innerHTML", {
     get() {
-      return ddBodyHtml;
+      return tdBodyHtml;
     },
     set(v) {
-      ddBodyHtml = String(v || "");
-      const m = ddBodyHtml.match(/id="dd-trend-chart-slot"\s+data-code="([^"]*)"(?:\s+data-chart-ver="([^"]*)")?/);
+      tdBodyHtml = String(v || "");
+      const m = tdBodyHtml.match(/<div\s+id="td-trend-chart-slot"\s+data-code="([^"]*)"(?:\s+data-chart-ver="([^"]*)")?\s*><\/div>/);
       if (m) {
-        const slot = getEl("dd-trend-chart-slot");
-        slot.innerHTML = "";
-        slot.setAttribute("data-code", m[1]);
-        slot.dataset.code = m[1];
-        slot.setAttribute("data-chart-ver", m[2] || "");
-        slot.dataset.chartVer = m[2] || "";
+        const newSlot = createMockEl("td-trend-chart-slot");
+        const codeVal = decodeAttrEntities(m[1]);
+        const verVal = decodeAttrEntities(m[2] || "");
+        newSlot.setAttribute("data-code", codeVal);
+        newSlot.dataset.code = codeVal;
+        newSlot.setAttribute("data-chart-ver", verVal);
+        newSlot.dataset.chartVer = verVal;
+        els["td-trend-chart-slot"] = newSlot;
+      } else {
+        delete els["td-trend-chart-slot"];
       }
     },
   });
@@ -1009,8 +1024,15 @@ test("s36 §3 & s36b (B1, B2, H1, H2, S3)：世代分片快取、圖文 chartVer
     assert.ok(mClip2 && mClip3 && mClip2[1] !== mClip3[1], "連續繪圖時 clipPath id 應加上遞增流水號避免碰撞");
   }
 
-  // 3. B2 & H1 & H2：驗證圖與文字綁定 chartVer、同代號跨版本、命中快取後舊請求晚到、舊 API 無 chartVer、25s 逾時與重試、錯誤白名單、A->B 快速切換
+  // 3. B2 & H1 & H2 & s37：獨立趨勢線視窗 #trend-detail-box、細項摘要與按鈕、3 個入口、showTrendDetail 回退、序號與快取、版本不符、25s 逾時與重試、錯誤白名單
   {
+    // s37 檢查 8：產生的 realstock.html 中 dd-trend-chart-slot 出現 0 次，id="trend-detail-box" 恰好 1 次
+    const htmlContent = fs.readFileSync(path.resolve(__dirname, "..", "..", "realstock.html"), "utf8");
+    const ddSlotCount = (htmlContent.match(/dd-trend-chart-slot/g) || []).length;
+    const trendBoxIdCount = (htmlContent.match(/id="trend-detail-box"/g) || []).length;
+    assert.equal(ddSlotCount, 0, "s37：realstock.html 中 dd-trend-chart-slot 應出現 0 次");
+    assert.equal(trendBoxIdCount, 1, 's37：realstock.html 中 id="trend-detail-box" 應恰好出現 1 次');
+
     const pendingRequests = [];
     const { sb, getEl } = createFrontendSandbox(ctx, {
       fetch: (url, opts) => {
@@ -1046,20 +1068,124 @@ test("s36 §3 & s36b (B1, B2, H1, H2, S3)：世代分片快取、圖文 chartVer
       short: null,
     });
 
-    // 3a: A (0001) -> B (0002) 快速切換，A 晚到不得覆蓋 B
-    sb.buildHoldingDiagHtml_(
+    // s37 檢查 1, 2, 3：驗證細項 html、trendHtml、以及三個入口（持股卡 chip button、大盤標籤 button + stopPropagation、關鍵價趨勢列 vs 一般列）
+    const cardHtmlA = sb.buildHoldingDiagHtml_(
       { code: "0001", name: "合成A", date: "2026/12/10", updatedAt: "2026/12/10 15:10:00", barSource: "旺得富日K", standStatus: "立1", breakStatus: "無", trend: makeTrendWithVer("20261210151000_vA1") },
       "hold_1_0001",
       { name: "合成A", code: "0001", data: { today: "2026/12/10" } }
     );
-    sb.buildHoldingDiagHtml_(
+    const cardHtmlB = sb.buildHoldingDiagHtml_(
       { code: "0002", name: "合成B", date: "2026/12/10", updatedAt: "2026/12/10 15:10:00", barSource: "旺得富日K", standStatus: "立2", breakStatus: "無", trend: makeTrendWithVer("20261210151000_vB1") },
       "hold_1_0002",
       { name: "合成B", code: "0002", data: { today: "2026/12/10" } }
     );
+    // 無線原因（near_high, group 5）與無趨勢資料的個股
+    const trendNearHigh = {
+      state: "near_high",
+      group: 5,
+      chartVer: "20261210151000_vNH",
+      main: null,
+      short: null,
+    };
+    sb.buildHoldingDiagHtml_(
+      { code: "0007", name: "高點附近股", date: "2026/12/10", updatedAt: "2026/12/10 15:10:00", barSource: "旺得富日K", standStatus: "立1", breakStatus: "無", trend: trendNearHigh },
+      "hold_1_0007",
+      { name: "高點附近股", code: "0007", data: { today: "2026/12/10" } }
+    );
+    sb.buildHoldingDiagHtml_(
+      { code: "0008", name: "無趨勢股", date: "2026/12/10", updatedAt: "2026/12/10 15:10:00", barSource: "旺得富日K", standStatus: "立1", breakStatus: "無", trend: null },
+      "hold_1_0008",
+      { name: "無趨勢股", code: "0008", data: { today: "2026/12/10" } }
+    );
 
+    const entryA = sb.diagDetailsMap_["hold_1_0001"];
+    const entryNH = sb.diagDetailsMap_["hold_1_0007"];
+    const entryNoTrend = sb.diagDetailsMap_["hold_1_0008"];
+    assert.ok(!entryA.html.includes("td-trend-chart-slot") && !entryA.html.includes("dd-trend-chart-slot"), "s37 1：細項 html 不得含 chart slot");
+    assert.ok(!entryA.html.includes("tl-line") && !entryA.html.includes("tl-foot-note"), "s37 1：細項 html 不得含 formatTrendLineInfoHtml_ 輸出或趨勢線附註");
+    assert.ok(entryA.html.includes("📉 下降趨勢線（參考）") && entryA.html.includes("↗ 突破下降線 第 2 天") && entryA.html.includes("showTrendDetail(0)"), "s37 1：有趨勢資料時細項 html 應含摘要與 showTrendDetail 按鈕");
+    assert.ok(entryNH.html.includes("近 10 日創 60 日高或距高點 &lt; 5%，無明顯下降段") && entryNH.html.includes("showTrendDetail(2)"), "s37 1：無卡片標籤時細項摘要應使用 summarizeTrendRowForKeyPrices_ 的摘要文字");
+    assert.ok(!entryNoTrend.html.includes("下降趨勢線"), "s37 1：沒有新鮮趨勢資料時細項 html 不含『下降趨勢線』");
+
+    assert.ok(
+      entryA.trendHtml.includes('id="td-trend-chart-slot" data-code="0001" data-chart-ver="20261210151000_vA1"') &&
+        entryA.trendHtml.includes("主要線") &&
+        entryA.trendHtml.includes("條件價格，不是預測；趨勢線只作參考，不影響分級"),
+      "s37 2：trendHtml 應含 td-trend-chart-slot (data-code、data-chart-ver 正確)、主要線說明與附註"
+    );
+    assert.ok(
+      entryNH.trendHtml.includes('id="td-trend-chart-slot" data-code="0007" data-chart-ver="20261210151000_vNH"') &&
+        entryNH.trendHtml.includes("近 10 日創 60 日高或距高點 &lt; 5%，無明顯下降段（高點附近）"),
+      "s37 2：無線時 trendHtml 應含無線原因"
+    );
+
+    // s37 檢查 3：入口檢查
+    assert.ok(
+      cardHtmlA.includes('<button type="button" class="chip chip-trend-ref" onclick="showTrendDetail(0)">參考｜↗ 突破下降線 第 2 天</button>') &&
+        cardHtmlA.includes('onclick="showDiagDetail(0)"'),
+      `s37 3：持股卡 chip 應為 button 且呼叫 showTrendDetail(0)，索引與細項按鈕 showDiagDetail(0) 相同：${cardHtmlA}`
+    );
+    assert.ok(
+      cardHtmlB.includes('<button type="button" class="chip chip-trend-ref" onclick="showTrendDetail(1)">') &&
+        cardHtmlB.includes('onclick="showDiagDetail(1)"'),
+      "s37 3：第二檔持股卡 chip 索引應為 1"
+    );
+    const mktBadgeHtml = sb.buildMarketCardDiagBadgeHtml_(
+      { code: "TSE000", date: "2026/12/10", updatedAt: "2026/12/10 15:10:00", barSource: "旺得富日K", standStatus: "立1", breakStatus: "無", trend: makeTrendWithVer("20261210151000_vM1") },
+      { today: "2026/12/10" }
+    );
+    assert.ok(
+      mktBadgeHtml.includes('<button type="button" class="m-diag-tag m-diag-trend"') &&
+        mktBadgeHtml.includes("event.stopPropagation()") &&
+        mktBadgeHtml.includes("showTrendDetail(&quot;market_TSE000&quot;)"),
+      `s37 3：大盤標籤應為 button、含 stopPropagation 並呼叫 showTrendDetail("market_TSE000")：${mktBadgeHtml}`
+    );
+    const keyTrendRowHtml = sb.renderKeyTrendRowHtml_({
+      code: "0001", name: "合成A", role: "HOLD", roleLabel: "持股", group: 1, groupBadge: "↗ 已突破", chipClass: "pl-entry-reached", summaryText: "主要線突破", rightText: "突破日 07/11", diagKey: "hold_1_0001",
+    });
+    const keyNormalRowHtml = sb.renderKeyPriceRowHtml_({
+      code: "0001", name: "合成A", role: "HOLD", roleLabel: "持股", priceSource: "現價", priceText: "51.00", status: "near", statusBadge: "接近", available: true, targetPrefix: "破線 ≤", targetPriceText: "49.50", diagKey: "hold_1_0001",
+    });
+    assert.ok(keyTrendRowHtml.includes('onclick="showTrendDetail(&quot;hold_1_0001&quot;)"'), "s37 3：關鍵價趨勢列應呼叫 showTrendDetail");
+    assert.ok(keyNormalRowHtml.includes('onclick="showDiagDetail(&quot;hold_1_0001&quot;)"'), "s37 3：關鍵價其他列仍應呼叫 showDiagDetail");
+
+    // s37 檢查 4：showTrendDetail 找不到項目或 hasTrend 為 false 時，退回 showDiagDetail；有趨勢時開 #trend-detail-box 並發請求
+    getEl("diag-detail-box").style.display = "none";
+    getEl("trend-detail-box").style.display = "none";
+    sb.showTrendDetail("hold_1_0008"); // hasTrend === false
+    assert.equal(getEl("diag-detail-box").style.display, "block", "s37 4：hasTrend 為 false 時 showTrendDetail 應退回開啟 #diag-detail-box");
+    assert.equal(getEl("trend-detail-box").style.display, "none", "s37 4：hasTrend 為 false 時不得開啟 #trend-detail-box");
+    assert.equal(pendingRequests.length, 0, "s37 4：退回 showDiagDetail 時不得發起圖請求");
+
+    // s37 檢查 6：從細項開趨勢視窗再關閉 -> 細項維持 display:block 且 scrollTop 不變，趨勢視窗變回 none
     sb.showDiagDetail("hold_1_0001");
-    sb.showDiagDetail("hold_1_0002");
+    assert.equal(pendingRequests.length, 0, "s37 2：showDiagDetail 不再發起圖請求");
+    getEl("diag-detail-box").scrollTop = 128;
+    sb.showTrendDetail(0);
+    assert.equal(getEl("diag-detail-box").style.display, "block", "s37 6：從細項開趨勢視窗時，細項仍維持開啟");
+    assert.equal(getEl("diag-detail-box").scrollTop, 128, "s37 6：細項捲動位置不變");
+    assert.equal(getEl("trend-detail-box").style.display, "block", "s37 4 & 6：有趨勢時顯示 #trend-detail-box");
+    assert.equal(getEl("td-title").textContent, entryA.title, "s37 1：#td-title 沿用該檔細項 title");
+    assert.equal(pendingRequests.length, 1, "s37 4：showTrendDetail 應發起圖請求");
+
+    // s37 檢查 5：開趨勢視窗發出請求後 closeTrendDetail，晚到的成功回應不得寫入 slot
+    const reqClosed = pendingRequests[0];
+    sb.closeTrendDetail();
+    assert.equal(getEl("trend-detail-box").style.display, "none", "s37 6：closeTrendDetail 後趨勢視窗為 none");
+    assert.equal(getEl("diag-detail-box").style.display, "block", "s37 6：closeTrendDetail 後細項仍為 display:block");
+    assert.equal(getEl("diag-detail-box").scrollTop, 128, "s37 6：closeTrendDetail 後細項捲動位置仍不變");
+    reqClosed.resolve({
+      ok: true,
+      json: () => Promise.resolve({ ok: true, code: "0001", name: "合成A", versionTag: "20261210151000_vA1", bars: mockBarsA, trend: makeTrendWithVer("20261210151000_vA1") }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(!getEl("td-trend-chart-slot").innerHTML.includes("<svg"), "s37 5：closeTrendDetail 後晚到的成功回應不得寫入 slot");
+
+    // 3a & s37 檢查 5: 開 A (0001) -> 關閉 -> 再開 B (0002)，A 的晚到回應不得畫進 B
+    pendingRequests.length = 0;
+    sb.showTrendDetail("hold_1_0001");
+    sb.closeTrendDetail();
+    sb.showTrendDetail("hold_1_0002");
     assert.equal(pendingRequests.length, 2);
     const reqA1 = pendingRequests[0];
     const reqB1 = pendingRequests[1];
@@ -1069,25 +1195,25 @@ test("s36 §3 & s36b (B1, B2, H1, H2, S3)：世代分片快取、圖文 chartVer
       json: () => Promise.resolve({ ok: true, code: "0002", name: "合成B", versionTag: "20261210151000_vB1", bars: mockBarsB, trend: makeTrendWithVer("20261210151000_vB1") }),
     });
     await new Promise((r) => setTimeout(r, 15));
-    assert.ok(getEl("dd-trend-chart-slot").innerHTML.includes("合成B 0002"), "應渲染 B 的趨勢圖");
+    assert.ok(getEl("td-trend-chart-slot").innerHTML.includes("合成B 0002"), "應渲染 B 的趨勢圖");
 
     reqA1.resolve({
       ok: true,
       json: () => Promise.resolve({ ok: true, code: "0001", name: "合成A", versionTag: "20261210151000_vA1", bars: mockBarsA, trend: makeTrendWithVer("20261210151000_vA1") }),
     });
     await new Promise((r) => setTimeout(r, 15));
-    assert.ok(getEl("dd-trend-chart-slot").innerHTML.includes("合成B 0002"), "A 的晚到回應不得覆寫目前開啟的 B 視窗");
+    assert.ok(getEl("td-trend-chart-slot").innerHTML.includes("合成B 0002"), "A 的晚到回應不得覆寫目前開啟的 B 視窗");
 
-    // 3b: B2 同一代號跨版本（細項文字為 vA1，但伺服器回應已變成 vA2）-> 拒絕渲染、不寫入目前版本的快取 key，並提示「資料已更新，請按右上角更新後再開啟」
+    // 3b & s37 檢查 7: B2 同一代號跨版本（文字為 vA1，但伺服器回應已變成 vA2）-> 拒絕渲染、不寫入目前版本的快取 key，並提示「資料已更新，請按右上角更新後再開啟」
     pendingRequests.length = 0;
-    sb.showDiagDetail("hold_1_0001");
+    sb.showTrendDetail("hold_1_0001");
     assert.equal(pendingRequests.length, 1);
     pendingRequests[0].resolve({
       ok: true,
       json: () => Promise.resolve({ ok: true, code: "0001", name: "合成A_新版", versionTag: "20261210154000_vA2", bars: mockBarsB, trend: makeTrendWithVer("20261210154000_vA2") }),
     });
     await new Promise((r) => setTimeout(r, 15));
-    const slotAfterMismatch = getEl("dd-trend-chart-slot").innerHTML;
+    const slotAfterMismatch = getEl("td-trend-chart-slot").innerHTML;
     assert.ok(
       slotAfterMismatch.includes("資料已更新，請按右上角更新後再開啟"),
       `版本不符時必須提示重新整理且不渲染 SVG：${slotAfterMismatch}`
@@ -1096,19 +1222,17 @@ test("s36 §3 & s36b (B1, B2, H1, H2, S3)：世代分片快取、圖文 chartVer
 
     // 確認沒有寫進目前版本的快取 key（再次開啟 hold_1_0001 仍會發起新請求而非命中快取）
     pendingRequests.length = 0;
-    sb.showDiagDetail("hold_1_0001");
+    sb.showTrendDetail("hold_1_0001");
     assert.equal(pendingRequests.length, 1, "版本不符的回應不得寫入目前版本的快取 key");
 
     // 3c: B2 命中記憶體快取後，先前仍在途的同代號舊請求晚到 -> 因命中快取時也遞增了 diagChartReqSeq_，舊請求不得覆蓋畫面
-    // 先將 vB1 (已在 3a 寫入快取) 與一個新的在途請求測試：
-    // 先對 0002 發起一個新版本 vB2 的請求（在途未決），接著主資料切回已快取的 vB1 並開啟細項（命中記憶體快取立即渲染 vB1），然後讓剛才在途的 vB2 請求晚到回傳錯誤/不同圖 -> 不得覆蓋 vB1！
     pendingRequests.length = 0;
     sb.buildHoldingDiagHtml_(
       { code: "0002", name: "合成B_v2", date: "2026/12/10", updatedAt: "2026/12/10 15:40:00", barSource: "旺得富日K", standStatus: "立2", breakStatus: "無", trend: makeTrendWithVer("20261210154000_vB2") },
       "hold_1_0002",
       { name: "合成B_v2", code: "0002", data: { today: "2026/12/10" } }
     );
-    sb.showDiagDetail("hold_1_0002"); // 發起 vB2 在途請求
+    sb.showTrendDetail("hold_1_0002"); // 發起 vB2 在途請求
     assert.equal(pendingRequests.length, 1);
     const inFlightB2 = pendingRequests[0];
 
@@ -1118,9 +1242,9 @@ test("s36 §3 & s36b (B1, B2, H1, H2, S3)：世代分片快取、圖文 chartVer
       "hold_1_0002",
       { name: "合成B_快取版", code: "0002", data: { today: "2026/12/10" } }
     );
-    sb.showDiagDetail("hold_1_0002"); // 命中記憶體快取 0002|20261210151000_vB1
+    sb.showTrendDetail("hold_1_0002"); // 命中記憶體快取 0002|20261210151000_vB1
     assert.equal(pendingRequests.length, 1, "命中記憶體快取不應再發 fetch");
-    assert.ok(getEl("dd-trend-chart-slot").innerHTML.includes("合成B_快取版 0002"), "命中快取應立即渲染");
+    assert.ok(getEl("td-trend-chart-slot").innerHTML.includes("合成B_快取版 0002"), "命中快取應立即渲染");
 
     // 讓在途的舊請求晚到回傳失敗或不同版本 -> 因為命中快取已遞增序號，不得覆蓋畫面
     inFlightB2.resolve({
@@ -1128,7 +1252,7 @@ test("s36 §3 & s36b (B1, B2, H1, H2, S3)：世代分片快取、圖文 chartVer
       json: () => Promise.resolve({ ok: false, error: "read_error" }),
     });
     await new Promise((r) => setTimeout(r, 15));
-    assert.ok(getEl("dd-trend-chart-slot").innerHTML.includes("合成B_快取版 0002"), "B2：命中記憶體快取時已遞增序號，在途舊請求晚到不得覆蓋畫面");
+    assert.ok(getEl("td-trend-chart-slot").innerHTML.includes("合成B_快取版 0002"), "B2：命中記憶體快取時已遞增序號，在途舊請求晚到不得覆蓋畫面");
 
     // 3d: B2 主資料沒有 chartVer（舊 API）時，不載入圖，只顯示文字說明
     pendingRequests.length = 0;
@@ -1143,12 +1267,12 @@ test("s36 §3 & s36b (B1, B2, H1, H2, S3)：世代分片快取、圖文 chartVer
       "hold_1_0003",
       { name: "舊API個股", code: "0003", data: { today: "2026/12/10" } }
     );
-    sb.showDiagDetail("hold_1_0003");
+    sb.showTrendDetail("hold_1_0003");
     assert.equal(pendingRequests.length, 0, "B2：主資料無 chartVer 時不得發起 diag_chart 請求");
-    assert.equal(getEl("dd-trend-chart-slot").innerHTML, "", "無 chartVer 時圖表區應保持空白");
-    assert.ok(getEl("dd-body").innerHTML.includes("主要線"), "無 chartVer 時仍應顯示文字說明");
+    assert.equal(getEl("td-trend-chart-slot").innerHTML, "", "無 chartVer 時圖表區應保持空白");
+    assert.ok(getEl("td-body").innerHTML.includes("主要線"), "無 chartVer 時仍應顯示文字說明");
 
-    // 3e: H2 錯誤訊息分流（固定白名單，不顯示伺服器原文）
+    // 3e & s37 檢查 7: H2 錯誤訊息分流（固定白名單，不顯示伺服器原文）
     const testErrorCode = async (errCode, expectedText, shouldHaveRetry) => {
       pendingRequests.length = 0;
       const ver = "20261210151000_err_" + errCode;
@@ -1157,14 +1281,14 @@ test("s36 §3 & s36b (B1, B2, H1, H2, S3)：世代分片快取、圖文 chartVer
         "hold_1_0004",
         { name: "錯誤測試股", code: "0004", data: { today: "2026/12/10" } }
       );
-      sb.showDiagDetail("hold_1_0004");
+      sb.showTrendDetail("hold_1_0004");
       assert.equal(pendingRequests.length, 1);
       pendingRequests[0].resolve({
         ok: true,
         json: () => Promise.resolve({ ok: false, error: errCode, message: "SECRET_INTERNAL_STACK_TRACE" }),
       });
       await new Promise((r) => setTimeout(r, 15));
-      const html = getEl("dd-trend-chart-slot").innerHTML;
+      const html = getEl("td-trend-chart-slot").innerHTML;
       assert.ok(html.includes(expectedText), `error=${errCode} 應顯示『${expectedText}』，實際：${html}`);
       assert.ok(!html.includes("SECRET_INTERNAL_STACK_TRACE") && !html.includes(errCode), "不得輸出伺服器錯誤代碼或原文");
       assert.equal(html.includes("retryDiagChart()"), shouldHaveRetry, `error=${errCode} 重試按鈕存在性應為 ${shouldHaveRetry}`);
@@ -1176,7 +1300,7 @@ test("s36 §3 & s36b (B1, B2, H1, H2, S3)：世代分片快取、圖文 chartVer
     await testErrorCode("read_error", "趨勢圖載入失敗", true);
     await testErrorCode("UNKNOWN_SERVER_ERR", "趨勢圖載入失敗", true);
 
-    // 3f: H1 逾時（25 秒 REQUEST_TIMEOUT_NORMAL_MS）與重試按鈕（按下 retryDiagChart() 重新呼叫 requestDiagChart_ 並遞增序號）
+    // 3f & s37 檢查 7: H1 逾時（25 秒 REQUEST_TIMEOUT_NORMAL_MS）與重試按鈕（按下 retryDiagChart() 重新呼叫 requestDiagChart_ 並遞增序號）
     pendingRequests.length = 0;
     sb.REQUEST_TIMEOUT_NORMAL_MS = 30; // 縮短逾時毫秒以加速單元測試
     sb.buildHoldingDiagHtml_(
@@ -1184,13 +1308,13 @@ test("s36 §3 & s36b (B1, B2, H1, H2, S3)：世代分片快取、圖文 chartVer
       "hold_1_0005",
       { name: "逾時重試股", code: "0005", data: { today: "2026/12/10" } }
     );
-    sb.showDiagDetail("hold_1_0005");
+    sb.showTrendDetail("hold_1_0005");
     assert.equal(pendingRequests.length, 1);
     const timeoutReq = pendingRequests[0];
 
     await new Promise((r) => setTimeout(r, 55));
     assert.equal(timeoutReq.aborted, true, "H1：逾時應透過 AbortController 中止在途 fetch");
-    const timeoutHtml = getEl("dd-trend-chart-slot").innerHTML;
+    const timeoutHtml = getEl("td-trend-chart-slot").innerHTML;
     assert.ok(timeoutHtml.includes("趨勢圖載入失敗") && timeoutHtml.includes("retryDiagChart()"), `逾時後應顯示『趨勢圖載入失敗』與重試按鈕：${timeoutHtml}`);
 
     // 按下「重試」按鈕呼叫 retryDiagChart() -> 發起新請求並成功渲染
@@ -1202,7 +1326,7 @@ test("s36 §3 & s36b (B1, B2, H1, H2, S3)：世代分片快取、圖文 chartVer
       json: () => Promise.resolve({ ok: true, code: "0005", name: "逾時重試股", versionTag: "20261210151000_vT1", bars: mockBarsA, trend: makeTrendWithVer("20261210151000_vT1") }),
     });
     await new Promise((r) => setTimeout(r, 15));
-    assert.ok(getEl("dd-trend-chart-slot").innerHTML.includes("逾時重試股 0005"), "重試成功後應渲染 SVG 趨勢圖");
+    assert.ok(getEl("td-trend-chart-slot").innerHTML.includes("逾時重試股 0005"), "重試成功後應渲染 SVG 趨勢圖");
 
     // 3g: H1 GAS 版（google.script.run）計時器逾時與重試驗證
     const gasCalls = [];
@@ -1233,19 +1357,648 @@ test("s36 §3 & s36b (B1, B2, H1, H2, S3)：世代分片快取、圖文 chartVer
       "hold_1_0006",
       { name: "GAS逾時股", code: "0006", data: { today: "2026/12/10" } }
     );
-    gasSb.showDiagDetail("hold_1_0006");
+    gasSb.showTrendDetail("hold_1_0006");
     assert.equal(gasCalls.length, 1);
     await new Promise((r) => setTimeout(r, 55));
-    const gasTimeoutHtml = gasGetEl("dd-trend-chart-slot").innerHTML;
+    const gasTimeoutHtml = gasGetEl("td-trend-chart-slot").innerHTML;
     assert.ok(gasTimeoutHtml.includes("趨勢圖載入失敗") && gasTimeoutHtml.includes("retryDiagChart()"), "GAS 版逾時後應顯示『趨勢圖載入失敗』與重試按鈕");
 
     // GAS 舊請求逾時後晚到回呼應被忽略，按下重試後新請求成功渲染
     gasCalls[0].onSuccess({ ok: true, code: "0006", name: "GAS逾時股", versionTag: "20261210151000_vG1", bars: mockBarsA, trend: makeTrendWithVer("20261210151000_vG1") });
-    assert.ok(!gasGetEl("dd-trend-chart-slot").innerHTML.includes("<svg"), "GAS 已逾時的舊回呼不得再渲染");
+    assert.ok(!gasGetEl("td-trend-chart-slot").innerHTML.includes("<svg"), "GAS 已逾時的舊回呼不得再渲染");
     gasSb.REQUEST_TIMEOUT_NORMAL_MS = 25000;
     gasSb.retryDiagChart();
     assert.equal(gasCalls.length, 2, "GAS 版按下重試應遞增序號並重新呼叫 getDiagChartData");
     gasCalls[1].onSuccess({ ok: true, code: "0006", name: "GAS逾時股", versionTag: "20261210151000_vG1", bars: mockBarsA, trend: makeTrendWithVer("20261210151000_vG1") });
-    assert.ok(gasGetEl("dd-trend-chart-slot").innerHTML.includes("GAS逾時股 0006"), "GAS 重試成功後應渲染 SVG 趨勢圖");
+    assert.ok(gasGetEl("td-trend-chart-slot").innerHTML.includes("GAS逾時股 0006"), "GAS 重試成功後應渲染 SVG 趨勢圖");
+  }
+});
+
+test("s37 & Codex 清單：#trend-detail-box 兩層視窗點擊與冒泡、細項雙來源摘要、三入口、快取與競態、XSS 與 DOM 解析、舊資料相容", async () => {
+  const { ctx } = loadBackend();
+
+  const decodeHtmlAttr = (s) =>
+    String(s || "")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&amp;/g, "&");
+
+  // 模擬實際點擊與事件冒泡（從 target 往 parentNode 冒泡，若呼叫 event.stopPropagation() 則中止冒泡）
+  const dispatchBubblingClick = (sb, targetNode) => {
+    const ev = {
+      target: targetNode,
+      currentTarget: null,
+      propagationStopped: false,
+      stopPropagation() {
+        this.propagationStopped = true;
+      },
+      preventDefault() {},
+    };
+    let cur = targetNode;
+    while (cur && !ev.propagationStopped) {
+      ev.currentTarget = cur;
+      if (typeof cur.onclickCode === "string" && cur.onclickCode.trim()) {
+        const fn = vm.runInContext(`(function(event){ ${cur.onclickCode} })`, sb);
+        fn(ev);
+      }
+      cur = cur.parentNode || null;
+    }
+    return ev;
+  };
+
+  const pendingRequests = [];
+  const { sb, getEl, html: fullHtml } = createFrontendSandbox(ctx, {
+    fetch: (url, opts) => {
+      if (!String(url).includes("api=diag_chart")) {
+        return new Promise(() => {});
+      }
+      return new Promise((resolve, reject) => {
+        const m = String(url).match(/code=([^&]+)/);
+        const code = m ? decodeURIComponent(m[1]) : "UNKNOWN";
+        const reqItem = { url, code, opts, resolve, reject, aborted: false };
+        if (opts && opts.signal && typeof opts.signal.addEventListener === "function") {
+          opts.signal.addEventListener("abort", () => {
+            reqItem.aborted = true;
+            const abErr = new Error("Aborted");
+            abErr.name = "AbortError";
+            reject(abErr);
+          });
+        }
+        pendingRequests.push(reqItem);
+      });
+    },
+  });
+  sb.apiCfg.url = "https://example.com/exec";
+  sb.apiCfg.token = "MOCK_TOKEN";
+
+  const mockBarsA = buildSyntheticBars(Array.from({ length: 55 }, () => ({ o: 50, h: 52, l: 48, c: 51, v: 500 })));
+  const mockBarsB = buildSyntheticBars(Array.from({ length: 55 }, () => ({ o: 200, h: 205, l: 195, c: 202, v: 800 })));
+  const makeLine = (state, overrides = {}) =>
+    Object.assign(
+      {
+        S: 10, sDate: "2026/06/11", sPrice: 120,
+        B: 25, bDate: "2026/06/26", bPrice: 100,
+        slopePctPerDay: -0.8,
+        state,
+        distPct: state === "above" ? 4.2 : -3.5,
+        brk: 40, brkDate: "2026/07/11", daysSince: 2,
+        brkVolRatio: 1.5, brkOnePrice: false,
+        breakPriceTomorrow: 88.5,
+      },
+      overrides
+    );
+
+  // 1. 功能與兩層視窗 — 檢查 1 & 2：
+  // 細項維持既有資訊；新鮮趨勢資料僅顯示標題、既有函式產生的正確摘要及「查看趨勢線圖」按鈕。
+  // 分別驗證卡片摘要存在（group 1 / 2）與不存在（group 3 / 4 / 5 near_high / no_line）時的兩種來源，以及過期 / 缺資料不顯示區塊。
+  {
+    const baseDg = {
+      date: "2026/12/10",
+      updatedAt: "2026/12/10 15:10:00",
+      barSource: "旺得富日K",
+      close: 105,
+      chgPct: "+1.50%",
+      ma5: 103, ma10: 101, ma20: 99, ma60: 95,
+      maAlignment: "多頭",
+      kd: "K70 / D65",
+      macd: "1.2 / 0.8 / 0.4",
+      atr14: 3.2,
+      standStatus: "立 2（試單）",
+      breakStatus: "無",
+      signalReasons: "立底；立線",
+      defensePriceText: "99.00 (MA20)",
+      defenseDistText: "5.7%",
+      rsText: "5日 +2.0 / 20日 +4.0 ★",
+      nextDay: {
+        isConditional: true,
+        nearestExit: { available: true, price: 98.5, text: "≤ 98.50（破線）" },
+        nearestEntry: { available: true, price: 108.0, text: "≥ 108.00（立勢）" },
+        atrRange: { available: true, text: "101.80 ～ 108.20" },
+      },
+    };
+    const metaRef = { data: { today: "2026/12/10" } };
+
+    // Group 1（卡片摘要存在）
+    const cG1 = sb.buildHoldingDiagHtml_(
+      Object.assign({}, baseDg, { code: "0001", name: "合成G1", trend: { state: "ok", group: 1, chartVer: "vG1", main: makeLine("above", { daysSince: 2 }), short: makeLine("above", { daysSince: 5 }) } }),
+      "hold_1_0001",
+      Object.assign({ code: "0001", name: "合成G1" }, metaRef)
+    );
+    // Group 2（卡片摘要存在：突破短期線，主要線在線下）
+    const cG2 = sb.buildHoldingDiagHtml_(
+      Object.assign({}, baseDg, { code: "0002", name: "合成G2", trend: { state: "ok", group: 2, chartVer: "vG2", main: makeLine("below"), short: makeLine("above", { daysSince: 3 }) } }),
+      "hold_1_0002",
+      Object.assign({ code: "0002", name: "合成G2" }, metaRef)
+    );
+    // Group 3（無卡片摘要，改用 summarizeTrendRowForKeyPrices_）
+    const cG3 = sb.buildHoldingDiagHtml_(
+      Object.assign({}, baseDg, { code: "0003", name: "合成G3", trend: { state: "ok", group: 3, chartVer: "vG3", main: makeLine("fell_back", { distPct: -1.8, breakPriceTomorrow: 92.5 }), short: null } }),
+      "hold_1_0003",
+      Object.assign({ code: "0003", name: "合成G3" }, metaRef)
+    );
+    // Group 4（無卡片摘要，改用 summarizeTrendRowForKeyPrices_）
+    const cG4 = sb.buildHoldingDiagHtml_(
+      Object.assign({}, baseDg, { code: "0004", name: "合成G4", trend: { state: "ok", group: 4, chartVer: "vG4", main: makeLine("below", { distPct: -6.4, breakPriceTomorrow: 95.0 }), short: null } }),
+      "hold_1_0004",
+      Object.assign({ code: "0004", name: "合成G4" }, metaRef)
+    );
+    // Group 5 near_high（無線原因：高點附近）
+    const cG5Near = sb.buildHoldingDiagHtml_(
+      Object.assign({}, baseDg, { code: "0005", name: "合成G5高", trend: { state: "near_high", group: 5, chartVer: "vG5N", main: null, short: null } }),
+      "hold_1_0005",
+      Object.assign({ code: "0005", name: "合成G5高" }, metaRef)
+    );
+    // Group 5 no_line（無線原因：無可構成下降趨勢線的波段高點）
+    const cG5NoLine = sb.buildHoldingDiagHtml_(
+      Object.assign({}, baseDg, { code: "0006", name: "合成G5無", trend: { state: "no_line", group: 5, chartVer: "vG5L", main: null, short: null } }),
+      "hold_1_0006",
+      Object.assign({ code: "0006", name: "合成G5無" }, metaRef)
+    );
+    // 過期資料（> 4 個日曆日）
+    sb.buildHoldingDiagHtml_(
+      Object.assign({}, baseDg, { code: "0007", name: "合成過期", date: "2026/12/01", updatedAt: "2026/12/01 15:10:00", trend: { state: "ok", group: 1, chartVer: "vStale", main: makeLine("above"), short: null } }),
+      "hold_1_0007",
+      Object.assign({ code: "0007", name: "合成過期" }, metaRef)
+    );
+    // 缺 trend 資料
+    sb.buildHoldingDiagHtml_(
+      Object.assign({}, baseDg, { code: "0008", name: "合成缺趨勢", trend: null }),
+      "hold_1_0008",
+      Object.assign({ code: "0008", name: "合成缺趨勢" }, metaRef)
+    );
+
+    const eG1 = sb.diagDetailsMap_["hold_1_0001"];
+    const eG2 = sb.diagDetailsMap_["hold_1_0002"];
+    const eG3 = sb.diagDetailsMap_["hold_1_0003"];
+    const eG4 = sb.diagDetailsMap_["hold_1_0004"];
+    const eG5Near = sb.diagDetailsMap_["hold_1_0005"];
+    const eG5NoLine = sb.diagDetailsMap_["hold_1_0006"];
+    const eStale = sb.diagDetailsMap_["hold_1_0007"];
+    const eMissing = sb.diagDetailsMap_["hold_1_0008"];
+
+    // 既有細項資訊維持不變
+    assert.ok(
+      eG1.html.includes("📌 成立原因：") &&
+        eG1.html.includes("📊 相對強弱 RS：") &&
+        eG1.html.includes("🎯 明日關鍵價") &&
+        eG1.html.includes("📉 下降趨勢線（參考）"),
+      "細項必須保留既有成立原因、相對強弱 RS、明日關鍵價與下降趨勢線標題"
+    );
+    // 卡片摘要存在（group 1 / 2）與不存在（group 3 / 4 / 5）
+    assert.ok(cG1.includes("參考｜↗ 突破下降線 第 2 天") && eG1.html.includes("↗ 突破下降線 第 2 天"), "Group 1 應顯示卡片標籤與對應細項摘要");
+    assert.ok(cG2.includes("參考｜↗ 突破短期線") && eG2.html.includes("↗ 突破短期線"), "Group 2 應顯示卡片標籤與對應細項摘要");
+    assert.ok(!cG3.includes("chip-trend-ref") && eG3.html.includes("主要線跌回線下 1.8%（明日 ≥ 92.50）"), "Group 3 卡片不顯示標籤，細項顯示 summarizeTrendRowForKeyPrices_ 摘要");
+    assert.ok(!cG4.includes("chip-trend-ref") && eG4.html.includes("主要線線下 6.4%（明日 ≥ 95.00）"), "Group 4 卡片不顯示標籤，細項顯示 summarizeTrendRowForKeyPrices_ 摘要");
+    assert.ok(!cG5Near.includes("chip-trend-ref") && eG5Near.html.includes("近 10 日創 60 日高或距高點 &lt; 5%，無明顯下降段"), "Group 5 near_high 細項顯示高點附近摘要");
+    assert.ok(!cG5NoLine.includes("chip-trend-ref") && eG5NoLine.html.includes("無可構成下降趨勢線的波段高點"), "Group 5 no_line 細項顯示無波段高點摘要");
+    assert.equal(eStale.hasTrend, false, "過期 > 4 天時 hasTrend 應為 false");
+    assert.ok(!eStale.html.includes("下降趨勢線") && eStale.trendHtml === "", "過期 > 4 天時不顯示趨勢線區塊");
+    assert.equal(eMissing.hasTrend, false, "缺趨勢資料時 hasTrend 應為 false");
+    assert.ok(!eMissing.html.includes("下降趨勢線") && eMissing.trendHtml === "", "缺趨勢資料時不顯示趨勢線區塊");
+
+    // 驗證 trendHtml 的唯一 slot、順序（slot -> 主要線 -> 短期線 -> 原附註）與無線原因
+    assert.equal((eG1.trendHtml.match(/id="td-trend-chart-slot"/g) || []).length, 1, "trendHtml 必須包含唯一一個 td-trend-chart-slot");
+    const idxSlot = eG1.trendHtml.indexOf('id="td-trend-chart-slot" data-code="0001" data-chart-ver="vG1"');
+    const idxMain = eG1.trendHtml.indexOf("<b>主要線</b>");
+    const idxShort = eG1.trendHtml.indexOf("<b>短期線</b>");
+    const idxFoot = eG1.trendHtml.indexOf("條件價格，不是預測；趨勢線只作參考，不影響分級");
+    assert.ok(idxSlot >= 0 && idxSlot < idxMain && idxMain < idxShort && idxShort < idxFoot, "trendHtml 順序必須為 slot -> 主要線 -> 短期線 -> 附註");
+    assert.ok(eG5Near.trendHtml.includes("近 10 日創 60 日高或距高點 &lt; 5%，無明顯下降段（高點附近）"), "near_high 的 trendHtml 應含高點附近無線原因");
+    assert.ok(eG5NoLine.trendHtml.includes("無可構成下降趨勢線的波段高點"), "no_line 的 trendHtml 應含無波段高點原因");
+
+    // 大盤標題包含名稱、代號與資料日，且使用 textContent；缺 code 或缺 chartVer 不發請求且文字可讀
+    sb.buildHoldingDiagHtml_(
+      Object.assign({}, baseDg, { code: "TSE000", name: "加權指數", scopeType: "大盤", trend: { state: "ok", group: 1, chartVer: "vTSE", main: makeLine("above"), short: null } }),
+      "market_TSE000",
+      { code: "TSE000", name: "加權指數", isIndex: true, data: { today: "2026/12/10" } }
+    );
+    pendingRequests.length = 0;
+    sb.showTrendDetail("market_TSE000");
+    assert.equal(getEl("td-title").textContent, "加權指數（TSE000・資料日 2026/12/10）", "大盤趨勢視窗標題應包含名稱、代號與資料日並設於 textContent");
+    assert.equal(pendingRequests.length, 1);
+
+    // 缺 code 或缺 chartVer 時不發請求且文字仍可讀
+    pendingRequests.length = 0;
+    sb.buildHoldingDiagHtml_(
+      Object.assign({}, baseDg, { code: "", name: "缺代號股", trend: { state: "ok", group: 1, chartVer: "vNoCode", main: makeLine("above"), short: null } }),
+      "hold_nocode",
+      { code: "", name: "缺代號股", data: { today: "2026/12/10" } }
+    );
+    sb.showTrendDetail("hold_nocode");
+    assert.equal(pendingRequests.length, 0, "缺 code 時不得發起圖請求");
+    assert.ok(getEl("td-body").innerHTML.includes("<b>主要線</b>"), "缺 code 時趨勢文字仍可閱讀");
+  }
+
+  // 2. 功能與兩層視窗 — 檢查 3：
+  // 找不到 key / 索引（含越界、負數、非整數、Object.prototype 屬性）、hasTrend 非 true 時正確退回細項；不可把別檔資料帶入
+  {
+    pendingRequests.length = 0;
+    getEl("diag-detail-box").style.display = "none";
+    getEl("trend-detail-box").style.display = "none";
+    getEl("dd-title").textContent = "SENTINEL_DD";
+    getEl("td-title").textContent = "SENTINEL_TD";
+
+    for (const invalidKey of ["non_existent_key", "toString", "constructor", "__proto__", -1, 999, 1.5, NaN, null, undefined]) {
+      sb.showTrendDetail(invalidKey);
+      assert.equal(getEl("trend-detail-box").style.display, "none", `無效 key (${String(invalidKey)}) 不得開啟 #trend-detail-box`);
+      assert.equal(getEl("diag-detail-box").style.display, "none", `無效 key (${String(invalidKey)}) 退回 showDiagDetail 後不得開啟 #diag-detail-box`);
+      assert.equal(getEl("dd-title").textContent, "SENTINEL_DD", `無效 key (${String(invalidKey)}) 不得覆寫既有細項標題`);
+      assert.equal(getEl("td-title").textContent, "SENTINEL_TD", `無效 key (${String(invalidKey)}) 不得覆寫既有趨勢標題`);
+    }
+    assert.equal(pendingRequests.length, 0, "無效 key / 索引不得發起任何請求");
+  }
+
+  // 3. 功能與兩層視窗 — 檢查 4, 5, 6：
+  // 完整 renderUI 下重繪、切換錢袋、合計同代號（錢袋1/錢袋2 各有 0001）、觀察股、大盤與關鍵價趨勢列（含展開『其他 N 檔』）；
+  // 以及大盤卡與兩層視窗（#diag-detail-box -> #trend-detail-box）的實際點擊與事件冒泡驗證
+  {
+    const makeFullData = (pocket, verSuffix) => ({
+      pocket,
+      today: "2026/12/10",
+      now: "2026-12-10T14:00:00+08:00",
+      isTradingHours: false,
+      marketClosedToday: true,
+      updateTime: "12/10 13:30:00",
+      quoteAsOf: "2026/12/10 13:30:00",
+      portfolio: { unrealizedPnl: "+10%", unrealizedRate: "+10%", realizedPnl: "0", totalCombinedPnl: "+10%", todayPnl: "0", todayRate: "+1%", totalCost: "—", totalValue: "—" },
+      market: {
+        twse: { price: "22,900.00", highLow: "+100.00", rate: "+0.44%", isUp: true, isDown: false, trend: [22800, 22900], refPrice: 22800 },
+        tpex: { price: "259.00", highLow: "+1.00", rate: "+0.39%", isUp: true, isDown: false, trend: [258, 259], refPrice: 258 },
+      },
+      stocks:
+        pocket === "combined"
+          ? [
+              { code: "0001", name: "合成甲", pocket: "1", pocketLabel: "錢袋1", shares: "1,000", sharesNum: 1000, avgPrice: "100", cost: "—", costNum: 50, price: "110", priceNum: 110, rateText: "+1%", isUp: true, pnlFormatted: "+10%", pnlRate: "+10%", pnlRateNum: 10, isProfit: true, todayPnlText: "+1%", todayPnlNum: 1, isTodayUp: true, weightNum: 50, weightText: "50%" },
+              { code: "0001", name: "合成甲", pocket: "2", pocketLabel: "錢袋2", shares: "2,000", sharesNum: 2000, avgPrice: "102", cost: "—", costNum: 50, price: "110", priceNum: 110, rateText: "+1%", isUp: true, pnlFormatted: "+8%", pnlRate: "+8%", pnlRateNum: 8, isProfit: true, todayPnlText: "+1%", todayPnlNum: 1, isTodayUp: true, weightNum: 50, weightText: "50%" },
+            ]
+          : [
+              { code: pocket === "1" ? "0001" : "0002", name: pocket === "1" ? "合成甲" : "合成乙", pocket, pocketLabel: "錢袋" + pocket, shares: "1,000", sharesNum: 1000, avgPrice: "100", cost: "—", costNum: 100, price: "110", priceNum: 110, rateText: "+1%", isUp: true, pnlFormatted: "+10%", pnlRate: "+10%", pnlRateNum: 10, isProfit: true, todayPnlText: "+1%", todayPnlNum: 1, isTodayUp: true, weightNum: 100, weightText: "100%" },
+            ],
+      watchlist: [
+        { code: "0003", name: "合成觀察丙", entryPrice: "95.00", addedDate: "2026/11/20", theme: "AI", reason: "測試", enabled: "Y" },
+        { code: "0004", name: "合成觀察丁_高點", entryPrice: "180.00", addedDate: "2026/11/25", theme: "AI", reason: "測試", enabled: "Y" },
+      ],
+      diagnosis: {
+        updatedAt: "2026/12/10 15:10:00",
+        dataDate: "2026/12/10",
+        lastRunOk: true,
+        holdings: {
+          "0001": { code: "0001", name: "合成甲", scopeType: "持股", date: "2026/12/10", updatedAt: "2026/12/10 15:10:00", close: 110, standStatus: "立1", breakStatus: "無", barSource: "旺得富日K", trend: { state: "ok", group: 1, chartVer: "v0001_" + verSuffix, main: makeLine("above"), short: null }, nextDay: { isConditional: true, nearestExit: { available: true, price: 102, text: "≤ 102" }, atrRange: { available: true, atr14: 3 } } },
+          "0002": { code: "0002", name: "合成乙", scopeType: "持股", date: "2026/12/10", updatedAt: "2026/12/10 15:10:00", close: 210, standStatus: "立2", breakStatus: "無", barSource: "旺得富日K", trend: { state: "ok", group: 2, chartVer: "v0002_" + verSuffix, main: makeLine("below"), short: makeLine("above") }, nextDay: { isConditional: true, nearestExit: { available: true, price: 198, text: "≤ 198" }, atrRange: { available: true, atr14: 5 } } },
+        },
+        watchlist: {
+          "0003": { code: "0003", name: "合成觀察丙", scopeType: "觀察", date: "2026/12/10", updatedAt: "2026/12/10 15:10:00", close: 98, standStatus: "立1", breakStatus: "無", barSource: "旺得富日K", trend: { state: "ok", group: 1, chartVer: "v0003_" + verSuffix, main: makeLine("above"), short: null }, nextDay: { isConditional: true, nearestEntry: { available: true, price: 100, text: "≥ 100" }, atrRange: { available: true, atr14: 2.5 } } },
+          "0004": { code: "0004", name: "合成觀察丁_高點", scopeType: "觀察", date: "2026/12/10", updatedAt: "2026/12/10 15:10:00", close: 185, standStatus: "立1", breakStatus: "無", barSource: "旺得富日K", trend: { state: "near_high", group: 5, chartVer: "v0004_" + verSuffix, main: null, short: null }, nextDay: { isConditional: true, nearestEntry: { available: true, price: 190, text: "≥ 190" }, atrRange: { available: true, atr14: 4 } } },
+        },
+        market: {
+          TSE000: { code: "TSE000", name: "加權指數", scopeType: "大盤", date: "2026/12/10", updatedAt: "2026/12/10 15:10:00", close: 22900, standStatus: "立2", breakStatus: "無", barSource: "旺得富日K", trend: { state: "ok", group: 1, chartVer: "vTSE_" + verSuffix, main: makeLine("above"), short: null }, nextDay: { isConditional: true, isIndex: true, nearestExit: { available: true, price: 22500, text: "≤ 22500" }, atrRange: { available: true, atr14: 250 } } },
+          OTC000: { code: "OTC000", name: "櫃買指數", scopeType: "大盤", date: "2026/12/10", updatedAt: "2026/12/10 15:10:00", close: 259, standStatus: "立1", breakStatus: "無", barSource: "旺得富日K", trend: { state: "ok", group: 2, chartVer: "vOTC_" + verSuffix, main: makeLine("below"), short: makeLine("above") }, nextDay: { isConditional: true, isIndex: true, nearestExit: { available: true, price: 255, text: "≤ 255" }, atrRange: { available: true, atr14: 3 } } },
+        },
+      },
+    });
+
+    // 3a: 合計模式（先測預設 mixed 合併同代號，再測 groupMode="pocket" 分開顯示錢袋1與錢袋2的同代號 0001）
+    const dataCombined = makeFullData("combined", "R1");
+    sb.currentData = dataCombined;
+    sb.groupMode = "mixed";
+    sb.renderUI(dataCombined);
+    const mixedChipMatches = [...getEl("stock-list").innerHTML.matchAll(/class="chip chip-trend-ref"\s+onclick="showTrendDetail\((\d+)\)"/g)];
+    assert.equal(mixedChipMatches.length, 1, "合計 mixed 模式下同代號合併為 1 張卡");
+    sb.showTrendDetail(Number(mixedChipMatches[0][1]));
+    assert.ok(getEl("td-title").textContent.includes("合成甲（0001）"), `合計 mixed 模式應顯示合成甲（0001）：${getEl("td-title").textContent}`);
+
+    sb.groupMode = "pocket";
+    sb.renderUI(dataCombined);
+    const stockListHtml = getEl("stock-list").innerHTML;
+    const chipMatches = [...stockListHtml.matchAll(/class="chip chip-trend-ref"\s+onclick="showTrendDetail\((\d+)\)"/g)];
+    const detailMatches = [...stockListHtml.matchAll(/class="diag-detail-btn"\s+data-diag-key="([^"]+)"\s+onclick="showDiagDetail\((\d+)\)"/g)];
+    assert.equal(chipMatches.length, 2, "合計 pocket 模式下錢袋1與錢袋2的同代號 0001 都應有各自的 chip-trend-ref 按鈕");
+    assert.equal(detailMatches.length, 2);
+    assert.equal(chipMatches[0][1], detailMatches[0][2], "第一張卡的趨勢 chip 索引必須等於該卡的細項按鈕索引");
+    assert.equal(chipMatches[1][1], detailMatches[1][2], "第二張卡的趨勢 chip 索引必須等於該卡的細項按鈕索引");
+    assert.notEqual(chipMatches[0][1], chipMatches[1][1], "同代號不同錢袋的兩張卡索引必須不同");
+
+    assert.equal(sb.diagDetailsList_[Number(chipMatches[0][1])].key, "hold_1_0001", "第一張卡 chip 索引應對應 hold_1_0001");
+    assert.equal(sb.diagDetailsList_[Number(chipMatches[1][1])].key, "hold_2_0001", "第二張卡 chip 索引應對應 hold_2_0001");
+    sb.showTrendDetail(Number(chipMatches[0][1]));
+    assert.ok(getEl("td-title").textContent.includes("合成甲（0001）"), `點第一張卡 chip 應開啟 0001：${getEl("td-title").textContent}`);
+    sb.showTrendDetail(Number(chipMatches[1][1]));
+    assert.ok(getEl("td-title").textContent.includes("錢袋2"), `點第二張卡 chip 應開啟錢袋2：${getEl("td-title").textContent}`);
+
+    // 觀察清單卡片 chip 驗證
+    const watchListHtml = getEl("watch-list").innerHTML;
+    const watchChipMatch = watchListHtml.match(/class="chip chip-trend-ref"\s+onclick="showTrendDetail\((\d+)\)"/);
+    const watchDetailMatch = watchListHtml.match(/data-diag-key="watch_0003"\s+onclick="showDiagDetail\((\d+)\)"/);
+    assert.ok(watchChipMatch && watchDetailMatch && watchChipMatch[1] === watchDetailMatch[1], "觀察股 0003 的 chip 索引必須與該卡細項索引一致");
+    sb.showTrendDetail(Number(watchChipMatch[1]));
+    assert.ok(getEl("td-title").textContent.includes("合成觀察丙（0003）"), "點觀察股 chip 應開啟觀察股 0003 趨勢視窗");
+
+    // 切換到錢袋 2 重繪後，索引 0 應對應 0002（不殘留舊錢袋索引）
+    const dataP2 = makeFullData("2", "R2");
+    sb.currentData = dataP2;
+    sb.renderUI(dataP2);
+    const p2ChipMatch = getEl("stock-list").innerHTML.match(/class="chip chip-trend-ref"\s+onclick="showTrendDetail\((\d+)\)"/);
+    assert.ok(p2ChipMatch);
+    sb.showTrendDetail(Number(p2ChipMatch[1]));
+    assert.ok(getEl("td-title").textContent.includes("合成乙（0002）"), "切換錢袋重繪後點 chip 應開啟 0002 而非舊錢袋資料");
+
+    // 3b: 大盤卡實際點擊與冒泡模擬（點 .m-diag-trend 只開趨勢視窗不觸發外層 showDiagDetail；點卡片其他處開細項）
+    const mbHtml = getEl("market-banner").innerHTML;
+    const tseCardOpenMatch = mbHtml.match(/<div\s+class="market-card clickable"[^>]*onclick="([^"]+)"/);
+    const tseTrendBtnMatch = mbHtml.match(/<button\s+type="button"\s+class="m-diag-tag m-diag-trend"\s+onclick="([^"]+)"/);
+    assert.ok(tseCardOpenMatch && tseTrendBtnMatch, "大盤卡與內層趨勢按鈕都應存在");
+
+    const mktCardNode = { name: "market-card", onclickCode: decodeHtmlAttr(tseCardOpenMatch[1]), parentNode: null };
+    const mktInfoNode = { name: "market-info", onclickCode: "", parentNode: mktCardNode };
+    const mktDiagNode = { name: "market-diag", onclickCode: "", parentNode: mktInfoNode };
+    const mktTrendBtnNode = { name: "m-diag-trend", onclickCode: decodeHtmlAttr(tseTrendBtnNodeOnclick(tseTrendBtnMatch[1])), parentNode: mktDiagNode };
+    function tseTrendBtnNodeOnclick(raw) {
+      return raw;
+    }
+
+    // 點擊大盤趨勢按鈕 -> stopPropagation 阻止冒泡到 market-card
+    getEl("diag-detail-box").style.display = "none";
+    getEl("trend-detail-box").style.display = "none";
+    const evTrendBtn = dispatchBubblingClick(sb, mktTrendBtnNode);
+    assert.equal(evTrendBtn.propagationStopped, true, "點大盤趨勢按鈕必須觸發 event.stopPropagation()");
+    assert.equal(getEl("trend-detail-box").style.display, "block", "點大盤趨勢按鈕應開啟 #trend-detail-box");
+    assert.equal(getEl("diag-detail-box").style.display, "none", "點大盤趨勢按鈕不得觸發外層開啟 #diag-detail-box");
+    assert.ok(getEl("td-title").textContent.includes("加權指數（TSE000"), "大盤趨勢視窗標題應為加權指數");
+
+    // 點擊大盤卡其他區域（mktInfoNode） -> 冒泡到 market-card 開啟 #diag-detail-box
+    sb.closeTrendDetail();
+    const evCardArea = dispatchBubblingClick(sb, mktInfoNode);
+    assert.equal(evCardArea.propagationStopped, false);
+    assert.equal(getEl("diag-detail-box").style.display, "block", "點大盤卡其他處應冒泡開啟 #diag-detail-box");
+    assert.equal(getEl("trend-detail-box").style.display, "none", "點大盤卡其他處不應開啟 #trend-detail-box");
+    sb.closeDiagDetail();
+
+    // 3c: 關鍵價頁趨勢列、展開「其他 N 檔」列、以及一般關鍵價列的點擊驗證
+    const keyListBeforeExpand = getEl("key-list").innerHTML;
+    assert.ok(!keyListBeforeExpand.includes('class="key-row key-trend-row" data-code="0004"'), "展開『其他 N 檔』前不應渲染 group 5 的 0004 趨勢列");
+    sb.toggleKeyTrendOther(); // 展開「其他 1 檔（高點附近／無下降線）」
+    const keyListAfterExpand = getEl("key-list").innerHTML;
+    assert.ok(keyListAfterExpand.includes('class="key-row key-trend-row" data-code="0004"'), "展開『其他 N 檔』後應顯示 group 5 的 0004 趨勢列");
+
+    const trendRowMatches = [...keyListAfterExpand.matchAll(/<div\s+class="key-row key-trend-row"\s+data-code="([^"]+)"[^>]*onclick="([^"]+)"/g)];
+    assert.ok(trendRowMatches.length >= 3, "關鍵價趨勢區塊應包含 active 列與展開後的 other 列");
+    for (const mRow of trendRowMatches) {
+      const rowCode = mRow[1];
+      const onclickDecoded = decodeHtmlAttr(mRow[2]);
+      assert.ok(onclickDecoded.startsWith("showTrendDetail("), `關鍵價趨勢列 (${rowCode}) 應呼叫 showTrendDetail：${onclickDecoded}`);
+      getEl("trend-detail-box").style.display = "none";
+      dispatchBubblingClick(sb, { onclickCode: onclickDecoded, parentNode: null });
+      assert.equal(getEl("trend-detail-box").style.display, "block", `點關鍵價趨勢列 (${rowCode}) 應開啟 #trend-detail-box`);
+      assert.ok(getEl("td-title").textContent.includes(rowCode), `關鍵價趨勢列開啟標題應包含 ${rowCode}`);
+    }
+
+    const normalKeyRowMatches = [...keyListAfterExpand.matchAll(/<div\s+class="key-row"\s+data-code="([^"]+)"[^>]*onclick="([^"]+)"/g)];
+    assert.ok(normalKeyRowMatches.length >= 2, "關鍵價頁其他列（大盤/出場/入場）應存在");
+    for (const nRow of normalKeyRowMatches) {
+      const onclickDecoded = decodeHtmlAttr(nRow[2]);
+      assert.ok(onclickDecoded.startsWith("showDiagDetail("), `關鍵價一般列應仍呼叫 showDiagDetail：${onclickDecoded}`);
+    }
+
+    // 3d: 兩層視窗（從 #diag-detail-box 點「查看趨勢線圖 ›」疊開 #trend-detail-box）實際點擊與事件冒泡驗證
+    // 直接解析 realstock.html 中 #trend-detail-box 的外層遮罩、內層 .modal-box 與右上角 ✕ 的 onclick 屬性
+    const trendBoxHtmlMatch = fullHtml.match(/<div\s+id="trend-detail-box"[^>]*onclick="([^"]+)"[^>]*>([\s\S]*?)<div\s+id="td-body"/);
+    assert.ok(trendBoxHtmlMatch, "realstock.html 應有 #trend-detail-box 結構");
+    const backdropOnclick = decodeHtmlAttr(trendBoxHtmlMatch[1]);
+    const innerModalMatch = trendBoxHtmlMatch[2].match(/<div\s+class="modal-box[^"]*"[^>]*onclick="([^"]+)"/);
+    const closeSpanMatch = trendBoxHtmlMatch[2].match(/<span\s+class="modal-close"[^>]*onclick="([^"]+)"/);
+    assert.ok(innerModalMatch && closeSpanMatch, "#trend-detail-box 內部應有 .modal-box 與 .modal-close");
+
+    const trendBackdropNode = { name: "trend-detail-box", onclickCode: backdropOnclick, parentNode: null };
+    const trendModalBoxNode = { name: "trend-modal-box", onclickCode: decodeHtmlAttr(innerModalMatch[1]), parentNode: trendBackdropNode };
+    const trendCloseBtnNode = { name: "trend-modal-close", onclickCode: decodeHtmlAttr(closeSpanMatch[1]), parentNode: trendModalBoxNode };
+    const trendBodyInnerNode = { name: "td-body-content", onclickCode: "", parentNode: trendModalBoxNode };
+
+    // 先開底層細項視窗並捲動到 156px
+    sb.showDiagDetail("hold_2_0002");
+    getEl("diag-detail-box").scrollTop = 156;
+    const ddBodyOpenBtnMatch = getEl("dd-body").innerHTML.match(/class="diag-detail-btn dd-trend-open-btn"\s+onclick="([^"]+)"/);
+    assert.ok(ddBodyOpenBtnMatch, "底層細項視窗內應有『查看趨勢線圖 ›』按鈕");
+
+    // 點擊細項內的「查看趨勢線圖 ›」按鈕
+    getEl("trend-detail-box").scrollTop = 99;
+    dispatchBubblingClick(sb, { onclickCode: decodeHtmlAttr(ddBodyOpenBtnMatch[1]), parentNode: null });
+    assert.equal(getEl("trend-detail-box").style.display, "block", "點『查看趨勢線圖 ›』應開啟上層 #trend-detail-box");
+    assert.equal(getEl("trend-detail-box").scrollTop, 0, "開啟 #trend-detail-box 時應重設 scrollTop 為 0");
+    assert.equal(getEl("diag-detail-box").style.display, "block", "底層 #diag-detail-box 應保持開啟");
+    assert.equal(getEl("diag-detail-box").scrollTop, 156, "底層 #diag-detail-box 捲動位置應保持 156");
+
+    // 點擊上層 #trend-detail-box 的內部區域 -> 被 .modal-box 的 event.stopPropagation() 攔截，不關閉任何視窗
+    const evInner = dispatchBubblingClick(sb, trendBodyInnerNode);
+    assert.equal(evInner.propagationStopped, true, "點趨勢視窗內部應在 .modal-box 停止冒泡");
+    assert.equal(getEl("trend-detail-box").style.display, "block", "點趨勢視窗內部不得關閉上層視窗");
+    assert.equal(getEl("diag-detail-box").style.display, "block", "點趨勢視窗內部不得影響底層細項視窗");
+
+    // 點擊上層右上角 ✕ -> 只關閉上層 #trend-detail-box，底層細項保持開啟與原捲動位置
+    dispatchBubblingClick(sb, trendCloseBtnNode);
+    assert.equal(getEl("trend-detail-box").style.display, "none", "點 ✕ 應關閉上層 #trend-detail-box");
+    assert.equal(getEl("diag-detail-box").style.display, "block", "點 ✕ 後底層 #diag-detail-box 必須保持開啟");
+    assert.equal(getEl("diag-detail-box").scrollTop, 156, "點 ✕ 後底層 #diag-detail-box 捲動位置必須保持 156");
+
+    // 再次從細項開啟趨勢視窗，這次點擊外層灰底遮罩 -> 只關閉上層，底層細項仍保持開啟與原捲動位置
+    dispatchBubblingClick(sb, { onclickCode: decodeHtmlAttr(ddBodyOpenBtnMatch[1]), parentNode: null });
+    assert.equal(getEl("trend-detail-box").style.display, "block");
+    dispatchBubblingClick(sb, trendBackdropNode);
+    assert.equal(getEl("trend-detail-box").style.display, "none", "點遮罩應關閉上層 #trend-detail-box");
+    assert.equal(getEl("diag-detail-box").style.display, "block", "點遮罩後底層 #diag-detail-box 必須保持開啟");
+    assert.equal(getEl("diag-detail-box").scrollTop, 156, "點遮罩後底層 #diag-detail-box 捲動位置必須保持 156");
+  }
+
+  // 4. 非同步競態與快取 — 檢查 1, 2, 3, 4：
+  // - 細項 -> 趨勢 -> 關閉後成功 / 失敗 / 逾時晚到均不得改畫面
+  // - A 開啟 -> 關閉 -> B 開啟時 A 晚到不覆寫 B，也不污染 B 的重試目標
+  // - 趨勢仍開啟時重開同檔不同版本、切換不同檔、資料刷新並重繪，被替換節點 (oldSlot !== curSlot) 不能把舊圖配新文字
+  // - A 在途 -> B 命中記憶體快取 -> A 晚到不覆寫；關閉重開後快取鍵仍按 code+版本隔離
+  // - 成功/失敗結算後計時器已清除，晚到逾時不改變已渲染畫面
+  {
+    pendingRequests.length = 0;
+    sb.REQUEST_TIMEOUT_NORMAL_MS = 40;
+    sb.buildHoldingDiagHtml_(
+      { code: "0001", name: "競態甲", date: "2026/12/10", updatedAt: "2026/12/10 15:10:00", barSource: "旺得富日K", standStatus: "立1", breakStatus: "無", trend: { state: "ok", group: 1, chartVer: "vRaceA1", main: makeLine("above"), short: null } },
+      "race_A",
+      { code: "0001", name: "競態甲", data: { today: "2026/12/10" } }
+    );
+    sb.buildHoldingDiagHtml_(
+      { code: "0002", name: "競態乙", date: "2026/12/10", updatedAt: "2026/12/10 15:10:00", barSource: "旺得富日K", standStatus: "立1", breakStatus: "無", trend: { state: "ok", group: 1, chartVer: "vRaceB1", main: makeLine("above"), short: null } },
+      "race_B",
+      { code: "0002", name: "競態乙", data: { today: "2026/12/10" } }
+    );
+
+    // 4a: 細項 -> 趨勢 -> 關閉後，逾時與晚到回應均不得修改隱藏中的 slot
+    sb.showDiagDetail("race_A");
+    sb.showTrendDetail("race_A");
+    const slotBeforeClose = getEl("td-trend-chart-slot");
+    assert.equal(pendingRequests.length, 1);
+    const reqClosedTimeout = pendingRequests[0];
+    sb.closeTrendDetail();
+    slotBeforeClose.innerHTML = "CLOSED_SENTINEL";
+    await new Promise((r) => setTimeout(r, 60)); // 讓 40ms 計時器在關閉後觸發
+    reqClosedTimeout.resolve({
+      ok: true,
+      json: () => Promise.resolve({ ok: true, code: "0001", name: "競態甲", versionTag: "vRaceA1", bars: mockBarsA, trend: {} }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(slotBeforeClose.innerHTML, "CLOSED_SENTINEL", "關閉視窗後逾時或晚到回應皆不得修改 slot");
+
+    // 4b: A 開啟 -> 關閉 -> B 開啟：A 晚到失敗不覆寫 B，且 B 失敗後按重試必定重試 B (0002) 而非 A (0001)
+    sb.REQUEST_TIMEOUT_NORMAL_MS = 25000;
+    pendingRequests.length = 0;
+    sb.showTrendDetail("race_A");
+    const reqA = pendingRequests[0];
+    sb.closeTrendDetail();
+    sb.showTrendDetail("race_B");
+    const reqB = pendingRequests[1];
+    // A 晚到回傳失敗
+    reqA.resolve({ ok: true, json: () => Promise.resolve({ ok: false, error: "read_error" }) });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(getEl("td-trend-chart-slot").innerHTML.includes("趨勢圖載入中"), "A 晚到失敗不得影響在途的 B");
+    // B 回傳失敗，點重試應請求 B (0002)
+    reqB.resolve({ ok: true, json: () => Promise.resolve({ ok: false, error: "read_error" }) });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(getEl("td-trend-chart-slot").innerHTML.includes("retryDiagChart()"));
+    sb.retryDiagChart();
+    assert.equal(pendingRequests.length, 3);
+    assert.equal(pendingRequests[2].code, "0002", "重試目標必須是當前的 B (0002)，不受 A 污染");
+    pendingRequests[2].resolve({
+      ok: true,
+      json: () => Promise.resolve({ ok: true, code: "0002", name: "競態乙", versionTag: "vRaceB1", bars: mockBarsB, trend: { state: "ok", group: 1, chartVer: "vRaceB1", main: makeLine("above"), short: null } }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(getEl("td-trend-chart-slot").innerHTML.includes("競態乙 0002"), "B 重試成功後應渲染 B 的圖並寫入快取 0002|vRaceB1");
+
+    // 4c: A 在途 -> 切換到 B（命中記憶體快取 0002|vRaceB1） -> A 晚到不得覆寫 B
+    pendingRequests.length = 0;
+    sb.showTrendDetail("race_A"); // 發起 A 在途請求
+    assert.equal(pendingRequests.length, 1);
+    const reqAInFlight = pendingRequests[0];
+    sb.showTrendDetail("race_B"); // 命中快取 0002|vRaceB1，不發新請求但遞增序號並替換 slot 節點
+    assert.equal(pendingRequests.length, 1, "B 命中記憶體快取不應發起新請求");
+    assert.ok(getEl("td-trend-chart-slot").innerHTML.includes("競態乙 0002"));
+    reqAInFlight.resolve({
+      ok: true,
+      json: () => Promise.resolve({ ok: true, code: "0001", name: "競態甲", versionTag: "vRaceA1", bars: mockBarsA, trend: { state: "ok", group: 1, chartVer: "vRaceA1", main: makeLine("above"), short: null } }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(getEl("td-trend-chart-slot").innerHTML.includes("競態乙 0002"), "A 在途晚到不得覆寫已命中快取的 B");
+
+    // 4d: 趨勢視窗仍開啟時，資料刷新重繪同檔新版本（0001 vRaceA1 -> vRaceA2）並重開，驗證節點替換與舊請求隔離
+    pendingRequests.length = 0;
+    sb.showTrendDetail("race_A"); // 開啟 vRaceA1
+    const oldSlotNode = getEl("td-trend-chart-slot");
+    const reqOldVer = pendingRequests[0];
+    // 不關閉視窗，直接重繪更新 race_A 為 vRaceA2 並再次呼叫 showTrendDetail("race_A")
+    sb.buildHoldingDiagHtml_(
+      { code: "0001", name: "競態甲", date: "2026/12/10", updatedAt: "2026/12/10 15:40:00", barSource: "旺得富日K", standStatus: "立1", breakStatus: "無", trend: { state: "ok", group: 1, chartVer: "vRaceA2", main: makeLine("above"), short: null } },
+      "race_A",
+      { code: "0001", name: "競態甲", data: { today: "2026/12/10" } }
+    );
+    sb.showTrendDetail("race_A"); // 替換 #td-body.innerHTML，產生新 slot 節點
+    const newSlotNode = getEl("td-trend-chart-slot");
+    assert.notEqual(newSlotNode, oldSlotNode, "重開趨勢視窗時 #td-trend-chart-slot 應為新建節點實例");
+    assert.equal(pendingRequests.length, 2);
+    const reqNewVer = pendingRequests[1];
+    // 舊請求先回來 -> 不得寫入新節點，也不得修改被替換的舊節點
+    reqOldVer.resolve({
+      ok: true,
+      json: () => Promise.resolve({ ok: true, code: "0001", name: "競態甲_舊圖", versionTag: "vRaceA1", bars: mockBarsA, trend: { state: "ok", group: 1, chartVer: "vRaceA1", main: makeLine("above"), short: null } }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(newSlotNode.innerHTML.includes("趨勢圖載入中"), "同檔舊版在途請求不得把舊圖配進新版文字 slot");
+    // 新請求回來 -> 正常渲染新版圖
+    reqNewVer.resolve({
+      ok: true,
+      json: () => Promise.resolve({ ok: true, code: "0001", name: "競態甲_新圖", versionTag: "vRaceA2", bars: mockBarsA, trend: { state: "ok", group: 1, chartVer: "vRaceA2", main: makeLine("above"), short: null } }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(newSlotNode.innerHTML.includes("競態甲 0001"), "新版請求應成功渲染");
+
+    // 關閉並重開同代號第三版 vRaceA3：快取鍵按 code|chartVer 隔離，絕不把已快取的 vRaceA2 當成 vRaceA3
+    sb.closeTrendDetail();
+    pendingRequests.length = 0;
+    sb.buildHoldingDiagHtml_(
+      { code: "0001", name: "競態甲", date: "2026/12/10", updatedAt: "2026/12/10 15:50:00", barSource: "旺得富日K", standStatus: "立1", breakStatus: "無", trend: { state: "ok", group: 1, chartVer: "vRaceA3", main: makeLine("above"), short: null } },
+      "race_A",
+      { code: "0001", name: "競態甲", data: { today: "2026/12/10" } }
+    );
+    sb.showTrendDetail("race_A");
+    assert.equal(pendingRequests.length, 1, "新版本 vRaceA3 不得誤用 vRaceA2 快取，必須發起新請求");
+  }
+
+  // 5. 注入與邊界 — 檢查 1 & 2：
+  // 對名稱、代號、key、chartVer、趨勢原因與圖表文字注入引號、<>&、換行及事件處理器內容；
+  // 驗證 DOM 屬性與 onclick JSON.stringify + esc 完整還原，以及舊快取/缺 diagnosis/缺 market 不拋錯
+  {
+    const evilName = `惡意"名稱'<script>alert(1)</script>&\n<img src=x onerror=alert(2)>`;
+    const evilKey = `hold_1_"evil'key<>&\n`;
+    const evilVer = `20261210" onmouseover="alert(3)'<>&`;
+    const evilReason = `立線" onclick="alert(4)'<script>`;
+
+    const injCardHtml = sb.buildHoldingDiagHtml_(
+      {
+        code: "0009",
+        name: evilName,
+        date: "2026/12/10",
+        updatedAt: "2026/12/10 15:10:00",
+        barSource: `旺得富"<script>`,
+        standStatus: "立1",
+        breakStatus: "無",
+        signalReasons: evilReason,
+        trend: { state: "ok", group: 1, chartVer: evilVer, main: makeLine("above"), short: null },
+      },
+      evilKey,
+      { code: "0009", name: evilName, data: { today: "2026/12/10" } }
+    );
+
+    const injEntry = sb.diagDetailsMap_[evilKey];
+    assert.ok(injEntry, "含特殊字元的動態 key 應正確存入 diagDetailsMap_");
+    assert.ok(
+      !injCardHtml.includes("<script>") &&
+        !injCardHtml.includes("<img") &&
+        !injEntry.html.includes("<script>") &&
+        !injEntry.html.includes("<img") &&
+        !injEntry.trendHtml.includes("<script>") &&
+        !injEntry.trendHtml.includes('onmouseover="alert'),
+      "注入字串在 cardHtml、html、trendHtml 中均不得產生未跳脫標籤或事件屬性"
+    );
+
+    // 觸發 showTrendDetail(evilKey)，確認 #td-title 使用 textContent 原文呈現且 slot 的 data-chart-ver 正確還原
+    sb.showTrendDetail(evilKey);
+    assert.equal(getEl("td-title").textContent, `${evilName}（0009）`, "#td-title 必須以 textContent 安全呈現含特殊字元的名稱");
+    assert.equal(getEl("td-trend-chart-slot").getAttribute("data-code"), "0009");
+    assert.equal(getEl("td-trend-chart-slot").getAttribute("data-chart-ver"), evilVer, "data-chart-ver 屬性跳脫後解析應完整還原原始字串");
+
+    // 驗證關鍵價趨勢列動態 diagKey 的 JSON.stringify + esc 能安全還原並開啟對應項目
+    const injKeyRowHtml = sb.renderKeyTrendRowHtml_({
+      code: "0009",
+      name: evilName,
+      role: "HOLD",
+      roleLabel: "持股",
+      group: 1,
+      groupBadge: "↗ 已突破",
+      chipClass: "pl-entry-reached",
+      summaryText: `摘要"<script>`,
+      rightText: `突破"<img`,
+      diagKey: evilKey,
+    });
+    assert.ok(!injKeyRowHtml.includes("<script>") && !injKeyRowHtml.includes("<img"), "關鍵價趨勢列不得產生未跳脫標籤");
+    const mOnclick = injKeyRowHtml.match(/onclick="([^"]+)"/);
+    assert.ok(mOnclick);
+    getEl("trend-detail-box").style.display = "none";
+    dispatchBubblingClick(sb, { onclickCode: decodeHtmlAttr(mOnclick[1]), parentNode: null });
+    assert.equal(getEl("trend-detail-box").style.display, "block", "動態 key 經 JSON.stringify + esc 後點擊應正確還原並開啟 #trend-detail-box");
+
+    // 舊快取無 trend、缺 diagnosis、缺 market、缺資料或過期皆不拋錯
+    assert.doesNotThrow(() => {
+      sb.renderUI({ pocket: "1", today: "2026/12/10", portfolio: {}, market: null, stocks: [{ code: "0001", name: "無診斷股" }], watchlist: [], diagnosis: null });
+      sb.buildHoldingDiagHtml_(null, "null_dg", {});
+      sb.buildMarketCardDiagBadgeHtml_(null, {});
+      sb.renderKeyPrices({ pocket: "1", today: "2026/12/10", stocks: [], watchlist: [], diagnosis: null });
+    }, "缺 diagnosis / market / trend 或空資料時皆不得拋錯");
   }
 });

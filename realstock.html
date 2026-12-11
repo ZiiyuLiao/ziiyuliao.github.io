@@ -837,9 +837,31 @@
     body.theme-paper .version-update-banner {
       background: rgba(47, 93, 138, 0.12); border-color: rgba(47, 93, 138, 0.4); color: #2f5d8a;
     }
-    /* ★ s36：下降趨勢線（參考）樣式 ★ */
-    .m-diag-trend { color: #94a3b8; font-weight: 700; white-space: normal; line-height: 1.2; max-width: 100%; }
-    .chip-trend-ref { color: #94a3b8; border-color: rgba(148, 163, 184, 0.35); }
+    /* ★ s36 & s37：下降趨勢線（參考）與獨立彈窗樣式 ★ */
+    .m-diag-trend {
+      background: transparent; border: none; padding: 0; margin: 0;
+      font-family: inherit; font-size: 12px; color: #94a3b8; font-weight: 700;
+      white-space: normal; line-height: 1.2; max-width: 100%; text-align: left;
+      min-height: 36px; display: inline-flex; align-items: center;
+      cursor: pointer; appearance: none; -webkit-appearance: none;
+    }
+    .m-diag-trend:active { opacity: 0.75; }
+    .chip-trend-ref {
+      background: transparent; color: #94a3b8; border: 1px solid rgba(148, 163, 184, 0.35);
+      font-family: inherit; font-size: 12px; font-weight: 600; line-height: 1.35;
+      padding: 4px 8px; min-height: 36px; border-radius: 8px; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center;
+      appearance: none; -webkit-appearance: none; outline: none;
+    }
+    .chip-trend-ref:active { background: rgba(148, 163, 184, 0.14); }
+    .td-sub { font-size: 12px; font-weight: 700; color: #94a3b8; margin-top: 2px; }
+    .dd-trend-summary-row {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 8px; flex-wrap: wrap; padding: 4px 0;
+    }
+    .dd-trend-summary-txt {
+      font-size: 12px; color: #cbd5e1; line-height: 1.45; flex: 1 1 160px; min-width: 0;
+    }
     .tl-key { display: inline-block; width: 14px; height: 2.5px; vertical-align: middle; margin-right: 4px; border-radius: 1px; }
     .tl-key.main { background: #f59e0b; }
     .tl-key.short { background: repeating-linear-gradient(90deg, #38bdf8 0 4px, transparent 4px 7px); }
@@ -859,14 +881,18 @@
       display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px;
     }
     .tl-retry-btn {
-      padding: 4px 10px; font-size: 12px; font-weight: 700; min-height: 28px;
+      padding: 4px 10px; font-size: 12px; font-weight: 700; min-height: 36px;
+      display: inline-flex; align-items: center; justify-content: center;
       border-radius: 6px; border: 1px solid #3b82f6; background: rgba(37, 99, 235, 0.18);
       color: #93c5fd; cursor: pointer;
     }
     .tl-retry-btn:active { background: rgba(37, 99, 235, 0.32); }
     .tl-foot-note { font-size: 12px; color: #64748b; margin-top: 4px; }
-    body.theme-paper .m-diag-trend { color: #75684a; }
-    body.theme-paper .chip-trend-ref { color: #75684a; border-color: #d9cdb0; }
+    body.theme-paper .m-diag-trend { background: transparent; color: #75684a; }
+    body.theme-paper .chip-trend-ref { background: transparent; color: #75684a; border-color: #d9cdb0; }
+    body.theme-paper .chip-trend-ref:active { background: rgba(117, 104, 74, 0.12); }
+    body.theme-paper .td-sub { color: #75684a; }
+    body.theme-paper .dd-trend-summary-txt { color: #2b2418; }
     body.theme-paper .tl-line, body.theme-paper .tl-detail { color: #2b2418; }
     body.theme-paper .tl-from, body.theme-paper .tl-note, body.theme-paper .tl-foot-note { color: #75684a; }
     body.theme-paper .tl-chart-wrap { background: #141824; border-color: #d9cdb0; }
@@ -894,7 +920,7 @@
         <button id="btn-settings" class="more-menu-item" type="button" role="menuitem" style="display:none" onclick="onMoreOpenSettings()">⚙️ 連線設定</button>
         <div class="more-menu-ver" role="presentation">
           <span>版本</span>
-          <span id="app-version-label" class="app-version">v2026.12.10-6</span>
+          <span id="app-version-label" class="app-version">v2026.12.11-2</span>
         </div>
       </div>
     </div>
@@ -935,10 +961,10 @@
     <div id="treemap-detail-box" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:50;" onclick="closeTreemapDetail()">
       <div class="modal-box" style="max-width:340px;margin:70px auto;padding:14px;" onclick="event.stopPropagation()">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-          <b id="td-title" style="font-size:14px"></b>
+          <b id="tm-title" style="font-size:14px"></b>
           <span class="modal-close" style="cursor:pointer" onclick="closeTreemapDetail()">✕</span>
         </div>
-        <div id="td-body"></div>
+        <div id="tm-body"></div>
       </div>
     </div>
     <div id="port-summary" class="port-card"></div>
@@ -1061,9 +1087,23 @@
     </div>
   </div>
 
+  <!-- 下降趨勢線獨立彈出視窗 (s37 §1) -->
+  <div id="trend-detail-box" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:55;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;" onclick="closeTrendDetail()">
+    <div class="modal-box trend-modal-box" style="max-width:520px;width:calc(100% - 32px);margin:56px auto 24px;padding:14px;" onclick="event.stopPropagation()">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:8px;">
+        <div style="min-width:0;">
+          <b id="td-title" style="font-size:14px;display:block;line-height:1.35;"></b>
+          <div class="td-sub">📉 下降趨勢線（參考）</div>
+        </div>
+        <span class="modal-close" style="cursor:pointer;flex-shrink:0;" onclick="closeTrendDetail()">✕</span>
+      </div>
+      <div id="td-body" class="dd-body"></div>
+    </div>
+  </div>
+
   <script>
     var currentData = null;
-    var PAGE_APP_VERSION = "2026.12.10-6";
+    var PAGE_APP_VERSION = "2026.12.11-2";
     var FIXED_API_URL = "https://script.google.com/macros/s/AKfycbxurgUKVPtpP68JlUnuDN_fmCbm86KE16bj8wiP4_eO3_7dCArHFMhWesf96AbBO_HF/exec"; /* 獨立網頁版固定連線網址 */
     function parseAppVersion_(verStr) {
   if (typeof verStr !== "string") return null;
@@ -3991,7 +4031,7 @@
       var mySeq = ++diagChartReqSeq_;
       var c = String(code || "");
       if (!(c === "TSE000" || c === "OTC000" || /^[0-9]{4,6}[A-Z]?$/.test(c))) return;
-      var slotEl = document.getElementById("dd-trend-chart-slot");
+      var slotEl = document.getElementById("td-trend-chart-slot");
       if (!slotEl) return;
       var ver = String(chartVer || "").trim();
       if (!ver) {
@@ -4030,12 +4070,14 @@
 
       var getActiveMatchedSlot = function() {
         if (mySeq !== diagChartReqSeq_) return null;
-        var curSlot = document.getElementById("dd-trend-chart-slot");
-        if (!curSlot) return null;
+        var boxEl = document.getElementById("trend-detail-box");
+        if (!boxEl || boxEl.style.display === "none") return null;
+        var curSlot = document.getElementById("td-trend-chart-slot");
+        if (!curSlot || curSlot !== slotEl) return null;
         var slotCode = (curSlot.getAttribute ? curSlot.getAttribute("data-code") : (curSlot.dataset && curSlot.dataset.code)) || "";
-        if (slotCode && String(slotCode) !== c) return null;
+        if (String(slotCode) !== c) return null;
         var slotVer = (curSlot.getAttribute ? curSlot.getAttribute("data-chart-ver") : (curSlot.dataset && curSlot.dataset.chartVer)) || "";
-        if (slotVer && String(slotVer) !== ver) return null;
+        if (String(slotVer) !== ver) return null;
         return curSlot;
       };
 
@@ -4136,11 +4178,20 @@
       }
     }
 
+    function resolveDiagDetailItem_(keyOrIdx) {
+      if (typeof keyOrIdx === "number") {
+        return (isFinite(keyOrIdx) && Math.floor(keyOrIdx) === keyOrIdx && keyOrIdx >= 0 && keyOrIdx < diagDetailsList_.length)
+          ? (diagDetailsList_[keyOrIdx] || null)
+          : null;
+      }
+      if (typeof keyOrIdx === "string" && keyOrIdx && Object.prototype.hasOwnProperty.call(diagDetailsMap_, keyOrIdx)) {
+        return diagDetailsMap_[keyOrIdx] || null;
+      }
+      return null;
+    }
     function showDiagDetail(keyOrIdx) {
       diagChartReqSeq_++;
-      var item = (typeof keyOrIdx === "number" && diagDetailsList_[keyOrIdx])
-        ? diagDetailsList_[keyOrIdx]
-        : diagDetailsMap_[String(keyOrIdx)];
+      var item = resolveDiagDetailItem_(keyOrIdx);
       if (!item) return;
       var tEl = document.getElementById("dd-title");
       var bEl = document.getElementById("dd-body");
@@ -4151,13 +4202,37 @@
         boxEl.style.display = "block";
         boxEl.scrollTop = 0;
       }
-      if (item.hasTrend && item.code && item.chartVer) {
-        requestDiagChart_(item.code, item.name || item.code, item.chartVer);
-      }
     }
     function closeDiagDetail() {
       diagChartReqSeq_++;
       var boxEl = document.getElementById("diag-detail-box");
+      if (boxEl) boxEl.style.display = "none";
+    }
+    function showTrendDetail(keyOrIdx) {
+      var item = resolveDiagDetailItem_(keyOrIdx);
+      if (!item || item.hasTrend !== true) {
+        showDiagDetail(keyOrIdx);
+        return;
+      }
+      diagChartReqSeq_++;
+      lastDiagChartReq_ = null;
+      var tEl = document.getElementById("td-title");
+      var bEl = document.getElementById("td-body");
+      var boxEl = document.getElementById("trend-detail-box");
+      if (tEl) tEl.textContent = item.title || "";
+      if (bEl) bEl.innerHTML = item.trendHtml || "";
+      if (boxEl) {
+        boxEl.style.display = "block";
+        boxEl.scrollTop = 0;
+      }
+      if (item.code && item.chartVer) {
+        requestDiagChart_(item.code, item.name || item.code, item.chartVer);
+      }
+    }
+    function closeTrendDetail() {
+      diagChartReqSeq_++;
+      lastDiagChartReq_ = null;
+      var boxEl = document.getElementById("trend-detail-box");
       if (boxEl) boxEl.style.display = "none";
     }
 
@@ -5351,7 +5426,9 @@
       }
       var trendBadgeTxt = buildTrendCardBadgeText_(dg, data);
       if (trendBadgeTxt) {
-        tags.push('<span class="m-diag-tag m-diag-trend">' + esc(trendBadgeTxt) + '</span>');
+        var mktDiagKey = "market_" + String((dg && dg.code) || "TSE000").trim();
+        var mktKeyArg = esc(JSON.stringify(mktDiagKey));
+        tags.push('<button type="button" class="m-diag-tag m-diag-trend" onclick="event.stopPropagation();showTrendDetail(' + mktKeyArg + ')">' + esc(trendBadgeTxt) + '</button>');
       }
       return '<div class="market-diag">' + tags.join("") + '</div>';
     }
@@ -5359,6 +5436,12 @@
     function buildHoldingDiagHtml_(dg, scopeKey, meta) {
       if (!dg) return "";
       var dKey = String(scopeKey || ("dg_" + (dg.scopeType || "hold") + "_" + (dg.code || "")));
+      var rawDiagIdx = Object.prototype.hasOwnProperty.call(diagKeyToIdx_, dKey)
+        ? diagKeyToIdx_[dKey]
+        : diagDetailsList_.length;
+      var diagIdx = (typeof rawDiagIdx === "number" && isFinite(rawDiagIdx) && rawDiagIdx >= 0)
+        ? Math.floor(rawDiagIdx)
+        : 0;
       var mName = (meta && meta.name) || dg.name || dg.code || "";
       var mCode = (meta && meta.code) || dg.code || "";
       var mPocket = (meta && meta.pocketLabel) || "";
@@ -5392,7 +5475,7 @@
         badges.push('<span class="chip">⚪ 無立破訊號</span>');
       }
       if (trendCardBadge) {
-        badges.push('<span class="chip chip-trend-ref">' + esc("參考｜" + trendCardBadge) + '</span>');
+        badges.push('<button type="button" class="chip chip-trend-ref" onclick="showTrendDetail(' + diagIdx + ')">' + esc("參考｜" + trendCardBadge) + '</button>');
       }
       // U3：「★ 強於大盤」精簡標籤與立破燈號同一排；RS 5日/20日數字移到細項彈窗
       if (!isIndexDiag && dg.rsText && dg.rsText.indexOf("★") !== -1) {
@@ -5504,29 +5587,37 @@
       var chartVerStr = (hasFreshTrend && dg.trend && typeof dg.trend.chartVer === "string" && dg.trend.chartVer)
         ? dg.trend.chartVer
         : "";
+      var trendLines = [];
       if (hasFreshTrend && dg.trend && typeof dg.trend === "object") {
         var trObj = dg.trend;
-        detailLines.push('<div class="dd-sec-head">📉 下降趨勢線（參考）</div>');
-        detailLines.push('<div id="dd-trend-chart-slot" data-code="' + esc(mCode) + '" data-chart-ver="' + esc(chartVerStr) + '"></div>');
+        trendLines.push('<div id="td-trend-chart-slot" data-code="' + esc(mCode) + '" data-chart-ver="' + esc(chartVerStr) + '"></div>');
         if (trObj.main || trObj.short) {
-          if (trObj.main) detailLines.push(formatTrendLineInfoHtml_(trObj.main, "主要線", "main"));
-          if (trObj.short) detailLines.push(formatTrendLineInfoHtml_(trObj.short, "短期線", "short"));
+          if (trObj.main) trendLines.push(formatTrendLineInfoHtml_(trObj.main, "主要線", "main"));
+          if (trObj.short) trendLines.push(formatTrendLineInfoHtml_(trObj.short, "短期線", "short"));
         } else {
           var noLineReason = (trObj.state === "near_high" || trObj.reason === "near_high")
             ? "近 10 日創 60 日高或距高點 &lt; 5%，無明顯下降段（高點附近）"
             : "無可構成下降趨勢線的波段高點";
-          detailLines.push('<div class="tl-line">' + noLineReason + '</div>');
+          trendLines.push('<div class="tl-line">' + noLineReason + '</div>');
         }
-        detailLines.push('<div class="tl-foot-note">條件價格，不是預測；趨勢線只作參考，不影響分級</div>');
+        trendLines.push('<div class="tl-foot-note">條件價格，不是預測；趨勢線只作參考，不影響分級</div>');
+
+        var badgeSumTxt = buildTrendCardBadgeText_(dg, dRefObj);
+        var kpSumObj = !badgeSumTxt ? summarizeTrendRowForKeyPrices_(trObj) : null;
+        var diagTrendSummaryTxt = badgeSumTxt || (kpSumObj && kpSumObj.summaryText) || "";
+        detailLines.push('<div class="dd-sec-head">📉 下降趨勢線（參考）</div>');
+        detailLines.push(
+          '<div class="dd-trend-summary-row">' +
+            '<span class="dd-trend-summary-txt">' + esc(diagTrendSummaryTxt) + '</span>' +
+            '<button type="button" class="diag-detail-btn dd-trend-open-btn" onclick="showTrendDetail(' + diagIdx + ')">查看趨勢線圖 ›</button>' +
+          '</div>'
+        );
       }
 
-      var entryObj = { key: dKey, title: modalTitle, html: detailLines.join(""), code: mCode, name: mName, updatedAt: String(dg.updatedAt || dg.date || ""), chartVer: chartVerStr, hasTrend: hasFreshTrend };
-      var diagIdx;
+      var entryObj = { key: dKey, title: modalTitle, html: detailLines.join(""), trendHtml: trendLines.join(""), code: mCode, name: mName, updatedAt: String(dg.updatedAt || dg.date || ""), chartVer: chartVerStr, hasTrend: hasFreshTrend };
       if (Object.prototype.hasOwnProperty.call(diagKeyToIdx_, dKey)) {
-        diagIdx = diagKeyToIdx_[dKey];
         diagDetailsList_[diagIdx] = entryObj;
       } else {
-        diagIdx = diagDetailsList_.length;
         diagKeyToIdx_[dKey] = diagIdx;
         diagDetailsList_.push(entryObj);
       }
@@ -5963,7 +6054,7 @@
       var hasData = s.todayPnlNum !== null && s.todayPnlNum !== undefined;
       var costRate = hasData ? (s.todayPnlNum / s.costNum * 100) : null;
       var isCombinedView = currentData && currentData.pocket === "combined";
-      document.getElementById("td-title").textContent = (s.name || s.code) + "（" + s.code + "）" + (isCombinedView && s.pocketLabel ? "・" + s.pocketLabel : "");
+      document.getElementById("tm-title").textContent = (s.name || s.code) + "（" + s.code + "）" + (isCombinedView && s.pocketLabel ? "・" + s.pocketLabel : "");
       // 顏色規則跟下方個股清單一致：今日損益用漲跌色 (text-up/text-down)，
       // 累計損益/累計損益率用跟清單同一個四階色階 (getPnlTier)，不是自己另外一套顏色。
       var todayCls = "td-row-value-default";
@@ -5981,7 +6072,7 @@
         ["股數", s.shares, "td-row-value-default"],
         ["市值", Math.round(s.marketValueNum).toLocaleString(), "td-row-value-default"]
       ];
-      document.getElementById("td-body").innerHTML = rows.map(function(r) {
+      document.getElementById("tm-body").innerHTML = rows.map(function(r) {
         return '<div class="td-row"><span class="td-row-label">' + esc(r[0]) + '</span><span class="td-row-value ' + r[2] + '">' + esc(String(r[1])) + '</span></div>';
       }).join("");
       document.getElementById("treemap-detail-box").style.display = "block";
@@ -6878,7 +6969,7 @@
       var rightMeta = trRow.rightText
         ? '<span style="font-size:12px;color:#94a3b8;font-weight:600">' + esc(trRow.rightText) + '</span>'
         : '';
-      return '<div class="key-row key-trend-row" data-code="' + esc(trRow.code) + '" data-role="' + esc(trRow.role) + '" data-group="' + esc(trRow.group) + '" data-diag-key="' + esc(trRow.diagKey || "") + '" onclick="showDiagDetail(' + diagArg + ')">' +
+      return '<div class="key-row key-trend-row" data-code="' + esc(trRow.code) + '" data-role="' + esc(trRow.role) + '" data-group="' + esc(trRow.group) + '" data-diag-key="' + esc(trRow.diagKey || "") + '" onclick="showTrendDetail(' + diagArg + ')">' +
         '<div class="key-row-top">' +
           '<div class="key-row-left">' +
             '<span class="u6-role-chip ' + roleCls + '">' + esc(trRow.roleLabel) + '</span>' +
